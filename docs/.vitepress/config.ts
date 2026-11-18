@@ -124,6 +124,7 @@ export default defineConfig({
           { text: '/dev/shm Off-Heap tmpfs', link: '/kubernetes/dev-shm' },
           { text: 'Cgroup Memory Budgeting', link: '/kubernetes/cgroups' },
           { text: 'Liveness vs Readiness Probes', link: '/kubernetes/probes' },
+          { text: 'Tested Cloud Degradation', link: '/cloud-degradation-contract' },
           { text: 'Dynamic Latency Watchdog', link: '/kubernetes/watchdog' },
           { text: 'Ephemeral Eviction Defense', link: '/kubernetes/eviction-defense' },
           { text: 'Clustering & High Availability', link: '/clustering-high-availability' },

@@ -1,10 +1,24 @@
 # tricache — Benchmarks
 
+For fresh, resource-controlled comparisons, see [`bench/compare/README.md`](bench/compare/README.md) and run `pnpm build` followed by `pnpm bench:compare`. That suite uses real Linux HTTP/Redis/filesystem operations, individual request timings, cgroup accounting and freshness checks; its synthetic origin and single-replica limitations are explicit. The archive below remains historical and is not a replacement for those measurements.
+
+The [spill filesystem fast-path experiment](bench/results-examples/2026-11-16-spill-fastpath.md) records all unprofiled before/after trials, safety checks, and limitations. Lower medians support a small syscall-reduction change, not a universal speed/ROI claim; diagnostic CPU-profile timings are excluded from comparisons.
+
 > **Environment:** Windows 11 · Node.js ≥ 22 · single-threaded (no worker threads) · `pnpm bench`  
 > **Date:** 2026-05-31  
 > **Source:** [`bench/benchmark.ts`](bench/benchmark.ts)
 
 The tables below are historical measurements, not guarantees for the current implementation. The runner now uses independent cache instances and verifies that the SWR scenario is actually stale with one pending refresh; older SWR and cross-instance measurements are not reliable baselines. Re-run `pnpm bench` on your hardware and compare the same settings and package versions.
+
+### What the current runner establishes
+
+- The main standalone L1 and `CacheService` configurations explicitly use the **adaptive** policy. Redis is disabled throughout this local runner; lock timings therefore measure the in-process mutex, not a distributed Redis lease.
+- No competitor libraries are measured by this runner. Historical throughput must not be presented as a reproducible head-to-head comparison or relabeled as W-TinyLFU results.
+- The percentile helper times batches and divides by batch size. Its p95/p99 values are **batch-average operation distributions**, not individual HTTP-request tail latency.
+- Returning a value without cloning does not mean allocation-free reads: the current L1 hit metadata object allocates, and larger packed values require decoding. Packed-byte budgets are not total process/container memory bounds.
+- `pnpm bench:roi` executes a simplified Set-based model with assumed latency, pricing, and Redis downsizing. It does not execute TriCache or establish production savings. Additional application CPU/RAM, tmpfs charges, and invalidation traffic must be measured separately.
+
+The release notes and tables below retain historical context; they are not universal performance ceilings, allocation guarantees, or proofs that production GC pauses cannot occur.
 
 > **v0.7.0 additions:** $O(1)$ Generational Tag Invalidation (**1.65 M/s / 605 ns**), Distributed Mutex Lock (`cache.lock()`, **341.3 K/s**), `cache.wrap()` primitive (**851.5 K/s**, +120 ns overhead), and ORM Query Key Hashing (**490.8 K/s**). See §20–§23 below.
 
@@ -20,7 +34,7 @@ The tables below are historical measurements, not guarantees for the current imp
 
 ## L1 SmartMemoryCache — raw throughput
 
-Single-threaded JS; no `await`. These numbers are your absolute ceiling.
+Historical standalone JavaScript measurements without `await`; these are not a universal throughput ceiling.
 
 | Operation | Throughput | Latency | Notes |
 |---|---|---|
@@ -44,7 +58,7 @@ The filter is O(k=7) per probe. A definite miss avoids the Map lookup entirely.
 | `get` — definite miss (novel key, never set) | 5.36 M/s | 187 ns | 7 hash rounds → bit check → return null |
 | `get` — hit path (key confirmed in bloom) | 3.22 M/s | 310 ns | 7 hash rounds → Map.get → return cached value |
 
-False positives still hit `Map.get()` and return `undefined` — wasted work. The bloom filter has no delete operation: evicting an L1 entry does **not** clear its bits. The FP rate therefore grows monotonically with the total number of distinct keys ever inserted — not with current L1 occupancy. In production with bounded key churn (unique keys per TTL window ≪ `l1MaxEntries`), the FP rate stays near its design target (~1 % at full occupancy). The 16.5 % figure in the final cache state table is a **benchmark artifact** — the full suite inserts hundreds of thousands of distinct keys against a filter sized for ~500 entries.
+False positives still reach `Map.get()` and produce a miss. Individual deletions do not clear Bloom bits, so false positives can grow between rebuilds. The current implementation rebuilds based on deletion/phantom-insertion thresholds and during cleanup; the rate does not grow monotonically forever. The historical 16.5% result below is a key-churn artifact, not a measured guarantee for current deployments.
 
 ---
 
@@ -436,7 +450,7 @@ These are the specific problems tricache was engineered to solve well. Each one 
 | Adaptive TTL | ~0 on L1 hits; noise-level on misses | Auto-adjusts TTL to track upstream p95 — prevents stampedes when upstream latency spikes | Upstream responds in stable sub-millisecond time |
 | Inflight Map coalescing | Negligible | Prevents O(fan-out) concurrent `fetchFn` calls collapsing the upstream under load — **this is the single highest-value mechanism at scale** | Single-threaded scripts or workloads with no concurrent callers |
 
-**Simpler alternatives:** a plain `Map` with a manual TTL check runs at 367.3 K/s in the raw iteration baseline (zero eviction, zero serialization, zero coalescing). It is indistinguishable in P50 until (a) the cache fills, (b) a thundering herd hits, or (c) a priority inversion evicts your hottest key to serve a burst of cold ones. The mechanisms in tricache exist to prevent those three failure modes — not to shave nanoseconds off an already-fast hot path.
+**Simpler alternatives:** the raw `Map` result above measures iteration, not a comparable TTL-aware `get()` path. It cannot establish latency parity or an advantage over another cache. Compare equivalent memory/Redis caches and TriCache with and without spill under matched resource, freshness, and failure budgets before deciding whether the extra mechanisms pay off.
 
 ---
 
@@ -458,7 +472,7 @@ WASM module compiled once at module load; each `new WasmBloomFilter()` is an ins
 
 ## Adaptive TTL — LatencyTracker overhead
 
-The tracker fires **only on `fetchFn` calls** (cache misses). L1 warm hits are unaffected. `record()` is an O(1) ring-buffer write into a pre-allocated `Float64Array` per key; `p95()` sorts ≤ 32 elements.
+The tracker records origin fetches, including background revalidation, rather than fresh L1 hits. `record()` writes to a per-key ring buffer; `p95()` sorts up to the configured sample count (32 by default). TTL derivation and metrics use millisecond durations multiplied by a dimensionless factor, clamped to the configured bounds. Historical timings here predate the unit correction.
 
 ### Warm L1 hit — hot-path overhead
 
@@ -570,14 +584,9 @@ SOAK_MS=3600000 pnpm bench   # 1-hour soak
 
 ## Disk tier design trade-off
 
-The current disk tier stores `expiresAt` **inside** the AES-256-GCM ciphertext alongside the serialized value. This means:
+Current disk files duplicate expiry in a plaintext 16-byte header and filename, and optionally in a SQLite index. This lets cleanup skip decrypting modern payloads to determine expiry. Legacy files without these fields may require full decoding.
 
-- **Security benefit:** expiry metadata cannot be tampered with without breaking decryption — a tampered timestamp produces a GCM authentication failure.
-- **Performance cost:** the janitor (`purgeNextBucket` / `purgeExpired`) must fully decrypt and unpack every file to read its expiry, even files that haven't expired yet. Every janitor tick is decrypt-bound.
-
-An alternative design — a **plaintext metadata header** (8-byte expiry timestamp) followed by the encrypted body — would make janitor scans I/O-bound instead of decrypt-bound, potentially 10–50× faster on a heavily-loaded disk tier. The trade-off is that expiry timestamps become tamperable at rest.
-
-The current design was chosen to match the threat model of encrypted-at-rest storage: if the disk can be read by an adversary, the expiry shouldn't be readable either. If janitor performance at scale becomes a concern, the header approach should be benchmarked.
+With AES-GCM configured, the inner payload is authenticated, but the outer header, filename, and SQLite metadata are not made confidential or authenticated merely by being adjacent to ciphertext. Reads still validate the expiry in the decoded payload. This is a metadata-performance trade-off, not encrypted expiry metadata or a guarantee that every cleanup operation is non-blocking.
 
 ---
 
@@ -601,7 +610,7 @@ The current design was chosen to match the threat model of encrypted-at-rest sto
 
 | Strategy | Throughput | Latency | Memory Allocation | Notes |
 |---|---|---|---|---|
-| `cloneStrategy: "none"` | **621.1 K/s** | 1.61 µs | 0 B (Zero Copy) | Returns direct V8 in-memory reference |
+| `cloneStrategy: "none"` | **621.1 K/s** | 1.61 µs | No value clone; hit metadata allocates | Returns resident small-value references |
 | `cloneStrategy: "structuredClone"` | **197.7 K/s** | 5.06 µs | Deep Cloned Heap Copy | Full caller mutation isolation |
 
 ### §21. Distributed Mutex & Lock Primitive (`cache.lock`)

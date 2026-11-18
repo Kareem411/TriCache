@@ -62,7 +62,7 @@ TriCache does not rely solely on tracking internal file sizes. It probes the act
 * **Frequency**: Evaluated every 2,000 write operations (or on-demand via `checkHostVolumeHealth()`).
 * **Threshold**: If available disk space falls below **10%** of total volume capacity, TriCache transitions the disk tier into `hostVolumeLowSpace` protection mode.
 * **Action**: Spill writes to disk are immediately paused. Items stay in memory or are safely evicted via L1 policies, safeguarding the Pod against node-level eviction.
-* **Auto-Recovery**: As soon as available capacity recovers above $10\%$, normal spilling resumes seamlessly with zero manual intervention.
+* **Auto-Recovery**: A later host-volume check can clear the pause when available capacity rises above the threshold. Check frequency and filesystem visibility determine recovery timing.
 
 ```typescript
 import { CacheService } from 'tricache';
@@ -78,7 +78,7 @@ const cache = new CacheService({
 
 ---
 
-## 2. Fast Write Shedding (Zero Event-Loop Stalls)
+## 2. Fast Write Shedding
 
 When disk capacity reaches maximum quota (`maxBytes`), during active pruning cycles, or when host volume free space is $<10\%$, TriCache sheds disk writes instantly:
 
@@ -91,7 +91,7 @@ if (this._hostVolumeLowSpace || this._isPruning || this.diskUsageBytes >= this.o
 ```
 
 * **No Blocking I/O**: Drops the disk write asynchronously without attempting blocking synchronous disk deletion in the request critical path.
-* **Zero Disruption to App**: The L1 in-memory tier continues serving sub-millisecond cache hits without latency degradation.
+* **L1 availability**: The in-memory tier continues serving resident hits. This does not guarantee a latency bound under CPU, GC, or event-loop pressure.
 * **Observable**: Increments the `_spillsShedTotal` telemetry counter, exposed via Prometheus metrics and the Visual Dashboard.
 
 ---
@@ -101,8 +101,11 @@ if (this._hostVolumeLowSpace || this._isPruning || this.diskUsageBytes >= this.o
 When disk usage crosses the **80% high-watermark**, TriCache activates background chunked pruning down to the **60% low-watermark**:
 
 * **500 Entries per Chunk**: Files are scanned and unlinked in batches of 500 entries at a time.
-* **Event-Loop Cooperative**: Yields control back to the Node.js event loop using `setImmediate()` between batches, guaranteeing that HTTP requests and Kubernetes health probes are never starved.
-* **Atomic Deletion**: Tracks active readers to prevent deleting files that are currently being deserialized.
+* **Event-Loop Cooperative**: Yields using `setImmediate()` between pruning chunks. Synchronous file operations within each chunk can still occupy the event loop.
+* **Pruning concurrency**: The index/filesystem state is updated during pruning; this is not a general read-lease for external processes accessing the same files.
+* **Deletion failures**: Watermark pruning preserves indexed storage accounting when unlink fails with permission or read-only errors. A pass stops if its current chunk makes no progress; it does not keep retrying that chunk indefinitely. A later pass can retry after the storage problem is resolved. An indexed file already absent (`ENOENT`) can have its metadata removed, but is not counted as a newly pruned file.
+
+Validate real Linux permissions with `pnpm build` and `pnpm test:storage-docker`. The disposable containers run as UID 1000 with a read-only root, no capabilities, and a private writable tmpfs. The test removes bucket-directory write permission, asserts a real `EACCES`, and checks accounting, termination, and recovery in SQLite and file-only modes. This does not simulate a cloud volume remount or hardware failure. Artifacts are saved under `bench/results/storage-permissions/`.
 
 ---
 
@@ -161,4 +164,4 @@ spec:
 ```
 
 > [!TIP]
-> Always configure TriCache's `disk.maxBytes` to be at least **20% lower** than the Kubernetes volume `sizeLimit` (e.g. 800 MB cache limit for a 1 GiB `emptyDir`). This guarantees TriCache's 80% watermark triggers well before the container runtime can enforce a hard eviction.
+> Leave headroom between the cache quota and the Kubernetes volume `sizeLimit` for metadata, temporary files, and other writers. A 20% margin is only a starting point; it does not guarantee kubelet eviction prevention.

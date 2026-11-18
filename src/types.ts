@@ -403,7 +403,7 @@ export interface CacheOptions {
    *  - `'wtinylfu'`: Window TinyLFU admission policy (popularized by Caffeine) providing
    *                 mathematical scan resistance and burst recency absorption.
    *  - `'adaptive'`: Adaptive LFU x LRU x priority reservoir sampling.
-   * Default: `'wtinylfu'`
+   * Default: `'adaptive'`; all built-in presets explicitly select `'wtinylfu'`.
    */
   l1AdmissionPolicy?: 'wtinylfu' | 'adaptive';
 

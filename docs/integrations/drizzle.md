@@ -53,10 +53,10 @@ const admins = await withCache(query, {
 Drizzle queries compile down to parameterized SQL (`query.toSQL()`). TriCache generates cache keys by hashing:
 $$\text{Key} = \text{sha256}(\text{sql} + \text{stringify}(\text{params}))$$
 
-This guarantees that identical SQL statements with identical parameter bindings resolve to the same cache entry across all cluster nodes.
+For the same key namespace and hash configuration, identical SQL statements and parameter bindings produce the same derived key. This does not guarantee that every cluster node has the value or that invalidation has been delivered to all peers.
 
 ### Zero Result Mutation
-Query results are serialized using `msgpackr` 2.1.0 records, preserving Date instances, BigInt values, and null values with zero loss of type precision.
+Query results are serialized using the configured codec. Round-trip support and precision depend on the value types and codec configuration; verify custom serializers and rich values with the integration tests for your application.
 
 ---
 

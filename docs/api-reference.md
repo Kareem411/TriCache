@@ -112,7 +112,7 @@ async set<T>(
 ```
 
 ### `cache.getIfFresh<T>(key)`
-Synchronous L1 RAM lookup. Returns the cached JS object if present and fresh, or `null` if absent, expired, or spilled to disk (0 nanoseconds async overhead).
+Synchronous L1 RAM lookup. Returns the cached JS object if present and fresh, or `null` if absent, expired, or spilled to disk. It does not query disk or Redis; lookup cost depends on the runtime and key path.
 
 ```typescript
 getIfFresh<T = unknown>(cacheKey: string): T | null
@@ -197,14 +197,14 @@ async mget<T>(
 #### Return Value:
 * `Promise<(T | undefined)[]>`: Deterministic array whose elements correspond 1:1 with the input `keys` array (`results[i]` represents `keys[i]`). Missing keys that are not returned by `fetchFn` are populated as `undefined`.
 
-#### Performance & Guarantees:
-* **Zero I/O Warm Path**: Keys resident in L1 RAM return references immediately without string deserialization.
-* **Pipelined L2 Batch**: L1 misses are fetched from Redis in a single network round-trip via `.multi().get(...)`.
-* **Tombstone Protection**: L1.5 disk lookups check active in-memory deletion tombstones (`_pendingDiskDeletes`) and pattern tombstones to prevent resurrection of recently invalidated data.
-* **Concurrent Backfill**: All newly fetched origin values are concurrently backfilled to L1 and L2 via `Promise.all` with TTL jitter.
+#### Behavior and operational notes:
+* **L1 hits**: Resident values avoid downstream tier I/O and serialization; application cloning and metadata work may still apply.
+* **L2 batch**: Unresolved L1 misses are grouped into Redis pipelines according to the configured driver/cluster path; round trips vary by backend and topology.
+* **Invalidation fencing**: Disk lookups check active local deletion and pattern tombstones. This is a per-process safeguard, not a guarantee of fleet-wide consistency or successful remote deletion during outages.
+* **Backfill**: Newly fetched values are backfilled to configured tiers subject to mutation fences, quotas, and asynchronous disk-write outcomes.
 
 ### `cache.mset<T>(entries)`
-Pipelined multi-key write across all tiers in a single network round-trip.
+Batch write across configured tiers. Redis batching depends on the selected driver and topology; disk writes are local queued operations.
 
 ```typescript
 async mset<T = unknown>(
@@ -425,7 +425,7 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `l1MaxBytes` | `number` | `200 MB` | Maximum heap allocated to L1 RAM |
 | `l1MaxEntries` | `number` | `2000` | Maximum item count in L1 |
 | `l1EvictionWatermark` | `number` | `0.9` (90%) | Proactive eviction threshold fraction |
-| `l1AdmissionPolicy` | `'wtinylfu' \| 'adaptive'` | `'wtinylfu'` | Cache admission algorithm |
+| `l1AdmissionPolicy` | `'wtinylfu' \| 'adaptive'` | `'adaptive'` | Cache admission algorithm; built-in presets select W-TinyLFU |
 | `categoryLimits` | `Record<string, CategoryLimit>` | `{}` | Per-prefix capacity limits |
 | `cloneStrategy` | `'none' \| 'structuredClone'` | `'none'` | Read safety: deep-clone values on return |
 | `frozen` | `boolean` | `false` | `Object.freeze()` on L1 hit in dev mode |
@@ -456,12 +456,15 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `customCompressor` | `CustomCompressor` | `undefined` | Pluggable custom compressor engine (`{ name, compress, decompress }`) |
 | **Fleet Resilience** | | | |
 | `namespace` | `string` | `''` | Cluster tenant key prefix |
-| `tagStrategy` | `'set' \| 'generational'` | `'generational'` | $O(1)$ generational tag versioning |
+| `tagStrategy` | `'set' \| 'generational'` | `'set'` | Set-based invalidation, or optional concrete generational version bumps |
 | `hierarchicalTags` | `boolean` | `false` | Automatically expand tags into ancestor namespaces (e.g. `'org:1:dept:2'` $\rightarrow$ `'org'`, `'org:1'`, `'org:1:dept'`) |
 | `tagHierarchyDelimiter` | `string` | `':'` | Separator used for splitting hierarchical tags |
 | `ttlJitterFactor` | `number` | `0.0` | Randomize TTL by $\pm \text{factor} \times \text{ttl}$ |
-| `adaptiveTtl` | `boolean` | `false` | Autonomous p95 fetch latency TTL tuning |
-| `autoPipeline` | `boolean` | `false` | Zero-latency microtask Redis command batching |
+| `adaptiveTtl` | `boolean` | `false` | Cost-based p95 fetch latency TTL tuning after five samples |
+| `adaptiveTtlMultiplier` | `number` | `20` | Dimensionless factor: `p95Ms * multiplier` yields TTL milliseconds before clamping |
+| `adaptiveTtlMin` | `number` | `10` | Minimum derived TTL, in seconds |
+| `adaptiveTtlMax` | `number` | `86400` | Maximum derived TTL, in seconds; configure for acceptable staleness |
+| `autoPipeline` | `boolean` | `false` | Microtask Redis command batching without an added timer interval |
 | `maxPipelineBatchSize` | `number` | `100` | Immediate flush batch size threshold |
 | `awaitInvalidationBackplane` | `boolean` | `false` | Await backplane broadcast on mutations (`set`, `delete`, `clear`, `invalidateTag`) |
 | `lockFailClosed` | `boolean` | `false` | Fails closed (throws) on Redis errors during `cache.lock()` (prevents split-brain) |

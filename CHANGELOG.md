@@ -5,7 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.2] — 2026-11-15
+## [Unreleased]
+
+### Fixed
+- Shutdown drains admitted physical disk writes for up to eight seconds, including writes whose callers timed out. If work is still running, index closure is deferred. Explicit snapshot flush also waits for deferred spills within its timeout. This does not guarantee durability under forced termination.
+- Watermark pruning preserves SQLite metadata and accounting when unlink fails. SQLite and file-only modes stop a pass that makes no progress and can retry once permissions recover.
+- Rejected Redis requests no longer extend the breaker cooldown or release another caller's half-open reservation. Admitted `ping()` calls update breaker health based on their result.
+- Local exact and wildcard deletes and clears fence cold Redis reads while remote deletion is pending, preventing stale L2 values from repopulating L1 during that window. This does not guarantee peer delivery or successful deletion during Redis outages.
+- Adaptive TTL uses a millisecond latency multiplied by a dimensionless factor, then clamps the result. Metrics use the same calculation. If you enabled `adaptiveTtl`, review freshness bounds and monitor origin load: new TTLs can be shorter, and existing entries retain their old expiry.
+
+### Changed
+- Disk spills reuse bucket directories, recreate a missing bucket on `ENOENT`, and avoid redundant temporary-file cleanup after rename.
+- Linux container shutdown, storage-permission, and Redis recovery checks gate publishing. The benchmark workspace adds reproducible comparisons without adding package runtime dependencies.
+- Clarified benchmark and ROI assumptions, cache admission and tag defaults, sequential edge batch lookups, and storage and memory limits.
+
+## [1.0.2] - 2026-11-15
 
 ### Fixed
 - HTTP cache privacy: credential bypass, identity-aware opt-in, sensitive-header hashing, private/cookie/Vary/partial-response exclusion, binary Fastify replies, and request-bound response refresh instead of unsafe background `next()` calls.

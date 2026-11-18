@@ -14,7 +14,7 @@ In cloud Kubernetes clusters (AWS EKS, GCP GKE, Azure AKS), containers do not ru
 
 ---
 
-## 2. The Solution: `/dev/shm` (POSIX Shared Memory / tmpfs)
+## 2. Optional Local Spill: `/dev/shm` (POSIX Shared Memory / tmpfs)
 
 TriCache automatically detects Linux container runtimes and targets `/dev/shm` when writable and provided with adequate capacity ($\ge 256\text{ MB}$ total and $\ge 128\text{ MB}$ available space).
 
@@ -31,25 +31,25 @@ TriCache automatically detects Linux container runtimes and targets `/dev/shm` w
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │   Linux /dev/shm (POSIX Shared Memory / tmpfs)                                         │
 │   • Path: /dev/shm/tricache-disk                                                       │
-│   • Speed: 0.02ms latency (Pure RAM bus, bypasses storage controllers entirely)        │
+│   • Latency: workload/runtime dependent; benchmark on the target host                  │
 │   • GC Impact: encoding, buffers, and decoded values still use Node memory             │
 │   • Security: writable mount required with readOnlyRootFilesystem: true                │
-│   • Cloud IOPS: 0 IOPS burned (Zero AWS EBS volume cost)                              │
+│   • Storage I/O: avoids cloud block-volume I/O while data resides on tmpfs             │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 :::
 
 ### Why SREs Approve This Pattern:
 * **Memory Accounting**: tmpfs and page-cache usage count toward cgroup limits. Encoding and I/O still allocate buffers; GC pauses and OOM avoidance are not guaranteed. The pressure guard uses current cgroup usage where available and suppresses additional spills during cgroup pressure.
-* **Measured Latency**: Local storage can reduce network latency, but benchmark your filesystem and workload rather than assuming a fixed bound.
-* **Zero Cloud IOPS**: Does not touch cloud storage volumes, eliminating EBS burst credit exhaustion.
+* **Latency tradeoff**: Local storage can avoid a Redis network read when a spill hit succeeds, but filesystem, serialization, synchronous read, and memory costs remain. Benchmark your filesystem and workload.
+* **Block-volume I/O**: tmpfs writes do not use a cloud block volume, but consume memory quota and are not durable across pod/process loss.
 * **Read-Only Root Compatibility**: Requires a separate writable mount. Configuration is not a CIS/SOC2 certification.
 
 ---
 
-## 3. The "Golden Path" Kubernetes Deployment Manifest
+## 3. Example Kubernetes Deployment Manifest
 
-Here is the production-ready Kubernetes `Deployment` manifest passing enterprise security audits:
+This illustrative manifest shows one way to mount tmpfs. Adapt resource requests, limits, probes, security context, and storage quotas to your cluster; it is not a compliance certification.
 
 ```yaml
 apiVersion: apps/v1
@@ -131,7 +131,7 @@ spec:
                 command: ["/bin/sh", "-c", "sleep 5"]
 
       volumes:
-        # Ultra-fast off-heap RAM disk (Zero EBS cost, Zero GC pauses)
+        # Optional tmpfs spill; charged to the pod memory cgroup
         - name: dshm
           emptyDir:
             medium: Memory
@@ -218,11 +218,11 @@ app.listen(3000);
 
 ---
 
-## 6. Dynamic Tier Latency Watchdog & Fleet Blast-Radius Shielding
+## 6. Per-Process Disk Latency Watchdog
 
 Under cloud conditions (e.g. AWS EBS burst credit exhaustion or noisy neighbor contention on shared NVMe), disk read latencies can spike from 50µs to 150ms+. 
 
-A naive binary failover drops 100% of spilled traffic onto Redis simultaneously across the fleet, creating a catastrophic **Redis cascade shockwave**. TriCache replaces binary switches with a **control-theory graduated dampening engine**:
+When enough latency samples are available, the watchdog can probabilistically divert some disk reads to Redis when disk p95 is high relative to Redis. Each CacheService process makes its own decisions; this is not fleet coordination and can increase Redis load:
 
 ![Graduated Bypass Stages & Circuit Safeguards](/docs/Bypass_stages_performance_metric…_20260910190337.jpeg)
 
@@ -235,18 +235,13 @@ p95 < 10ms          p95 >= 10ms, >=1.5x Redis       p95 >= 25ms, >=2.25x Redis  
 ```
 :::
 
-### Control-Theory Safeguards:
+### Implementation details and limitations:
 
-1. **Amortized Zero-Allocation Ring Buffer**:
-   p95 latencies are computed on pre-allocated `Float32Array(32)` rolling buffers every 32 samples—zero heap churn, zero garbage collection impact on the read path.
-2. **Singleflight Shielding on the Probabilistic Path**:
-   When Stage 1 coin-flips 25% of reads to Redis, identical concurrent keys coalesce onto the **singleflight promise registry BEFORE the coin flip**. 10 concurrent requests for the same cold key execute exactly once rather than splitting into 7 disk reads and 3 Redis reads.
-3. **Asymmetric Hysteresis on the Redis Circuit**:
-   Diverting traffic to Redis increases Redis load. To prevent **control-loop flapping**, the watchdog cuts diversion when Redis reaches 15ms, and **strictly refuses to re-engage diversion until Redis drops below 10ms across at least 16 consecutive samples**.
-4. **Anti-Synchronicity Jitter ($\pm 30\%$)**:
-   Stage 3 cooldown incorporates randomized jitter between $0.7\times$ and $1.3\times$ duration, preventing fleet-wide lockstep recovery waves.
-5. **Single-Canary Half-Open Probing**:
-   When Stage 3 cooldown expires, exactly one canary probe is permitted to test local disk health. All concurrent requests remain diverted to Redis until the canary confirms recovery.
+1. The watchdog uses bounded rolling latency samples. Percentile calculation and metric collection still consume CPU and may allocate small view objects.
+2. Identical requests can coalesce through the per-process singleflight registry; unrelated keys and other processes remain independent.
+3. Redis latency hysteresis suppresses diversion when Redis is slow and requires recovery samples before re-enabling it. This cannot guarantee that Redis has spare capacity.
+4. Stage 3 applies randomized cooldown jitter to reduce synchronized recovery; it cannot prevent fleet-wide synchronization in every deployment.
+5. After cooldown, a half-open canary tests disk latency. One successful probe is not a guarantee of sustained recovery.
 
 ---
 
@@ -256,16 +251,20 @@ Kubernetes pods are subject to eviction when local ephemeral storage limits are 
 
 ![TriCache Spill Request Processing Workflow](/docs/Spill_request_processing_workflo…_20260910215436.jpeg)
 
-1. **Non-Blocking Chunked Watermark Pruning (80% $\rightarrow$ 60%)**:
-   When disk usage hits 80% of `diskMaxBytes`, TriCache triggers an asynchronous background prune down to 60%. Evictions occur in chunks of 500 entries, yielding to the event loop via `setImmediate()` between chunks to guarantee zero HTTP request latency stalls.
+1. **Chunked watermark pruning (80% $\rightarrow$ 60%)**:
+   Crossing the configured high watermark starts background pruning toward the low watermark in chunks, yielding with `setImmediate()`. Synchronous filesystem/SQLite work within each chunk can still affect request latency.
 2. **Fast-Shedding Under Contention**:
    While pruning is active or when storage quota is reached, incoming spills from L1 are immediately shed (`spillsShedTotal++`), preserving memory safety without blocking the event loop.
 3. **Proactive `statfs` Host Volume Health Check**:
-   Every 2,000 writes, TriCache checks volume capacity via `fs.statfsSync`. If host volume free space drops below 10%, spills are paused proactively to prevent Kubernetes DiskPressure eviction.
+   Every 2,000 writes, TriCache checks volume capacity via `fs.statfsSync`. If observed free space drops below 10%, new spills are paused. This reduces pressure but cannot guarantee prevention of Kubernetes eviction.
 
 ---
 
 ## 8. Graceful Shutdown & Kubernetes Pod Eviction
+
+Stop accepting requests and await application work before calling `await cache.flushSnapshotOnShutdown(timeoutMs)`, then `await cache.destroy()`. Explicit snapshot flush waits for deferred L1 spills and admitted physical writes within its budget. `destroy()` waits up to eight seconds for admitted disk work; if work remains, it returns and defers index closure until that physical work settles. Budget for both calls in the pod termination grace period. Neither caller timeouts nor shutdown waits cancel filesystem I/O, and `SIGKILL` can interrupt it. Snapshot serialization is synchronous and cannot be preempted by a JavaScript timer; an already-started remote upload may continue after timeout. These APIs do not promise fsync durability.
+
+Run `pnpm build` followed by `pnpm test:shutdown-docker` to exercise the compiled package in isolated Linux containers. The harness sends a real SIGTERM while a test-controlled filesystem write is pending, tests a write held beyond the eight-second destruction budget, and stops a dedicated Redis container before termination. It asserts index-close ordering, staging cleanup, and recovery through a fresh CacheService instance. The stall is injected around a real file write; it is not a simulation of EBS failure or a Kubernetes certification. Results and container cleanup records are saved under `bench/results/shutdown/`. The application owns signal handling and process exit; the probe explicitly waits for physical settlement after the timeout before exiting.
 
 During pod rescheduling or rolling deployments, Kubernetes issues `SIGTERM` followed by `SIGKILL` after the `terminationGracePeriodSeconds` window (default 30s).
 
