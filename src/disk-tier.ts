@@ -1238,20 +1238,28 @@ export class DiskTier {
         while (!this.closed && this.diskUsageBytes > targetBytes) {
           const rows = this._stmtPruneChunk.all() as Array<{ key_hash: string; file_path: string; size: number }>;
           if (!rows || rows.length === 0) break;
+          let progress = 0;
 
           for (const row of rows) {
+            let removed = false;
             try {
               fs.unlinkSync(row.file_path);
-            } catch { /* already gone */ }
+              removed = true;
+            } catch (error) {
+              // Only ENOENT proves the indexed file no longer occupies storage.
+              if ((error as { code?: string }).code !== 'ENOENT') continue;
+            }
+            try { this._stmtDelete!.run(row.key_hash); }
+            catch { continue; } // Keep conservative accounting if index cleanup fails.
             this.diskUsageBytes -= Math.min(this.diskUsageBytes, row.size);
             this.fileCount = Math.max(0, this.fileCount - 1);
-            this._entriesPruned++;
-            prunedInThisRound++;
-            try { this._stmtDelete!.run(row.key_hash); } catch { /* ok */ }
+            progress++;
+            if (removed) { this._entriesPruned++; prunedInThisRound++; }
 
             if (this.diskUsageBytes <= targetBytes) break;
           }
 
+          if (progress === 0) break; // Permission/read-only errors must not create a retry loop.
           if (this.diskUsageBytes > targetBytes) {
             await new Promise<void>(resolve => setImmediate(resolve));
           }
@@ -1261,6 +1269,7 @@ export class DiskTier {
           const files = this.walkCacheFiles();
           if (files.length === 0) break;
           const chunk = files.slice(0, 500);
+          let progress = 0;
 
           for (const filePath of chunk) {
             try {
@@ -1270,11 +1279,13 @@ export class DiskTier {
               this.fileCount = Math.max(0, this.fileCount - 1);
               this._entriesPruned++;
               prunedInThisRound++;
+              progress++;
             } catch { /* already gone */ }
 
             if (this.diskUsageBytes <= targetBytes) break;
           }
 
+          if (progress === 0) break;
           if (this.diskUsageBytes > targetBytes) {
             await new Promise<void>(resolve => setImmediate(resolve));
           }
