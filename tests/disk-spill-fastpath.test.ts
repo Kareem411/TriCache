@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { DiskTier } from '../src/disk-tier';
 import { CacheCodec } from '../src/codec';
+import { makeTestTempDir } from './helpers/temp-dir';
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 const disks: DiskTier[] = [];
@@ -12,9 +12,7 @@ const directories: string[] = [];
 const codec = new CacheCodec();
 
 function fixture() {
-  const tempRoot = process.platform === 'win32' && process.env.LOCALAPPDATA
-    ? path.join(process.env.LOCALAPPDATA, 'Temp', 'opencode') : os.tmpdir();
-  const dir = fs.mkdtempSync(path.join(fs.existsSync(tempRoot) ? tempRoot : os.tmpdir(), 'tricache-spill-fastpath-'));
+  const dir = makeTestTempDir('tricache-spill-fastpath-');
   directories.push(dir);
   const disk = new DiskTier({ dir, maxBytes: 1024 * 1024, entryMaxBytes: 128 * 1024, logger,
     codec, diskWriteTimeoutMs: 5000, diskMaxConcurrentWrites: 4, diskMaxPendingWrites: 8 });

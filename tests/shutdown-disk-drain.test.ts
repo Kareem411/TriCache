@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { CacheService } from '../src/cache-service';
 import { DiskTier } from '../src/disk-tier';
 import { CacheCodec } from '../src/codec';
+import { makeTestTempDir } from './helpers/temp-dir';
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 const caches: CacheService[] = [], dirs: string[] = [];
@@ -21,9 +21,7 @@ afterEach(async () => {
 });
 
 it('destroy waits for an admitted physical spill before closing its index', async () => {
-  const root = process.platform === 'win32' && process.env.LOCALAPPDATA
-    ? path.join(process.env.LOCALAPPDATA, 'Temp', 'opencode') : os.tmpdir();
-  const dir = fs.mkdtempSync(path.join(root, 'tricache-shutdown-')); dirs.push(dir);
+  const dir = makeTestTempDir('tricache-shutdown-'); dirs.push(dir);
   const cache = new CacheService({ disableRedis: true, disableDisk: false, diskCacheDir: dir,
     snapshotPath: path.join(dir, 'snapshot'), compression: 'none', logger }); caches.push(cache);
   const disk = (cache as unknown as { disk: DiskTier }).disk;
@@ -50,9 +48,7 @@ it('destroy waits for an admitted physical spill before closing its index', asyn
 });
 
 it('snapshot flush includes a deferred L1 eviction before reporting completion', async () => {
-  const root = process.platform === 'win32' && process.env.LOCALAPPDATA
-    ? path.join(process.env.LOCALAPPDATA, 'Temp', 'opencode') : os.tmpdir();
-  const dir = fs.mkdtempSync(path.join(root, 'tricache-flush-')); dirs.push(dir);
+  const dir = makeTestTempDir('tricache-flush-'); dirs.push(dir);
   const cache = new CacheService({ disableRedis: true, disableDisk: false, diskCacheDir: dir,
     snapshotPath: path.join(dir, 'snapshot'), l1MaxEntries: 1, l1EvictionWatermark: 1,
     compression: 'none', oomProtection: false, logger }); caches.push(cache);
@@ -67,9 +63,7 @@ it('snapshot flush includes a deferred L1 eviction before reporting completion',
 
 it('defers index closure when physical work outlives the destroy wait budget', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const root = process.platform === 'win32' && process.env.LOCALAPPDATA
-    ? path.join(process.env.LOCALAPPDATA, 'Temp', 'opencode') : os.tmpdir();
-  const dir = fs.mkdtempSync(path.join(root, 'tricache-late-close-')); dirs.push(dir);
+  const dir = makeTestTempDir('tricache-late-close-'); dirs.push(dir);
   const cache = new CacheService({ disableRedis: true, disableDisk: false, diskCacheDir: dir,
     snapshotPath: path.join(dir, 'snapshot'), compression: 'none', logger }); caches.push(cache);
   const disk = (cache as unknown as { disk: DiskTier }).disk;

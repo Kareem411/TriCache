@@ -1,13 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import net from 'node:net';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { BoundedDiskQueue, DiskTier } from '../../src/disk-tier.js';
 import { CacheService } from '../../src/cache-service.js';
 import { ChaosTcpProxy } from './chaos-tcp-proxy.js';
 import { DiskChaosInjector } from './disk-chaos-injector.js';
 import { consoleLogger } from '../../src/types.js';
+import { makeTestTempDir } from '../helpers/temp-dir.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -33,9 +33,7 @@ describe('Milestone 1: Fleet Chaos Engineering & Resilience', () => {
   const caches: CacheService[] = [];
 
   beforeEach(() => {
-    const tempRoot = process.platform === 'win32' && process.env.LOCALAPPDATA
-      ? path.join(process.env.LOCALAPPDATA, 'Temp', 'opencode') : os.tmpdir();
-    tmpDir = fs.mkdtempSync(path.join(fs.existsSync(tempRoot) ? tempRoot : os.tmpdir(), 'tricache-chaos-'));
+    tmpDir = makeTestTempDir('tricache-chaos-');
   });
 
   afterEach(async () => {

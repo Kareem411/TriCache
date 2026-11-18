@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { DiskTier } from '../src/disk-tier';
 import { CacheCodec } from '../src/codec';
+import { makeTestTempDir } from './helpers/temp-dir';
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 const disks: DiskTier[] = [], dirs: string[] = [];
@@ -14,9 +14,7 @@ afterEach(() => {
 });
 
 it.each([true, false])('preserves storage accounting and stops retrying undeletable files (SQLite allowed: %s)', async sqlite => {
-  const root = process.platform === 'win32' && process.env.LOCALAPPDATA
-    ? path.join(process.env.LOCALAPPDATA, 'Temp', 'opencode') : os.tmpdir();
-  const dir = fs.mkdtempSync(path.join(root, 'tricache-prune-failure-')); dirs.push(dir);
+  const dir = makeTestTempDir('tricache-prune-failure-'); dirs.push(dir);
   const codec = new CacheCodec();
   const options = { dir, maxBytes: 1024 * 1024, entryMaxBytes: 65536, codec, logger };
   const disk = new DiskTier(options); disks.push(disk);
@@ -48,9 +46,7 @@ it.each([true, false])('preserves storage accounting and stops retrying undeleta
 });
 
 it('reconciles an externally removed indexed file without claiming a physical prune', async () => {
-  const root = process.platform === 'win32' && process.env.LOCALAPPDATA
-    ? path.join(process.env.LOCALAPPDATA, 'Temp', 'opencode') : os.tmpdir();
-  const dir = fs.mkdtempSync(path.join(root, 'tricache-prune-missing-')); dirs.push(dir);
+  const dir = makeTestTempDir('tricache-prune-missing-'); dirs.push(dir);
   const codec = new CacheCodec(), options = { dir, maxBytes: 1048576, entryMaxBytes: 65536, codec, logger };
   const disk = new DiskTier(options); disks.push(disk);
   const now = Date.now(), data = codec.encode('payload');

@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { createClient } from 'redis';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { NodeRedisAdapter } from '../../src/adapters/node-redis.js';
 import { TriCacheStore } from '../../src/nestjs/tricache.store.js';
 import { NS, REDIS_URL, makeSvc, probe, redisUp, waitFor } from './redis-fixture.js';
+import { makeTestTempDir } from '../helpers/temp-dir.js';
 
 const d = redisUp ? describe : describe.skip;
 function deferred() {
@@ -102,9 +102,7 @@ d('LIVE Redis — production hardening', () => {
   });
 
   it('replays a saved stream cursor before exposing restored snapshot entries', async () => {
-    const tempRoot = process.platform === 'win32' && process.env.LOCALAPPDATA
-      ? path.join(process.env.LOCALAPPDATA, 'Temp', 'opencode') : os.tmpdir();
-    const dir = fs.mkdtempSync(path.join(tempRoot, 'tricache-live-snapshot-'));
+    const dir = makeTestTempDir('tricache-live-snapshot-');
     const snapshotPath = path.join(dir, 'snapshot');
     const streamKey = `tricache:stream:{${NS}}`;
     try {
