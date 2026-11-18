@@ -143,9 +143,11 @@ New remote entries contain values, tags, generations, and absolute expiry/SWR ti
 
 ---
 
-## 5. Pipelined Batch Reads (`EdgeCacheService.mget`)
+## 5. Batch Reads (`EdgeCacheService.mget`)
 
 In edge isolates, batch requests frequently require resolving multiple keys (e.g. tenant configurations, user claims, or localized product catalogs). `EdgeCacheService.mget()` resolves warm keys locally in isolate memory, falls back to remote HTTP storage (Upstash Redis or Cloudflare KV), and calls `fetchFn(missKeys)` **only for unfulfilled keys**:
+
+The current edge engine awaits individual `get()` calls sequentially; it does not use the adapter's optional `mget()` method. This API batches the remaining origin keys, not the remote storage reads. The Node engine's Redis pipeline behavior does not apply to this edge implementation.
 
 ```typescript
 const keys = ['tenant:org_1', 'tenant:org_2', 'tenant:org_3'];
@@ -180,5 +182,4 @@ await cache.invalidateTag('org:123:*');
 // Parent-child cascading invalidation
 await cache.invalidateTag('org:123', { cascade: true });
 ```
-
 

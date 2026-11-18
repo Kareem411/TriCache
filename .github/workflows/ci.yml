@@ -34,6 +34,9 @@ jobs:
       - name: Oxlint static analysis
         run: pnpm lint
 
+      - name: Benchmark harness static analysis
+        run: pnpm lint:bench
+
       - name: Strict TypeScript verification (src + tests)
         run: pnpm typecheck:all
 
@@ -147,6 +150,92 @@ jobs:
 
       - name: Package tarball dry-run verification
         run: pnpm pack --dry-run --json
+
+  container-resilience:
+    name: Container resilience contracts (Node 24)
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install dependencies
+        id: install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build package exercised inside Linux containers
+        id: build-package
+        run: pnpm build
+
+      - name: SIGTERM and stalled-write shutdown contracts
+        if: always() && steps.install.outcome == 'success' && steps.build-package.outcome == 'success'
+        run: pnpm test:shutdown-docker
+
+      - name: Non-root storage permission failure and recovery
+        if: always() && steps.install.outcome == 'success' && steps.build-package.outcome == 'success'
+        run: pnpm test:storage-docker
+
+      - name: Redis outage, singleflight, and restart recovery
+        if: always() && steps.install.outcome == 'success' && steps.build-package.outcome == 'success'
+        run: pnpm test:recovery-docker
+
+      - name: Actual spill-skip failure contract
+        if: always() && steps.install.outcome == 'success' && steps.build-package.outcome == 'success'
+        run: pnpm test:spill-failures
+
+      - name: Preserve container failure evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-resilience-${{ github.run_id }}
+          path: |
+            bench/results/shutdown/
+            bench/results/storage-permissions/
+            bench/results/redis-recovery/
+            bench/results/verified-spill-failures/
+          if-no-files-found: warn
+
+  benchmark-smoke:
+    name: Comparative benchmark smoke (Linux / Node 24)
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install pinned workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the library measured by the harness
+        run: pnpm build
+
+      - name: Validate all benchmark backends (not performance evidence)
+        run: pnpm bench:compare --quick --profiles pressure
+
+      - name: Validate spill-shadow diagnostic wiring (not performance evidence)
+        run: pnpm bench:compare --skip-build --quick --profiles pressure --spill-shadow --spill-shadow-calibration --spill-shadow-exploration --spill-shadow-phase-snapshots --spill-shadow-max-tracked 128 --spill-shadow-window-ms 500
+
+      - name: Preserve diagnostic artifacts even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-smoke-${{ github.run_id }}
+          path: bench/results/
+          if-no-files-found: warn
 
   publish:
     name: Publish to npm & GitHub Release

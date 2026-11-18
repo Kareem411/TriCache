@@ -101,6 +101,17 @@ export {
   type CategoryLimit,
   type SmartCacheEntry,
   type DiskCacheEntry,
+  type SpillAdmissionShadowOptions,
+  type SpillAdmissionShadowMetrics,
+  type SpillShadowReason,
+  type SpillShadowCensorReason,
+  type SpillShadowReasonOutcome,
+  type SpillCalibrationReason,
+  type SpillShadowFreshCost,
+  type SpillShadowCalibrationCosts,
+  type SpillShadowCalibrationMetrics,
+  type SpillExplorationReason,
+  type SpillShadowExplorationMetrics,
   type CacheHit,
   type EvictionReason,
   type CachePingResult,
@@ -154,4 +165,3 @@ export {
   type IpcMetricsPayload,
   type IIpcCacheProvider,
 } from './ipc-telemetry';
-

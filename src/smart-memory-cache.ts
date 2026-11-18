@@ -326,6 +326,9 @@ export class SmartMemoryCache {
 
   // ── Internal helpers ──────────────────────────────────────────────────────
 
+  /** Read-only approximate historical frequency; collisions and ageing apply. */
+  getFrequencyEstimate(key: string): number { return this.sketch.estimate(key); }
+
   private recalculateStats(): void {
     this.totalSize = 0;
     this.categoryCount.clear();

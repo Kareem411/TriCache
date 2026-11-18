@@ -1,3 +1,6 @@
+packages:
+  - bench/compare
+
 allowBuilds:
   esbuild: false
   msgpackr-extract: false

@@ -122,6 +122,7 @@ const cache = CacheService.create({
 
 ### Delivery and expiry boundaries
 
+- Local exact/pattern deletion and clearing fence cold Redis reads while asynchronous remote removal is pending, so an old value cannot be promoted back during that window. This is a per-process safeguard, not a peer-acknowledgment or successful-deletion guarantee during Redis failures; existing fail-open cache-error behavior remains explicit.
 - Call `await cache.ready()` before serving traffic. Readiness finishes the initial backplane attempt; inspect `cache.health()` for degraded transport state.
 - Streams replay retained events from concrete cursors, including cursors saved in snapshots. If retention has removed the cursor or events are missing, local state is conservatively flushed. Redis persistence, replication, and retention policy determine durability.
 - `awaitInvalidationBackplane: true` awaits publication and reports failures. It does not wait for every peer to apply an event, and is not exactly-once delivery. Cross-region callers should implement durable retry where required.

@@ -252,7 +252,7 @@ const cache = CacheService.create({
 });
 ```
 
-* **Zstandard (`'zstd'`)**: Powered by official WebAssembly build (`zstd-codec`), achieving 70–90% payload reduction with zero native C++ build requirements (`node-gyp`).
+* **Zstandard (`'zstd'`)**: Powered by a WebAssembly build (`zstd-codec`) with no native C++ build requirement. Compression ratio and CPU cost depend on payload shape; benchmark representative data before enabling it in a latency-sensitive path.
 * **LZ4 (`'lz4'`)**: Ultra-fast compression and decompression with negligible CPU overhead for latency-critical high-throughput microservices.
 * **Format Auto-Detection**: Magic header sniffing auto-detects Zstandard (`0x28 0xB5 0x2F 0xFD`), LZ4 (`0x04 0x22 0x4D 0x18`), and Gzip frames, enabling seamless algorithm transitions without cache purges.
 * **Pluggable Compressor**: Supply `customCompressor: { name, compress, decompress }` to plug in your own proprietary compression or serialization engine.

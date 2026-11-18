@@ -82,6 +82,8 @@ export default defineConfig({
       { text: 'Observability', link: '/observability' },
       { text: 'API', link: '/api-reference' },
       { text: 'Benchmarks', link: '/benchmarks' },
+      { text: 'Product Research', link: '/product-positioning-research' },
+      { text: 'Customer Discovery Kit', link: '/customer-discovery-kit' },
       {
         text: `v${pkg.version}`,
         items: [
@@ -124,6 +126,7 @@ export default defineConfig({
           { text: '/dev/shm Off-Heap tmpfs', link: '/kubernetes/dev-shm' },
           { text: 'Cgroup Memory Budgeting', link: '/kubernetes/cgroups' },
           { text: 'Liveness vs Readiness Probes', link: '/kubernetes/probes' },
+          { text: 'Tested Cloud Degradation', link: '/cloud-degradation-contract' },
           { text: 'Dynamic Latency Watchdog', link: '/kubernetes/watchdog' },
           { text: 'Ephemeral Eviction Defense', link: '/kubernetes/eviction-defense' },
           { text: 'Clustering & High Availability', link: '/clustering-high-availability' },
@@ -162,6 +165,8 @@ export default defineConfig({
         items: [
           { text: 'API Reference', link: '/api-reference' },
           { text: 'Benchmarks & Cloud ROI', link: '/benchmarks' },
+          { text: 'Product Positioning Research', link: '/product-positioning-research' },
+          { text: 'Customer Discovery Interview Kit', link: '/customer-discovery-kit' },
         ],
       },
       {

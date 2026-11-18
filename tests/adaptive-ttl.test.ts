@@ -1,20 +1,40 @@
-/**
- * Tests for the adaptive TTL feature (CacheOptions.adaptiveTtl).
- *
- * Key patterns:
- *  - CacheService.reset(opts) creates a fresh singleton WITH the given options.
- *  - Between sample iterations, cache.delete(key) evicts from L1 so the next
- *    get() is a miss and fetchFn fires again, recording a new latency sample.
- *  - CacheService.reset() (no args) at the end of each test clears the singleton.
- */
-import { describe, it, expect } from 'vitest';
-import { CacheService } from '../src/index';
+/** Adaptive TTL tests use an isolated local cache and a controlled fetch clock. */
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import { CacheService } from '../src/cache-service';
+import type { CacheOptions } from '../src/types';
+
+const caches: CacheService[] = [];
+const logger = { debug() {}, info() {}, warn() {}, error() {} };
+
+function makeCache(options: CacheOptions = {}): CacheService {
+  const cache = new CacheService({
+    disableRedis: true,
+    disableDisk: true,
+    compression: 'none',
+    oomProtection: false,
+    logger,
+    ...options,
+  });
+  caches.push(cache);
+  return cache;
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+});
+
+afterEach(async () => {
+  await Promise.all(caches.splice(0).map(cache => cache.destroy()));
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/** Returns a fetchFn that resolves after ~`delayMs` ms. */
+/** Returns a fetchFn that resolves after exactly `delayMs` on the fake clock. */
 function delayedFetch<T>(value: T, delayMs: number): () => Promise<T> {
   return () => new Promise<T>(resolve => setTimeout(() => resolve(value), delayMs));
 }
@@ -31,7 +51,9 @@ async function collectSamples(
 ): Promise<void> {
   for (let i = 0; i < n; i++) {
     if (i > 0) await cache.delete(key); // force L1 miss → fetchFn fires again
-    await cache.get(key, delayedFetch(`v${i}`, delayMs), 300);
+    const pending = cache.get(key, delayedFetch(`v${i}`, delayMs), 300);
+    await vi.advanceTimersByTimeAsync(delayMs);
+    await pending;
   }
 }
 
@@ -41,38 +63,35 @@ async function collectSamples(
 
 describe('adaptiveTtl', () => {
   it('is disabled by default — adaptiveTtl absent from metrics', async () => {
-    const cache = CacheService.reset(); // default options
-    await cache.get('key:1', delayedFetch('a', 5), 300);
+    const cache = makeCache();
+    await collectSamples(cache, 'key:1', 5, 1);
     expect(cache.metrics().adaptiveTtl).toBeUndefined();
-    CacheService.reset();
   });
 
   it('is absent from metrics when explicitly disabled', () => {
-    const cache = CacheService.reset({ adaptiveTtl: false });
+    const cache = makeCache({ adaptiveTtl: false });
     expect(cache.metrics().adaptiveTtl).toBeUndefined();
-    CacheService.reset();
   });
 
   it('enabled: true and trackedKeys = 1 after first fetch', async () => {
-    const cache = CacheService.reset({ adaptiveTtl: true });
-    await cache.get('user:1', delayedFetch({ id: 1 }, 5), 300);
+    const cache = makeCache({ adaptiveTtl: true });
+    await collectSamples(cache, 'user:1', 5, 1);
     const m = cache.metrics();
     expect(m.adaptiveTtl?.enabled).toBe(true);
     expect(m.adaptiveTtl?.trackedKeys).toBe(1);
-    CacheService.reset();
   });
 
   it('slowestKeys is empty until ≥ 5 samples are collected', async () => {
-    const cache = CacheService.reset({ adaptiveTtl: true });
+    const cache = makeCache({ adaptiveTtl: true });
     await collectSamples(cache, 'user:slow', 5, 4); // only 4 samples
     const m = cache.metrics();
     expect(m.adaptiveTtl?.trackedKeys).toBe(1);
     expect(m.adaptiveTtl?.slowestKeys).toHaveLength(0);
-    CacheService.reset();
+    expect(cache.ttl('user:slow')).toBe(300);
   });
 
   it('slowestKeys appears once ≥ 5 samples are collected', async () => {
-    const cache = CacheService.reset({
+    const cache = makeCache({
       adaptiveTtl: true,
       adaptiveTtlMultiplier: 10,
       adaptiveTtlMin: 1,
@@ -83,14 +102,14 @@ describe('adaptiveTtl', () => {
     expect(m.adaptiveTtl?.slowestKeys).toHaveLength(1);
     const entry = m.adaptiveTtl!.slowestKeys[0];
     expect(entry.key).toBe('user:slow');
-    expect(entry.p95Ms).toBeGreaterThan(0);
-    expect(entry.adaptedTtlSec).toBeGreaterThanOrEqual(1);
-    CacheService.reset();
+    expect(entry.p95Ms).toBe(5);
+    expect(entry.adaptedTtlSec).toBe(1);
+    expect(cache.ttl('user:slow')).toBe(1);
   });
 
   it('adaptiveTtlMin clamps derived TTL upward', async () => {
     // p95 ≈ 5ms × multiplier 0.001 = 0.005ms → clamped up to min 60 s
-    const cache = CacheService.reset({
+    const cache = makeCache({
       adaptiveTtl: true,
       adaptiveTtlMultiplier: 0.001,
       adaptiveTtlMin: 60,
@@ -99,12 +118,12 @@ describe('adaptiveTtl', () => {
     await collectSamples(cache, 'cfg:global', 5, 6);
     const entry = cache.metrics().adaptiveTtl?.slowestKeys[0];
     expect(entry?.adaptedTtlSec).toBe(60);
-    CacheService.reset();
+    expect(cache.ttl('cfg:global')).toBe(60);
   });
 
   it('adaptiveTtlMax clamps derived TTL downward', async () => {
     // p95 ≈ 50ms × multiplier 1000 = 50 000 ms → 50 s → clamped to max 30 s
-    const cache = CacheService.reset({
+    const cache = makeCache({
       adaptiveTtl: true,
       adaptiveTtlMultiplier: 1000,
       adaptiveTtlMin: 1,
@@ -112,36 +131,35 @@ describe('adaptiveTtl', () => {
     });
     await collectSamples(cache, 'cfg:global', 50, 6);
     const entry = cache.metrics().adaptiveTtl?.slowestKeys[0];
-    expect(entry?.adaptedTtlSec).toBeLessThanOrEqual(30);
-    CacheService.reset();
+    expect(entry?.adaptedTtlSec).toBe(30);
+    expect(cache.ttl('cfg:global')).toBe(30);
   });
 
   it('null/undefined fetch results are not tracked (negative caching)', async () => {
-    const cache = CacheService.reset({
+    const cache = makeCache({
       adaptiveTtl: true,
       notFoundTtl: 30,
     });
     for (let i = 0; i < 6; i++) {
-      await cache.get(`missing:${i}`, async () => null, 300);
+      await cache.get(`missing:${i}`, async () => i % 2 === 0 ? null : undefined, 300);
     }
     expect(cache.metrics().adaptiveTtl?.trackedKeys).toBe(0);
-    CacheService.reset();
   });
 
   it('respects adaptiveTtlMaxKeys — oldest key evicted when cap reached', async () => {
-    const cache = CacheService.reset({
+    const cache = makeCache({
       adaptiveTtl: true,
       adaptiveTtlMaxKeys: 2,
     });
-    await cache.get('a:1', delayedFetch(1, 5), 300);
-    await cache.get('b:2', delayedFetch(2, 5), 300);
-    await cache.get('c:3', delayedFetch(3, 5), 300); // should evict a:1
-    expect(cache.metrics().adaptiveTtl?.trackedKeys).toBeLessThanOrEqual(2);
-    CacheService.reset();
+    await collectSamples(cache, 'a:1', 5, 5);
+    await collectSamples(cache, 'b:2', 5, 5);
+    await collectSamples(cache, 'c:3', 5, 5); // should evict a:1
+    expect(cache.metrics().adaptiveTtl?.trackedKeys).toBe(2);
+    expect(cache.metrics().adaptiveTtl?.slowestKeys.map(entry => entry.key)).toEqual(['b:2', 'c:3']);
   });
 
   it('slowestKeys sorted descending by p95Ms', async () => {
-    const cache = CacheService.reset({
+    const cache = makeCache({
       adaptiveTtl: true,
       adaptiveTtlMultiplier: 1,
       adaptiveTtlMin: 1,
@@ -154,11 +172,10 @@ describe('adaptiveTtl', () => {
     expect(keys.length).toBe(2);
     expect(keys[0].p95Ms).toBeGreaterThanOrEqual(keys[1].p95Ms);
     expect(keys[0].key).toBe('slow:key');
-    CacheService.reset();
   });
 
   it('namespace prefix is stripped from slowestKeys entries', async () => {
-    const cache = CacheService.reset({
+    const cache = makeCache({
       adaptiveTtl: true,
       adaptiveTtlMultiplier: 1,
       adaptiveTtlMin: 1,
@@ -170,6 +187,52 @@ describe('adaptiveTtl', () => {
     for (const k of keys) {
       expect(k.key).not.toMatch(/^ns:/);
     }
-    CacheService.reset();
+    expect(keys[0].key).toBe('user:1');
+  });
+
+  it.each([
+    { latencyMs: 2000, multiplier: 20, min: 10, max: 86400, seconds: 40 },
+    { latencyMs: 200, multiplier: 20, min: 10, max: 86400, seconds: 10 },
+    { latencyMs: 2000, multiplier: 20, min: 10, max: 30, seconds: 30 },
+    { latencyMs: 2000, multiplier: 2.5, min: 1, max: 86400, seconds: 5 },
+    { latencyMs: 0, multiplier: 20, min: 1, max: 86400, seconds: 1 },
+  ])('stores and reports $seconds seconds for $latencyMs ms × $multiplier', async ({ latencyMs, multiplier, min, max, seconds }) => {
+    const cache = makeCache({
+      adaptiveTtl: true,
+      adaptiveTtlMultiplier: multiplier,
+      adaptiveTtlMin: min,
+      adaptiveTtlMax: max,
+    });
+    await collectSamples(cache, 'units', latencyMs, 5);
+    expect(cache.ttl('units')).toBe(seconds);
+    expect(cache.metrics().adaptiveTtl?.slowestKeys).toEqual([
+      { key: 'units', p95Ms: latencyMs, adaptedTtlSec: seconds },
+    ]);
+  });
+
+  it('expires at the derived TTL rather than a seconds-inflated deadline', async () => {
+    const cache = makeCache({ adaptiveTtl: true });
+    await collectSamples(cache, 'expiry', 2000, 5);
+    await vi.advanceTimersByTimeAsync(39_999);
+    expect(cache.getIfFresh('expiry')).toBe('v4');
+    await vi.advanceTimersByTimeAsync(2);
+    expect(cache.getIfFresh('expiry')).toBeNull();
+    expect(cache.ttl('expiry')).toBeNull();
+  });
+
+  it('adds SWR grace to the derived TTL without changing its units', async () => {
+    const cache = makeCache({ adaptiveTtl: true });
+    await collectSamples(cache, 'swr-units', 2000, 4);
+    await cache.delete('swr-units');
+    const pending = cache.get('swr-units', delayedFetch('stale-value', 2000), 300, { swr: 5 });
+    await vi.advanceTimersByTimeAsync(2000);
+    await pending;
+    expect(cache.ttl('swr-units')).toBe(45);
+    expect(cache.metrics().adaptiveTtl?.slowestKeys[0].adaptedTtlSec).toBe(40);
+    await vi.advanceTimersByTimeAsync(40_001);
+    expect(cache.getIfFresh('swr-units')).toBeNull();
+    expect(cache.has('swr-units')).toBe(true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(cache.has('swr-units')).toBe(false);
   });
 });

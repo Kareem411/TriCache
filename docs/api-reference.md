@@ -112,7 +112,7 @@ async set<T>(
 ```
 
 ### `cache.getIfFresh<T>(key)`
-Synchronous L1 RAM lookup. Returns the cached JS object if present and fresh, or `null` if absent, expired, or spilled to disk (0 nanoseconds async overhead).
+Synchronous L1 RAM lookup. Returns the cached JS object if present and fresh, or `null` if absent, expired, or spilled to disk. It does not query disk or Redis; lookup cost depends on the runtime and key path.
 
 ```typescript
 getIfFresh<T = unknown>(cacheKey: string): T | null
@@ -197,14 +197,14 @@ async mget<T>(
 #### Return Value:
 * `Promise<(T | undefined)[]>`: Deterministic array whose elements correspond 1:1 with the input `keys` array (`results[i]` represents `keys[i]`). Missing keys that are not returned by `fetchFn` are populated as `undefined`.
 
-#### Performance & Guarantees:
-* **Zero I/O Warm Path**: Keys resident in L1 RAM return references immediately without string deserialization.
-* **Pipelined L2 Batch**: L1 misses are fetched from Redis in a single network round-trip via `.multi().get(...)`.
-* **Tombstone Protection**: L1.5 disk lookups check active in-memory deletion tombstones (`_pendingDiskDeletes`) and pattern tombstones to prevent resurrection of recently invalidated data.
-* **Concurrent Backfill**: All newly fetched origin values are concurrently backfilled to L1 and L2 via `Promise.all` with TTL jitter.
+#### Behavior and operational notes:
+* **L1 hits**: Resident values avoid downstream tier I/O and serialization; application cloning and metadata work may still apply.
+* **L2 batch**: Unresolved L1 misses are grouped into Redis pipelines according to the configured driver/cluster path; round trips vary by backend and topology.
+* **Invalidation fencing**: Disk lookups check active local deletion and pattern tombstones. This is a per-process safeguard, not a guarantee of fleet-wide consistency or successful remote deletion during outages.
+* **Backfill**: Newly fetched values are backfilled to configured tiers subject to mutation fences, quotas, and asynchronous disk-write outcomes.
 
 ### `cache.mset<T>(entries)`
-Pipelined multi-key write across all tiers in a single network round-trip.
+Batch write across configured tiers. Redis batching depends on the selected driver and topology; disk writes are local queued operations.
 
 ```typescript
 async mset<T = unknown>(
@@ -425,7 +425,7 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `l1MaxBytes` | `number` | `200 MB` | Maximum heap allocated to L1 RAM |
 | `l1MaxEntries` | `number` | `2000` | Maximum item count in L1 |
 | `l1EvictionWatermark` | `number` | `0.9` (90%) | Proactive eviction threshold fraction |
-| `l1AdmissionPolicy` | `'wtinylfu' \| 'adaptive'` | `'wtinylfu'` | Cache admission algorithm |
+| `l1AdmissionPolicy` | `'wtinylfu' \| 'adaptive'` | `'adaptive'` | Cache admission algorithm; built-in presets select W-TinyLFU |
 | `categoryLimits` | `Record<string, CategoryLimit>` | `{}` | Per-prefix capacity limits |
 | `cloneStrategy` | `'none' \| 'structuredClone'` | `'none'` | Read safety: deep-clone values on return |
 | `frozen` | `boolean` | `false` | `Object.freeze()` on L1 hit in dev mode |
@@ -434,6 +434,9 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `diskCacheDir` | `string` | `/dev/shm` / tmp | Filesystem path for off-heap disk files |
 | `diskMaxBytes` | `number` | `500 MB` | Total disk quota before pruning |
 | `diskLatencyWatchdog` | `boolean` | `true` | Graduated latency watchdog comparing disk vs Redis |
+| `spillAdmissionShadow` | `boolean \| SpillAdmissionShadowOptions` | `false` | Bounded cost/reuse diagnostics; proposals never skip writes or change admission |
+| `verifiedSpillExperiment` | `boolean` | `false` | **Experimental enforcement:** requires enabled disk and read-write Redis; bounded proof may omit eligible disk saves. Redis loss after proof can turn a disk hit into an origin fetch. |
+| `verifiedSpillCandidate` | `'all' \| 'repeat-only'` | `'all'` | Experimental opt-in refinement: `'repeat-only'` only probes eviction entries with at least two L1 hits; filtered entries are spilled normally. Requires `verifiedSpillExperiment: true`. The hit threshold is a candidate filter, not a reuse guarantee. |
 | `failReadinessOnDegraded` | `boolean` | `false` | Return `healthy: false` when degraded (for `/ready`) |
 | **L2 (Redis / Valkey)** | | | |
 | `redisHost` | `string` | `'127.0.0.1'` | Redis host (falls back to `REDIS_HOST`) |
@@ -456,12 +459,15 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `customCompressor` | `CustomCompressor` | `undefined` | Pluggable custom compressor engine (`{ name, compress, decompress }`) |
 | **Fleet Resilience** | | | |
 | `namespace` | `string` | `''` | Cluster tenant key prefix |
-| `tagStrategy` | `'set' \| 'generational'` | `'generational'` | $O(1)$ generational tag versioning |
+| `tagStrategy` | `'set' \| 'generational'` | `'set'` | Set-based invalidation, or optional concrete generational version bumps |
 | `hierarchicalTags` | `boolean` | `false` | Automatically expand tags into ancestor namespaces (e.g. `'org:1:dept:2'` $\rightarrow$ `'org'`, `'org:1'`, `'org:1:dept'`) |
 | `tagHierarchyDelimiter` | `string` | `':'` | Separator used for splitting hierarchical tags |
 | `ttlJitterFactor` | `number` | `0.0` | Randomize TTL by $\pm \text{factor} \times \text{ttl}$ |
-| `adaptiveTtl` | `boolean` | `false` | Autonomous p95 fetch latency TTL tuning |
-| `autoPipeline` | `boolean` | `false` | Zero-latency microtask Redis command batching |
+| `adaptiveTtl` | `boolean` | `false` | Cost-based p95 fetch latency TTL tuning after five samples |
+| `adaptiveTtlMultiplier` | `number` | `20` | Dimensionless factor: `p95Ms * multiplier` yields TTL milliseconds before clamping |
+| `adaptiveTtlMin` | `number` | `10` | Minimum derived TTL, in seconds |
+| `adaptiveTtlMax` | `number` | `86400` | Maximum derived TTL, in seconds; configure for acceptable staleness |
+| `autoPipeline` | `boolean` | `false` | Microtask Redis command batching without an added timer interval |
 | `maxPipelineBatchSize` | `number` | `100` | Immediate flush batch size threshold |
 | `awaitInvalidationBackplane` | `boolean` | `false` | Await backplane broadcast on mutations (`set`, `delete`, `clear`, `invalidateTag`) |
 | `lockFailClosed` | `boolean` | `false` | Fails closed (throws) on Redis errors during `cache.lock()` (prevents split-brain) |
@@ -469,6 +475,54 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `ipcSocketPath` | `string` | `undefined` | Custom Unix domain socket or Windows named pipe |
 | `crossRegion` | `CrossRegionRelayOptions` | `undefined` | Multi-cluster cross-region invalidation relay |
 | `remoteSnapshot` | `RemoteSnapshotOptions` | `undefined` | S3 / Cloudflare R2 snapshot persistence |
+
+### Spill Admission Shadow (Experimental Diagnostics)
+
+```typescript
+const cache = CacheService.create({
+  // Keep your existing Redis, encryption, and resource configuration.
+  disableDisk: false,
+  spillAdmissionShadow: { maxTrackedEntries: 1024, observationWindowMs: 5000 },
+});
+const evidence = cache.metrics().disk.admissionShadow;
+```
+
+This is **not an enforced admission policy**. Existing writes, quotas, encryption, expiry, invalidation fences, and queue reservations remain in control. Without usable Redis, the heuristic proposes retaining spill rather than assuming a remote fallback exists. The option requires an enabled disk tier, including serverless runtime detection.
+
+- `maxTrackedEntries`: integer **1–4096**, default **1024**. Only instance-salted fixed-length digests and scalar version/timing metadata are retained; metrics expose aggregates, never keys or values. No tracker or observer is created when disabled.
+- `observationWindowMs`: integer **100–300000**, default **5000**. The window starts at physical commit and is bounded by original expiry. Only the first accepted, version-matched disk reuse is credited; its disk read must have started after that preparation committed, so asynchronous validation cannot credit an older read to a new same-version spill. `get`, `peek`, and disk-fallback `mget` reads are covered; this does not measure every future access.
+- `proposals`: heuristic spill/skip decisions and fixed reason counters. Prepared proposals exclude entries rejected by existing guards before preparation. Approximate frequency, remaining TTL, sampled resource headroom, write pressure, and measured costs inform the proposal; the reuse estimate is **not calibrated**.
+- `byReason` (observation version 2): per-reason prepared/reused/window-non-reuse/censored/open rows. All rows balance with proposal-cohort totals. Earlier aggregate-only artifacts do not contain this evidence.
+- `observations`: observed reuse, no observed reuse **within the bounded window**, and censored outcomes, split by proposed spill/skip. Capacity loss, replacement, invalidation, known pruning/missing files, uncommitted writes, unverifiable versions, and shutdown are censored. Open/pending records are not negative evidence. A normal promotion consumes its disk file; it is credited only after read validation, not mistaken for pruning.
+- `costs`: rolling 64-sample wall-time means. Preparation includes serialization/crypto/hash/path work; physical save includes the actual task's filesystem/index/version maintenance and final cleanup, even if the caller timed out earlier. Only committed tasks calibrate save cost. Preparation-to-task-start delay includes observer and queue overhead. Validated disk-load and single Redis-read costs are distinct from Redis batch duration. These are **not exclusive CPU accounting or hypothetical request savings**.
+- `resources`: headroom sampled at most every 250ms while preparing spills. Cgroup readings, RSS estimates, and unavailable accounting are identified separately. The metadata cap is not an exact heap-byte guarantee; measure total process/container use.
+
+Diagnostics add overhead. Use the [comparison methodology](https://github.com/Kareem411/TriCache/blob/main/bench/compare/README.md) and `--spill-shadow` to inspect evidence; diagnostic trials cannot become adaptive-policy speed or savings claims.
+
+#### Optional paired calibration candidate
+
+```typescript
+const cache = new CacheService({
+  // Keep your existing Redis and resource settings.
+  disableDisk: false,
+  spillAdmissionShadow: { maxTrackedEntries: 1024, observationWindowMs: 5000, calibration: true },
+});
+const candidate = cache.metrics().disk.admissionShadow?.calibration;
+```
+
+`calibration` defaults to `false`. It adds a **non-enforcing** `cohort-cost-v1` proposal alongside the unchanged v0 reference. The candidate uses actual local hit-count cold/repeat cohorts rather than treating sketch frequency as exact reuse, and counts at most one avoided remote read per write episode. It retains unknown, stale-cost, or reuse-heavy cases conservatively. Its fixed small-entry/rare-reuse heuristic is not a statistically calibrated predictor or a bound on future Redis latency.
+
+Two 256-outcome rings and fixed cost windows remain bounded. Censored, partial-window, and unmodelled-size outcomes are excluded from learning; bulk invalidation retires history with explicit accounting. No extra Redis probes, payloads, raw keys, timers, or unbounded history are added. Both proposal policies share the same actual writes and observations, so better shadow counts are not realized CPU/p99/Redis savings. The [calibration protocol](https://github.com/Kareem411/TriCache/blob/main/bench/compare/CALIBRATION.md) lists frozen settings and interpretation limits.
+
+#### Optional selected-feedback exploration
+
+Set `spillAdmissionShadow: { calibration: true, exploration: true }` on a fresh instance to add `cohort-explore-v2`; both switches default to `false`. This is still **diagnostic only**. Actual cache writes/admission remain unchanged, and no Redis probe or new background timer is introduced.
+
+The v2 learner uses only would-retain/exploration feedback. Other actual outcomes stay in aggregate reason matrices as audit-only evidence. A tracked would-skip key being requested can retire cohort evidence and cause conservative retention; read intent is not credited as successful reuse. The existing capped episode map supplies salted identity and at-most-once demand signaling, not a new unbounded key history.
+
+Frozen limits: every 32nd eligible suggestion can select exploratory retention, at most 8 in a sliding second and 4 unresolved observations; at most 32 cohort skips without selected feedback; 1000ms demand cooldown. If evidence or an exploration budget is unavailable, retain conservatively, subject to existing resource/critical/no-Redis guards. Physical-cost calibration excludes unselected completions and cannot guess costs for lost tracking metadata. These limits are not a production loss-rate guarantee.
+
+Use `metrics().disk.admissionShadow?.exploration` for fixed settings, all proposal outcomes, selected/excluded learning counts, guard state, and costs. The [checkpoint/exploration protocol](https://github.com/Kareem411/TriCache/blob/main/bench/compare/EXPLORATION.md) explains why this is not an enforcing-policy simulation and how benchmark phase snapshots preserve in-flight ambiguity.
 
 ---
 

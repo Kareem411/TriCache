@@ -1,6 +1,7 @@
 import type { RemoteSnapshotOptions } from './remote-snapshot';
 import type { CrossRegionRelayOptions } from './cross-region';
 import type { CompressionAlgorithm, CustomCompressor } from './compression';
+import type { VerifiedSpillGateSnapshot } from './verified-spill-gate';
 
 /**
  * tricache — shared types and interfaces
@@ -178,6 +179,155 @@ export interface DiskCacheEntry {
   dependsOn?: string[];
 }
 
+/** Diagnostic only: proposals never change admission, values, TTLs, or writes. */
+export interface SpillAdmissionShadowOptions {
+  /** Maximum retained fixed-length key digests; integer 1–4096. Default: 1024. */
+  maxTrackedEntries?: number;
+  /** Observe a stored entry for this long, bounded by its original expiry. Default: 5000ms; range 100–300000ms. */
+  observationWindowMs?: number;
+  /** Compare an experimental cohort-cost candidate alongside v0; shadow only, no extra probes. Default: false. */
+  calibration?: boolean;
+  /** Add a diagnostic selected-feedback/exploration candidate; requires calibration. Default: false. */
+  exploration?: boolean;
+}
+
+export type SpillShadowReason = 'redis-unavailable' | 'critical' | 'memory-pressure' | 'write-pressure'
+  | 'expiring' | 'low-reuse' | 'insufficient-cost-samples' | 'cost-exceeds-benefit' | 'positive-benefit';
+
+export type SpillShadowCensorReason = 'capacity' | 'superseded' | 'invalidation' | 'uncommitted' | 'removed'
+  | 'version-mismatch' | 'unverifiable-version' | 'shutdown';
+
+export interface SpillShadowReasonOutcome {
+  proposal: 'spill' | 'skip';
+  prepared: number;
+  reused: number;
+  noObservedReuseWithinWindow: number;
+  censored: number;
+  open: number;
+}
+
+export type SpillCalibrationReason = 'redis-unavailable' | 'critical' | 'memory-pressure' | 'write-pressure' | 'expiring'
+  | 'unmodelled-size' | 'insufficient-reuse-evidence' | 'cohort-has-reuse' | 'insufficient-cost-samples'
+  | 'stale-cost-samples' | 'cost-not-justified' | 'cohort-low-reuse';
+
+export interface SpillShadowFreshCost {
+  samples: number;
+  meanMs: number | null;
+  maxMs: number | null;
+  lastSampleAgeMs: number | null;
+}
+
+export interface SpillShadowCalibrationCosts {
+  preparation: SpillShadowFreshCost;
+  physicalSave: SpillShadowFreshCost;
+  redisSingleRead: SpillShadowFreshCost;
+}
+
+/** Two proposed policies observe the same actual stored episodes; neither is enforced. */
+export interface SpillShadowCalibrationMetrics {
+  mode: 'shadow';
+  policyVersion: 'cohort-cost-v1';
+  settings: {
+    maxEntryBytes: number;
+    minReuseObservations: number;
+    reuseWindowSamples: number;
+    maxReuseAgeMs: number;
+    maxSmoothedReuseFraction: number;
+    minCostSamples: number;
+    maxCostAgeMs: number;
+  };
+  prepared: number;
+  tracked: number;
+  trackedByProposal: { spill: number; skip: number };
+  proposals: { spill: number; skip: number; spillBytes: number; skipBytes: number; reasons: Record<SpillCalibrationReason, number> };
+  observations: {
+    spill: { reused: number; noObservedReuseWithinWindow: number; censored: number };
+    skip: { reused: number; noObservedReuseWithinWindow: number; censored: number };
+  };
+  byReason: Record<SpillCalibrationReason, SpillShadowReasonOutcome>;
+  learning: {
+    cold: { resolvedSamples: number; recentSamples: number; recentReused: number; smoothedReuseFraction: number | null };
+    repeat: { resolvedSamples: number; recentSamples: number; recentReused: number; smoothedReuseFraction: number | null };
+    excludedCensored: number;
+    excludedPartialWindow: number;
+    excludedUnmodelledSize: number;
+    retiredSamples: number;
+  };
+  /** Recent passive single-read attempts include misses; not a bound on future Redis latency or exclusive CPU. */
+  costs: SpillShadowCalibrationCosts;
+}
+
+export type SpillExplorationReason = SpillCalibrationReason | 'exploration-admit' | 'feedback-pending'
+  | 'exploration-budget-guard' | 'reuse-demand-guard';
+
+/** Ground-truth outcomes remain visible, but the learner uses only would-retain/exploration feedback. */
+export interface SpillShadowExplorationMetrics {
+  mode: 'shadow';
+  policyVersion: 'cohort-explore-v2';
+  calibrationSettings: SpillShadowCalibrationMetrics['settings'];
+  settings: { everyEligible: number; maxPerSecond: number; maxPending: number; maxUnconfirmedSkips: number; demandCooldownMs: number };
+  prepared: number;
+  tracked: number;
+  trackedByProposal: { spill: number; skip: number };
+  proposals: { spill: number; skip: number; spillBytes: number; skipBytes: number; reasons: Record<SpillExplorationReason, number> };
+  observations: SpillShadowCalibrationMetrics['observations'];
+  byReason: Record<SpillExplorationReason, SpillShadowReasonOutcome>;
+  learning: SpillShadowCalibrationMetrics['learning'] & { excludedNotSelected: number };
+  guard: {
+    demandSignals: number;
+    unconfirmedSkips: { cold: number; repeat: number };
+    cooldownRemainingMs: { cold: number; repeat: number };
+    explorationAdmits: number;
+    explorationFinished: number;
+    pendingExplorations: number;
+    peakPendingExplorations: number;
+    rateWindowAdmits: number;
+  };
+  costs: SpillShadowCalibrationCosts;
+}
+
+/** Bounded, aggregate shadow evidence. No keys, values, or per-entry forecasts are exposed. */
+export interface SpillAdmissionShadowMetrics {
+  mode: 'shadow';
+  policyVersion: 'reuse-cost-v0';
+  observationVersion: 2;
+  maxTrackedEntries: number;
+  observationWindowMs: number;
+  prepared: number;
+  tracked: number;
+  trackedByProposal: { spill: number; skip: number };
+  peakTracked: number;
+  pending: number;
+  proposals: { spill: number; skip: number; spillBytes: number; skipBytes: number; reasons: Record<SpillShadowReason, number> };
+  observations: {
+    spill: { reused: number; noObservedReuseWithinWindow: number; censored: number };
+    skip: { reused: number; noObservedReuseWithinWindow: number; censored: number };
+  };
+  censored: Record<SpillShadowCensorReason, number>;
+  byReason: Record<SpillShadowReason, SpillShadowReasonOutcome>;
+  /** Present only when calibration was explicitly requested. */
+  calibration?: SpillShadowCalibrationMetrics;
+  /** Present only for explicitly requested diagnostic exploration; never controls writes. */
+  exploration?: SpillShadowExplorationMetrics;
+  writes: { stored: number; obsolete: number; failed: number; dropped: number };
+  costs: {
+    /** Rolling sampled wall times, not exclusive CPU or hypothetical request savings. */
+    preparationMeanMs: number | null;
+    physicalSaveMeanMs: number | null;
+    queueWaitMeanMs: number | null;
+    diskLoadMeanMs: number | null;
+    redisSingleReadMeanMs: number | null;
+    redisBatchReadMeanMs: number | null;
+    samples: { preparation: number; physicalSave: number; diskLoad: number; redisSingleRead: number; redisBatchRead: number };
+  };
+  resources: {
+    source: 'cgroup' | 'rss-estimate' | 'unavailable';
+    usedBytes: number | null;
+    limitBytes: number | null;
+    sampleAgeMs: number | null;
+  };
+}
+
 // ─── Metrics snapshot ────────────────────────────────────────────────────────
 
 /**
@@ -307,6 +457,10 @@ export interface CacheMetrics {
     sizeKB: number;
     maxKB: number;
     disabled: boolean;
+    /** Present only for opt-in spill shadow diagnostics; never an enforced policy. */
+    admissionShadow?: SpillAdmissionShadowMetrics;
+    /** Present only for the explicit verified-spill experiment; default is absent. */
+    verifiedSpillExperiment?: VerifiedSpillGateSnapshot & { candidate: 'all' | 'repeat-only'; candidateFiltered: number };
     latencyWatchdog?: {
       bypassActive: boolean;
       bypassStage: 0 | 1 | 2 | 3;
@@ -403,7 +557,7 @@ export interface CacheOptions {
    *  - `'wtinylfu'`: Window TinyLFU admission policy (popularized by Caffeine) providing
    *                 mathematical scan resistance and burst recency absorption.
    *  - `'adaptive'`: Adaptive LFU x LRU x priority reservoir sampling.
-   * Default: `'wtinylfu'`
+   * Default: `'adaptive'`; all built-in presets explicitly select `'wtinylfu'`.
    */
   l1AdmissionPolicy?: 'wtinylfu' | 'adaptive';
 
@@ -441,6 +595,20 @@ export interface CacheOptions {
    * Default: 5000 ms
    */
   diskCircuitBreakerCooldownMs?: number;
+  /**
+   * Opt-in cost/reuse diagnostics for spill admission. Default: false.
+   * Records bounded proposals and actual validated disk reuse; never skips a write.
+   * Adds measurement overhead. Not supported when disk is disabled.
+   */
+  spillAdmissionShadow?: boolean | SpillAdmissionShadowOptions;
+  /**
+   * EXPERIMENTAL: verify a live Redis fallback before omitting eligible disk spills.
+   * Redis loss after verification can turn an otherwise disk hit into an origin fetch.
+   * Default: false. Requires enabled disk and read-write Redis; encryption is unsupported.
+   */
+  verifiedSpillExperiment?: boolean;
+  /** EXPERIMENTAL candidate filter: only probe entries observed at least twice in L1. Default: 'all'. */
+  verifiedSpillCandidate?: 'all' | 'repeat-only';
   /**
    * Enable dynamic tier latency watchdog.
    * Compares disk read latency against Redis and automatically sheds traffic to Redis when disk slows down.
@@ -860,17 +1028,19 @@ export interface CacheOptions {
 
   /**
    * When `true`, tricache tracks per-key fetch latency in a rolling ring buffer
-   * and automatically derives an optimal TTL from the p95 fetch duration:
+   * and derives a cost-based TTL from the p95 fetch duration:
    *
    * ```
-   * adaptedTtl = clamp(p95LatencyMs × adaptiveTtlMultiplier, adaptiveTtlMin, adaptiveTtlMax)
+   * adaptedTtlMs = clamp(round(p95LatencyMs × adaptiveTtlMultiplier),
+   *                      adaptiveTtlMin × 1000, adaptiveTtlMax × 1000)
    * ```
    *
    * The caller-supplied `ttlSeconds` is used until at least 5 samples are collected
    * for a key, then the library takes over TTL management autonomously.
    *
-   * Expensive keys (slow DB queries) get cached longer; cheap keys stay close to
-   * their base TTL. Callers no longer need to reason about individual TTL values.
+   * More expensive keys receive longer derived TTLs than cheaper keys, subject
+   * to the configured bounds. Fetch latency does not establish data freshness:
+   * choose adaptiveTtlMin/Max to match your application's stale-data tolerance.
    *
    * Default: `false`.
    */
@@ -891,11 +1061,13 @@ export interface CacheOptions {
   adaptiveTtlMax?: number;
 
   /**
-   * `p95FetchLatencyMs × adaptiveTtlMultiplier = adaptedTtlSeconds`.
+   * Dimensionless factor: `p95FetchLatencyMs × adaptiveTtlMultiplier = adaptedTtlMs`
+   * before applying the minimum and maximum (configured in seconds).
    *
    * Intuition: a 200 ms p95 fetch with the default multiplier of 20 yields a
-   * 4-second TTL. A 2 000 ms fetch yields 40 seconds. Increase the multiplier
-   * if you want the cache to absorb more upstream pressure.
+   * 4-second derived TTL, raised to 10 seconds by the default minimum.
+   * A 2 000 ms fetch yields 40 seconds. Increase the multiplier if you want
+   * the cache to absorb more upstream pressure, within your freshness bounds.
    *
    * Default: `20`.
    */

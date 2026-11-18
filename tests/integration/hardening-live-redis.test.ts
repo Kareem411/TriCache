@@ -140,6 +140,21 @@ d('LIVE Redis — production hardening', () => {
     expect(warm.getIfFresh('ttl-warm')).toBeNull();
   });
 
+  it('stores adaptive TTLs in milliseconds consistently with the reported fetch cost', async () => {
+    const cache = makeSvc({ adaptiveTtl: true, adaptiveTtlMin: 2, adaptiveTtlMax: 60 });
+    for (let sample = 0; sample < 5; sample++) {
+      if (sample > 0) await cache.delete('adaptive-live');
+      await cache.get('adaptive-live', () => new Promise<string>(resolve => setTimeout(() => resolve('value'), 25)), 300);
+    }
+    const entry = cache.metrics().adaptiveTtl?.slowestKeys.find(item => item.key === 'adaptive-live');
+    expect(entry).toBeDefined();
+    const expectedMs = Math.max(2000, Math.min(60000, entry!.p95Ms * 20));
+    expect(entry!.adaptedTtlSec).toBe(Math.round(expectedMs / 1000));
+    const remaining = await probe.pTTL(`${NS}:adaptive-live`);
+    expect(remaining).toBeGreaterThan(expectedMs - 1000);
+    expect(remaining).toBeLessThanOrEqual(expectedMs);
+  });
+
   it('touches a generational hash without leaving its encoded expiry behind', async () => {
     const writer = makeSvc({ tagStrategy: 'generational' });
     const peer = makeSvc({ tagStrategy: 'generational' });

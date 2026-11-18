@@ -1,9 +1,11 @@
 /**
- * Cloud ROI & Fleet Financial Simulation (Mulberry32 PRNG Seeded)
+ * Illustrative Cloud ROI Model (Mulberry32 PRNG Seeded)
  *
- * Simulates real-world enterprise container workload against:
- *   1. Traditional Single-Tier Redis Architecture
- *   2. TriCache 3-Tier Architecture (L1 RAM + /dev/shm DiskTier + L2 Redis + Latency Watchdog)
+ * Compares a single-tier model with a simplified three-tier Set-based model.
+ * Does not execute TriCache, Redis, disk I/O, TTL/SWR, singleflight, admission
+ * policies, invalidation traffic, serialization, compression, or watchdogs.
+ * Latencies, payload bytes, pricing, and Redis downsizing are assumptions;
+ * additional application CPU/memory and operational costs are excluded.
  *
  * Workload characteristics:
  *   - Adversarial Zipfian distribution (N = 10,000 keys, skew s = 0.99)
@@ -105,9 +107,9 @@ function runSimulation(useTriCache: boolean, requests: number, seed = 0xdeadbeef
   const zipf = new ZipfianGenerator(10_000, 0.99);
 
   // Simulated caches
-  // L1 RAM capacity: 3,000 entries (approx. 30% of Zipfian working set)
+  // Modeled L1 capacity: 1,500 entries (15% of the Zipfian key set).
   const l1Cache = new Set<string>();
-  // Disk /dev/shm capacity: 5,000 entries (evicted L1 overflow)
+  // Modeled spill capacity: 4,000 entries (evicted L1 overflow).
   const diskCache = new Set<string>();
   // Redis: holds all active cached items
   const redisCache = new Set<string>();
@@ -268,16 +270,16 @@ function calculateAwsFinancials(baseline: SimulationResults, tricache: Simulatio
 
   // AWS ElastiCache Cluster Sizing:
   // Baseline (100% of read traffic hits Redis over VPC):
-  // Requires 3x cache.r6g.xlarge (Multi-AZ with read replicas to absorb IOPS/network):
+  // Assumed 3x cache.r6g.xlarge, not a measured capacity requirement:
   // $0.398/hr * 3 nodes * 730 hrs/mo * 12 mo = $10,459.44/yr
   const baselineRedisClusterAnnual = 0.398 * 3 * 730 * 12;
 
-  // TriCache (85%+ absorbed by in-process RAM and /dev/shm):
-  // Downsizes to 2x cache.r6g.large:
+  // Assumed smaller cluster for the three-tier model; this downsizing is not
+  // derived from command reduction or validated against a capacity benchmark:
   // $0.199/hr * 2 nodes * 730 hrs/mo * 12 mo = $3,486.48/yr
   const tricacheRedisClusterAnnual = 0.199 * 2 * 730 * 12;
 
-  // Memory/CPU overprovisioning buffer saved:
+  // Only Redis node fees and modeled transfer: extra pod RAM/CPU is excluded.
   const baselineAnnualCost = baselineRedisClusterAnnual + baselineVpcCost;
   const tricacheAnnualCost = tricacheRedisClusterAnnual + tricacheVpcCost;
   const annualSavings = baselineAnnualCost - tricacheAnnualCost;
@@ -307,8 +309,10 @@ function formatNumber(n: number): string {
 export function runCloudRoiSimulation(): void {
   const REQUEST_COUNT = 100_000;
   console.log('='.repeat(80));
-  console.log('  TRICACHE FINANCIAL ROI & ADVERSARIAL CLOUD SIMULATION');
+  console.log('  TRICACHE ILLUSTRATIVE CLOUD ROI MODEL');
   console.log('='.repeat(80));
+  console.log('  Not measured TriCache performance: Set-based tiers and assumed latencies.');
+  console.log('  Redis downsizing/pricing are assumptions; extra pod CPU/RAM is excluded.');
   console.log('  Parameters:');
   console.log('   - Seed:                      0xDEADBEEF (Mulberry32 PRNG)');
   console.log('   - Workload Distribution:     Adversarial Zipfian (N=10,000, skew s=0.99)');
@@ -324,9 +328,9 @@ export function runCloudRoiSimulation(): void {
   const tricache = runSimulation(true, REQUEST_COUNT);
   const costs = calculateAwsFinancials(baseline, tricache);
 
-  console.log('\n[1] OPERATIONAL THROUGHPUT & TIER DISTRIBUTION');
+  console.log('\n[1] MODELED TIER DISTRIBUTION & COMMAND COUNTS');
   console.log('+--------------------------+---------------------+---------------------+');
-  console.log('| Metric                   | Single-Tier Redis   | TriCache 3-Tier     |');
+  console.log('| Metric                   | Single-Tier Model   | Three-Tier Model    |');
   console.log('+--------------------------+---------------------+---------------------+');
   console.log(`| L1 RAM Hits              | 0 (0.0%)            | ${formatNumber(tricache.l1Hits)} (${((tricache.l1Hits / REQUEST_COUNT) * 100).toFixed(1)}%)        |`);
   console.log(`| L1.5 /dev/shm Disk Hits  | 0 (0.0%)            | ${formatNumber(tricache.diskHits)} (${((tricache.diskHits / REQUEST_COUNT) * 100).toFixed(1)}%)        |`);
@@ -336,18 +340,18 @@ export function runCloudRoiSimulation(): void {
   console.log(`| Redis Command Reduction  | Baseline (0.0%)     | -${costs.redisCmdReductionPct.toFixed(1)}%               |`);
   console.log('+--------------------------+---------------------+---------------------+');
 
-  console.log('\n[2] LATENCY DISTRIBUTION COMPRESSION');
+  console.log('\n[2] ASSUMED LATENCY DISTRIBUTIONS');
   console.log('+--------------------------+---------------------+---------------------+');
-  console.log('| Percentile               | Single-Tier Redis   | TriCache 3-Tier     |');
+  console.log('| Percentile               | Single-Tier Model   | Three-Tier Model    |');
   console.log('+--------------------------+---------------------+---------------------+');
   console.log(`| p50 (Median)             | ${baseline.p50Ms.toFixed(2)} ms             | ${tricache.p50Ms.toFixed(2)} ms             |`);
   console.log(`| p95                      | ${baseline.p95Ms.toFixed(2)} ms             | ${tricache.p95Ms.toFixed(2)} ms             |`);
   console.log(`| p99                      | ${baseline.p99Ms.toFixed(2)} ms            | ${tricache.p99Ms.toFixed(2)} ms            |`);
   console.log('+--------------------------+---------------------+---------------------+');
 
-  console.log('\n[3] AWS CLOUD FINANCIAL ROI (Scaled to 100M req/day fleet)');
+  console.log('\n[3] ILLUSTRATIVE AWS COSTS (Assumed 100M req/day fleet)');
   console.log('+-------------------------------------+------------------+------------------+');
-  console.log('| Cloud Infrastructure Line Item      | Single-Tier      | TriCache 3-Tier  |');
+  console.log('| Cloud Infrastructure Line Item      | 1-Tier Model     | 3-Tier Model     |');
   console.log('+-------------------------------------+------------------+------------------+');
   console.log(`| AWS ElastiCache Cluster Instance    | 3x r6g.xlarge    | 2x r6g.large     |`);
   console.log(`| ElastiCache Annual Instance Cost    | ${formatCurrency(10459.44).padEnd(16)} | ${formatCurrency(3486.48).padEnd(16)} |`);
@@ -356,12 +360,14 @@ export function runCloudRoiSimulation(): void {
   console.log('+-------------------------------------+------------------+------------------+');
   console.log(`| TOTAL ANNUAL CLOUD INFRASTRUCTURE   | ${formatCurrency(costs.baselineAnnualCost).padEnd(16)} | ${formatCurrency(costs.tricacheAnnualCost).padEnd(16)} |`);
   console.log('+-------------------------------------+------------------+------------------+');
-  console.log(`| NET ANNUAL SAVINGS WITH TRICACHE    | ->               | ${formatCurrency(costs.annualSavings).padEnd(16)} |`);
+  console.log(`| MODELED ANNUAL SAVINGS (ASSUMED)    | ->               | ${formatCurrency(costs.annualSavings).padEnd(16)} |`);
   console.log('+-------------------------------------+------------------+------------------+');
 
-  console.log('\nExecutive Takeaway:');
-  console.log(`TriCache absorbs ${(costs.redisCmdReductionPct).toFixed(1)}% of Redis command volume in local RAM and POSIX shared memory,`);
-  console.log(`saving ${formatCurrency(costs.annualSavings)} / year per cluster while dropping p95 response times from ${baseline.p95Ms.toFixed(2)}ms to ${tricache.p95Ms.toFixed(2)}ms.`);
+  console.log('\nModel Takeaway (conditional on the assumptions):');
+  console.log(`Local tiers avoid ${costs.redisCmdReductionPct.toFixed(1)}% of modeled Redis commands.`);
+  console.log(`Assumed cluster downsizing yields ${formatCurrency(costs.annualSavings)} / year in modeled savings.`);
+  console.log(`Modeled p95 changes from ${baseline.p95Ms.toFixed(2)}ms to ${tricache.p95Ms.toFixed(2)}ms; DB miss counts are unchanged.`);
+  console.log('This does not prove production savings, feasible downsizing, or superiority to a two-tier cache.');
   console.log('='.repeat(80) + '\n');
 }
 

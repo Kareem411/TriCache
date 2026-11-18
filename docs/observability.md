@@ -6,7 +6,7 @@
 
 ## 1. Visual Single-Page Web Dashboard (`tricache/dashboard`)
 
-TriCache includes an enterprise-ready visual administration suite with **zero external CDN dependencies** (100% self-contained and air-gappable).
+TriCache includes a self-contained visual administration dashboard with no external CDN dependencies. Review authentication, network exposure, and deployment policy before enabling administrative access.
 
 ![Visual Single-Page Web Dashboard](/docs/Cache_observability_dashboard_di…_20260910213742.jpeg)
 

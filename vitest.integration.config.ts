@@ -13,7 +13,7 @@ export default defineConfig({
     globals:     false,
     environment: 'node',
     include:     ['tests/integration/**/*.test.ts'],
-    exclude:     [],
+    exclude:     ['tests/integration/verified-spill-failures.test.ts'],
     testTimeout: 20_000,
     reporters:   ['verbose'],
     pool:        'forks',

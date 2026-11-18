@@ -20,6 +20,8 @@ import { Redis as RedisClient, Cluster as RedisCluster } from 'ioredis';
 import { CacheCodec } from './codec.js';
 import type { RemoteSnapshotOptions } from './remote-snapshot.js';
 import type { CrossRegionRelayOptions, CrossRegionInvalidationEvent } from './cross-region.js';
+import { VerifiedSpillGate, VERIFIED_SPILL_FALLBACK_LUA } from './verified-spill-gate.js';
+import type { VerifiedSpillRequest } from './verified-spill-gate.js';
 import { isCrossRegionInvalidationEvent } from './cross-region.js';
 import crypto from 'crypto';
 import os    from 'os';
@@ -53,11 +55,13 @@ import {
   CacheHealthStatus,
   InvalidateTagOptions,
   EvictionReason,
+  SpillAdmissionShadowOptions,
 } from './types';
 import { CacheEncryption, EnvelopeEncryption, type EncryptionMode } from './encryption';
 import { SmartMemoryCache }  from './smart-memory-cache';
 import { DiskTier, resolveDefaultDiskDir } from './disk-tier';
 import { TierLatencyWatchdog } from './latency-watchdog';
+import { SpillAdmissionShadow, resolveSpillShadowOptions } from './spill-admission-shadow';
 import { resolveAutonomousL1MaxBytes, readCgroupMemoryLimit, readCgroupMemoryUsage } from './utils/cgroup';
 import { redactDiagnostics } from './utils/diagnostics';
 import { redisHashSlot } from './utils/redis-slot';
@@ -189,6 +193,9 @@ function getGlobRegex(pattern: string): RegExp {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const enum CBState { CLOSED, OPEN, HALF_OPEN }
+class RedisCircuitOpenError extends Error {
+  constructor() { super('tricache: L2 circuit breaker is open'); }
+}
 
 class L2CircuitBreaker {
   private state      = CBState.CLOSED;
@@ -233,7 +240,11 @@ class L2CircuitBreaker {
   }
 
   /** Call on Redis failure. */
-  onFailure(): void {
+  onFailure(error?: unknown): void {
+    if (error instanceof RedisCircuitOpenError) return;
+    // An open circuit already rejected work. Rejections (and late failures from
+    // older requests) must not postpone its next recovery opportunity.
+    if (this.state === CBState.OPEN) return;
     this.failures++;
     this.probing = false;
     if (this.state === CBState.HALF_OPEN || this.failures >= this.threshold) {
@@ -292,6 +303,11 @@ interface LatencyMeta {
   dirty: boolean;  // true when a new sample was written since last p95 computation
 }
 
+/** Fetch durations and internal TTL bounds are milliseconds; the multiplier is dimensionless. */
+function resolveAdaptiveTtlMs(p95Ms: number, multiplier: number, minMs: number, maxMs: number): number {
+  return Math.max(minMs, Math.min(maxMs, Math.round(p95Ms * multiplier)));
+}
+
 class LatencyTracker {
   private readonly samples: number;
   private readonly maxKeys: number;
@@ -329,7 +345,7 @@ class LatencyTracker {
 
   /**
    * Recomputes the p95 for the given key into `m.p95` and clears `m.dirty`.
-   * Uses the shared scratch buffer — no heap allocation.
+   * Reuses the scratch storage; subarray views still allocate small wrapper objects.
    */
   private _computeP95(buf: Float64Array, m: LatencyMeta): void {
     const n = m.count;
@@ -360,12 +376,12 @@ class LatencyTracker {
    * Keys with < 5 samples are excluded (not enough data for a reliable p95).
    *
    * Only dirty keys (those with new samples since the last call) pay the sort
-   * cost. Keys whose p95 is already cached are O(1) reads — so repeated
-   * metrics() calls with no intervening fetches are essentially free.
+   * cost. Cached p95 reads are O(1), but the snapshot still allocates, scans
+   * tracked keys, and sorts the rankings.
    */
   snapshot(
     prefixLen: number,
-    multiplierSec: number,
+    multiplier: number,
     minMs: number,
     maxMs: number,
   ): Array<{ key: string; p95Ms: number; adaptedTtlSec: number }> {
@@ -375,7 +391,7 @@ class LatencyTracker {
       if (m.count < 5) continue;
       if (m.dirty) this._computeP95(buf, m); // sort only when new sample arrived
       const p95       = m.p95;
-      const adaptedMs = Math.max(minMs, Math.min(maxMs, Math.round(p95 * multiplierSec * 1_000)));
+      const adaptedMs = resolveAdaptiveTtlMs(p95, multiplier, minMs, maxMs);
       out.push({
         key:           prefixLen > 0 ? key.slice(prefixLen) : key,
         p95Ms:         Math.round(p95),
@@ -585,6 +601,9 @@ export class CacheService {
     diskWriteTimeoutMs?: number;
     diskCircuitBreakerThreshold?: number;
     diskCircuitBreakerCooldownMs?: number;
+    spillAdmissionShadow: Required<SpillAdmissionShadowOptions> | false;
+    verifiedSpillExperiment: boolean;
+    verifiedSpillCandidate: 'all' | 'repeat-only';
     redisCommandTimeoutMs?: number;
     clockSkewToleranceMs: number;
     l1AdmissionPolicy?: 'wtinylfu' | 'adaptive';
@@ -604,6 +623,10 @@ export class CacheService {
   /** Pre-computed once — disableRedis and redisHost never change after construction. */
   private readonly _redisDisabled:  boolean;
   private readonly watchdog:        TierLatencyWatchdog;
+  private readonly _spillShadow: SpillAdmissionShadow | null;
+  private _verifiedSpillGate: VerifiedSpillGate | null = null;
+  private _verifiedSpillCandidateFiltered = 0;
+  private _shadowResourceSampleAt = -Infinity;
   private pipeliner:                AutoPipeliner | null = null;
   private readonly inflight    = new Map<string, Promise<unknown>>();
   private readonly revalidating = new Set<string>();
@@ -652,6 +675,8 @@ export class CacheService {
   private readonly _backplaneDisposers: Array<() => void> = [];
   private _destroyed = false;
   private readonly _pendingDiskDeletes = new Set<string>();
+  /** Active invalidations fence cold Redis reads until their asynchronous deletion settles. */
+  private readonly _pendingRedisInvalidations = new Set<{ key: string; isPattern: boolean }>();
   private _globalEpoch = 0;
   private _pendingSpillCount = 0;
   private _suppressSpills = false;
@@ -696,7 +721,23 @@ export class CacheService {
     }
   }
 
+  private _beginRedisInvalidation(key: string, isPattern: boolean): () => void {
+    if (this._redisDisabled || this.opts.l2WriteMode !== 'read-write') return () => {};
+    const invalidation = { key, isPattern };
+    this._pendingRedisInvalidations.add(invalidation);
+    // Distinct tokens keep overlapping invalidations fenced until every operation settles.
+    return () => { this._pendingRedisInvalidations.delete(invalidation); };
+  }
+
+  private _isRedisReadInvalidated(key: string): boolean {
+    for (const invalidation of this._pendingRedisInvalidations) {
+      if (invalidation.isPattern ? this._matchesGlob(key, invalidation.key) : key === invalidation.key) return true;
+    }
+    return false;
+  }
+
   private _bumpKeyMutation(namespacedKey: string): number {
+    this._spillShadow?.invalidate(namespacedKey);
     const next = (this._keyMutationEpochs.get(namespacedKey) ?? 0) + 1;
     this._keyMutationEpochs.set(namespacedKey, next);
     if (this._keyMutationEpochs.size > 50_000) {
@@ -728,6 +769,7 @@ export class CacheService {
   }
 
   private _fenceInvalidation(): void {
+    this._spillShadow?.censorAll('invalidation');
     this._globalEpoch++;
     this.inflight.clear();
   }
@@ -883,6 +925,51 @@ export class CacheService {
       });
     }
   }
+
+  /** Sample container headroom at most four times/second, only for opt-in diagnostics. */
+  private _sampleSpillShadowResources(): void {
+    if (!this._spillShadow) return;
+    const now = performance.now();
+    if (now - this._shadowResourceSampleAt < 250) return;
+    this._shadowResourceSampleAt = now;
+    const limitBytes = Number.isFinite(this._cgroupMemoryLimit) && this._cgroupMemoryLimit > 0 ? this._cgroupMemoryLimit : null;
+    const cgroupUsed = limitBytes === null ? null : readCgroupMemoryUsage();
+    this._spillShadow.updateResources({ source: cgroupUsed !== null ? 'cgroup' : limitBytes !== null ? 'rss-estimate' : 'unavailable',
+      usedBytes: cgroupUsed ?? (limitBytes !== null ? process.memoryUsage().rss : null), limitBytes }, now);
+  }
+
+  private _recordSpillShadowHit(key: string, entry: DiskCacheEntry, loadMs: number, loadStartedAt: number): void {
+    try { this._spillShadow?.recordDiskHit(key, entry, loadMs, undefined, undefined, loadStartedAt); } catch { /* Diagnostics never change read behavior. */ }
+  }
+
+  private _rejectSpillShadowHit(key: string, entry: DiskCacheEntry, loadStartedAt: number): void {
+    try { this._spillShadow?.rejectDiskHit(key, entry, undefined, undefined, loadStartedAt); } catch { /* Fail-soft diagnostics. */ }
+  }
+  private _observeSpillDemand(key: string): void {
+    if (!this._spillShadow?.explorationEnabled) return;
+    try { this._spillShadow.observeAccess(key); } catch { /* Diagnostic intent never changes read behavior. */ }
+  }
+
+  /** Internal safety contract for an experimental spill hook; no production admission path calls it yet. */
+  private _prepareVerifiedSpillSkip(key: string, entry: DiskCacheEntry, epoch: string): VerifiedSpillRequest | null {
+    if (this._diskDisabled || this._redisDisabled || this.opts.l2WriteMode !== 'read-write' ||
+        (this._namespace && !key.startsWith(this._namespace + ':'))) return null;
+    const diskRevision = this.disk.verifiedSkipRevision;
+    const current = () => !this._destroyed && this._getKeyMutationEpoch(key) === epoch && !this.l1.getEntry(key) &&
+      this.disk.verifiedSkipRevision === diskRevision &&
+      !this._isRedisReadInvalidated(key) && !this._pendingDiskDeletes.has(key) && !this.keyTags.has(key) &&
+      !this.keyDependencies.has(key) && !this._l1Counters.has(key) && !this.inflight.has(key) && !this.revalidating.has(key) &&
+      this._pendingSpillCount === 0 && !this._isTombstonedByPattern(key, entry.setAt ?? 0) &&
+      this.disk.backpressure.getStats().activeWrites === 0 && this.disk.backpressure.getStats().pendingWrites === 0;
+    if (!current()) return null;
+    return { key, entry, redisAvailable: this.cb.currentState !== 'open', canCommit: current, commit: () => {
+      if (!current()) return false;
+      // First primitive is deliberately quiescent. Failure masks old files and retains spill.
+      if (!this.disk.clearForVerifiedSkip(key, entry.setAt ?? 0) || !current()) return false;
+      this._removeKeyTags(key); this._removeKeyDependencies(key); this._l1Counters.delete(key);
+      return true;
+    } };
+  }
   private _ipcServer?: IpcTelemetryServer;
   /** Timestamp (Date.now()) when the backplane subscriber last lost its connection. */
   private _subDisconnectedAt:  number | null = null;
@@ -930,6 +1017,11 @@ export class CacheService {
   // ── Constructor (use CacheService.create() for the recommended singleton) ──
 
   constructor(options: CacheOptions = {}) {
+    if (options.verifiedSpillExperiment !== undefined && typeof options.verifiedSpillExperiment !== 'boolean') {
+      throw new Error('verifiedSpillExperiment must be a boolean');
+    }
+    const spillShadowOptions = resolveSpillShadowOptions(options.spillAdmissionShadow);
+    if (spillShadowOptions && options.disableDisk) throw new Error('spillAdmissionShadow requires the disk tier to be enabled');
     const logger = options.logger ?? consoleLogger;
     this.logger  = logger;
     this._cgroupMemoryLimit = readCgroupMemoryLimit();
@@ -969,6 +1061,9 @@ export class CacheService {
       diskCacheDir:             options.diskCacheDir ?? resolveDefaultDiskDir(ns, logger).dir,
       diskMaxBytes:             options.diskMaxBytes    ?? 500 * 1024 * 1024,
       diskEntryMaxBytes:        options.diskEntryMaxBytes ?? 10 * 1024 * 1024,
+      spillAdmissionShadow:     spillShadowOptions ?? false,
+      verifiedSpillExperiment:  options.verifiedSpillExperiment ?? false,
+      verifiedSpillCandidate: options.verifiedSpillCandidate ?? 'all',
       redisHost:                options.redisHost  ?? process.env.REDIS_HOST ?? '',
       redisPort:                options.redisPort  ?? 6379,
       redisTls:                 options.redisTls   ?? (process.env.NODE_ENV === 'production'),
@@ -1095,6 +1190,8 @@ export class CacheService {
       logger.info('tricache: disk tier explicitly disabled (disableDisk: true)');
     }
     this._diskDisabled = diskDisabled;
+    if (spillShadowOptions && diskDisabled) throw new Error('spillAdmissionShadow requires an enabled disk tier (including runtime detection)');
+    this._spillShadow = spillShadowOptions ? new SpillAdmissionShadow(spillShadowOptions) : null;
 
     // L1.5 disk tier (always constructed for metrics shape; ops are no-ops when disabled)
     this.disk = new DiskTier({
@@ -1112,6 +1209,18 @@ export class CacheService {
       diskWriteTimeoutMs:           this.opts.diskWriteTimeoutMs,
       diskCircuitBreakerThreshold:  this.opts.diskCircuitBreakerThreshold,
       diskCircuitBreakerCooldownMs: this.opts.diskCircuitBreakerCooldownMs,
+      spillObserver: this._spillShadow ? {
+        prepared: event => {
+          this._sampleSpillShadowResources();
+          const state = this.disk.backpressure.getStats();
+          const maxPending = this.opts.diskMaxPendingWrites ?? 512;
+          this._spillShadow!.prepare(event.key, { ...event, frequency: this.l1.getFrequencyEstimate(event.key) },
+            { redisAvailable: !this._redisDisabled && this.cb.currentState !== 'open',
+              writePressure: state.circuitState !== 'closed' || (maxPending > 0 && state.pendingWrites >= maxPending * 0.8) });
+        },
+        settled: event => this._spillShadow!.settled(event.key, event.token, event.outcome, event.physicalMs, event.queueMs, undefined, undefined, event.bytes),
+        removed: event => this._spillShadow!.recordRemoval(event.keyHash, event.token, event.setAt),
+      } : undefined,
     });
 
     this._namespace     = ns;
@@ -1120,6 +1229,31 @@ export class CacheService {
     // at least one of host / cluster nodes / sentinel is configured.
     this._redisDisabled = this.opts.disableRedis
       || (!this.opts.redisClient && !this.opts.redisHost && !this.opts.redisClusterNodes?.length && !this.opts.redisSentinel);
+    if (this.opts.verifiedSpillExperiment && (this._diskDisabled || this._redisDisabled || this.opts.l2WriteMode !== 'read-write')) {
+      throw new Error('verifiedSpillExperiment requires enabled disk and read-write Redis');
+    }
+    if (this.opts.verifiedSpillCandidate !== 'all' && this.opts.verifiedSpillCandidate !== 'repeat-only') {
+      throw new Error('verifiedSpillCandidate must be all or repeat-only');
+    }
+    if (this.opts.verifiedSpillExperiment && this.enc.isEnabled) {
+      throw new Error('verifiedSpillExperiment does not support encrypted Redis or disk entries');
+    }
+    if (this.opts.verifiedSpillExperiment) {
+      this._verifiedSpillGate = new VerifiedSpillGate({
+        read: async key => {
+          const client = await this.getRedis();
+          try {
+            const reply = await client.eval(VERIFIED_SPILL_FALLBACK_LUA, 1, key);
+            this.cb.onSuccess();
+            return reply;
+          } catch (error) {
+            this.cb.onFailure();
+            throw error;
+          }
+        },
+        decode: entry => this.codec.decode(entry.data as Buffer | Uint8Array),
+      });
+    }
 
     this.watchdog = new TierLatencyWatchdog({
       enabled: options.diskLatencyWatchdog ?? true,
@@ -1151,7 +1285,34 @@ export class CacheService {
         // backplane handler already does for remote invalidations.
         setImmediate(() => {
           this._pendingSpillCount--;
-          if (!this._destroyed && this._getKeyMutationEpoch(key) === epoch) void this.disk.save(key, entry as unknown as DiskCacheEntry);
+          if (this._destroyed || this._getKeyMutationEpoch(key) !== epoch) return;
+          const stored = entry as unknown as DiskCacheEntry;
+          if (!this._verifiedSpillGate) {
+            void this.disk.save(key, stored);
+            return;
+          }
+          if (this.opts.verifiedSpillCandidate === 'repeat-only' && stored.hits < 2) {
+            this._verifiedSpillCandidateFiltered++;
+            void this.disk.save(key, stored);
+            return;
+          }
+          const revision = this.disk.verifiedSkipRevision;
+          void (async () => {
+            try {
+              const gate = this._verifiedSpillGate;
+              if (gate && this.cb.currentState === 'closed') {
+                const request = this._prepareVerifiedSpillSkip(key, stored, epoch);
+                if (request) {
+                  const result = await gate.verify(request);
+                  if (result.kind === 'permit' && result.commit()) return;
+                }
+              }
+            } catch { /* An uncertain experimental decision retains ordinary spill behavior. */ }
+            // Recheck mutation ownership after the async probe; invalidated old spills are not restored.
+            if (!this._destroyed && this._getKeyMutationEpoch(key) === epoch &&
+                !this.l1.getEntry(key) && (this.disk.verifiedSkipRevision === revision ||
+                  !this.disk.hasVerifiedSpillReplacement(key, stored.setAt ?? 0))) await this.disk.save(key, stored);
+          })().catch(error => this.logger.debug('Experimental spill save failed', { error: (error as Error).message }));
         });
       },
       onEviction: (key: string, reason: EvictionReason) => {
@@ -2232,6 +2393,7 @@ export class CacheService {
     k: string,
     allowAutoPipeline = false,
   ): Promise<RedisCacheEntry<T> | null> {
+    if (this._isRedisReadInvalidated(k)) return null;
     const readStartedAt = Date.now();
     const read = async (hash: boolean) => allowAutoPipeline && this.opts.autoPipeline && this.pipeliner
       ? this.pipeliner.read(k, hash)
@@ -2301,6 +2463,7 @@ export class CacheService {
     const entries = new Map<string, RedisCacheEntry<T>>();
     const groups = new Map<string, string[]>();
     for (const key of new Set(keys)) {
+      if (this._isRedisReadInvalidated(key)) continue;
       const group = client instanceof RedisCluster ? client.slots[redisHashSlot(key)]?.[0] ?? String(redisHashSlot(key)) : 'single';
       const members = groups.get(group) ?? [];
       members.push(key);
@@ -2320,10 +2483,13 @@ export class CacheService {
         const startedAt = Date.now();
         const start = performance.now();
         const results = await pipeline.exec() as Array<[Error | null, unknown]> | null;
-        this.watchdog.recordRedis(performance.now() - start);
+        const elapsed = performance.now() - start;
+        this.watchdog.recordRedis(elapsed);
+        try { this._spillShadow?.recordRedisBatchRead(elapsed); } catch { /* Fail-soft diagnostics. */ }
         if (!results) throw new Error('Redis batch read aborted');
         for (let index = 0; index < chunk.length; index++) {
           try {
+            if (this._isRedisReadInvalidated(chunk[index])) continue;
             const tuple = results[index];
             if (!tuple) continue;
             let [error, raw] = tuple;
@@ -2365,6 +2531,7 @@ export class CacheService {
   }
 
   private _promoteRedisEntry<T>(key: string, entry: RedisCacheEntry<T>, fallbackTtlMs: number, priority: CachePriority): boolean {
+    if (this._isRedisReadInvalidated(key)) return false;
     const expiresAt = entry.expiresAt ?? Date.now() + fallbackTtlMs;
     if (expiresAt <= Date.now()) return false;
     const admitted = this.l1.set(key, entry.value, expiresAt - Date.now(), priority, entry.staleAt, undefined,
@@ -2373,21 +2540,28 @@ export class CacheService {
     return true;
   }
 
-  private async _readDiskEntry<T>(key: string, epoch: string): Promise<{ value: T; entry: DiskCacheEntry } | null> {
+  private async _readDiskEntry<T>(key: string, epoch: string): Promise<{ value: T; entry: DiskCacheEntry; loadMs?: number; loadStartedAt?: number } | null> {
     if (this._diskDisabled || this._pendingDiskDeletes.has(key) || !this.watchdog.isDiskAllowed()) return null;
     const start = performance.now();
     const entry = this.disk.load(key);
     const elapsed = performance.now() - start;
+    if (!entry && this._spillShadow) {
+      try { this._spillShadow.recordDiskMiss(key); } catch { /* Fail-soft diagnostics. */ }
+    }
     this.watchdog.recordDisk(elapsed);
     this.watchdog.onCanaryResult(entry !== null, elapsed);
-    if (!entry || this._isTombstonedByPattern(key, entry.setAt ?? 0) || await this._isGenerationalEntryStale(entry.tagVersions) ||
-        this._destroyed || this._getKeyMutationEpoch(key) !== epoch || entry.expiresAt <= Date.now()) return null;
+    if (!entry) return null;
+    if (this._isTombstonedByPattern(key, entry.setAt ?? 0) || await this._isGenerationalEntryStale(entry.tagVersions) ||
+        this._destroyed || this._getKeyMutationEpoch(key) !== epoch || entry.expiresAt <= Date.now()) {
+      if (this._spillShadow) this._rejectSpillShadowHit(key, entry, start);
+      return null;
+    }
     this.l1.importEntries([{ key, entry: entry as SmartCacheEntry }], this.opts.forbiddenSnapshotPrefixes);
     const hit = this.l1.get(key);
     const value = hit ? hit.value as T : entry.isCompressed
       ? this.codec.decode<T>(entry.data as Buffer) : JSON.parse(entry.data as string) as T;
     this._restoreEntryMetadata(key, entry);
-    return { value, entry };
+    return this._spillShadow ? { value, entry, loadMs: elapsed, loadStartedAt: start } : { value, entry };
   }
 
   /** Common write policy and metadata across get/set/revalidation/draining. */
@@ -2538,7 +2712,7 @@ export class CacheService {
 
   private async getRedis(): Promise<AnyRedisClient> {
     this._assertActive('getRedis');
-    if (!this.cb.isAllowed()) throw new Error('tricache: L2 circuit breaker is open');
+    if (!this.cb.isAllowed()) throw new RedisCircuitOpenError();
     if (this.redis) return this.redis;
     if (this.redisConnecting) return this.redisConnecting;
 
@@ -2965,6 +3139,7 @@ export class CacheService {
     const span = this._startSpan('tricache.get');
     if (this.opts.tracer) span.setAttribute('cache.key_prefix', cacheKey.split(':')[0]);
     const k = this.nk(cacheKey); // namespaced key used for all storage
+    if (this._spillShadow?.explorationEnabled) this._observeSpillDemand(k);
     this.counters.gets++;
 
     // Normalize all opts fields to plain locals once. Every opts.XXX read
@@ -3079,6 +3254,7 @@ export class CacheService {
         // ── Tier 1.5: disk tier (evicted L1 entries) — protected by latency watchdog ──
         const diskHit = await this._readDiskEntry<T>(k, mutationEpochAtStart);
         if (diskHit && (diskHit.entry.staleAt === undefined || diskHit.entry.staleAt > Date.now() || optSwr > 0)) {
+          if (this._spillShadow) this._recordSpillShadowHit(k, diskHit.entry, diskHit.loadMs!, diskHit.loadStartedAt!);
           this.counters.diskHits++;
           this.opts.onHit?.(cacheKey, 'disk');
           span.setAttribute('cache.hit', true).setAttribute('cache.item.tier', 'disk').setAttribute('cache.hit_tier', 'disk');
@@ -3090,6 +3266,7 @@ export class CacheService {
           }
           return diskHit.value;
         }
+        if (diskHit && this._spillShadow) this._rejectSpillShadowHit(k, diskHit.entry, diskHit.loadStartedAt!);
 
         // ── Tier 2: Redis (distributed, production-only by default) ──
         if (!this._redisDisabled) {
@@ -3099,6 +3276,7 @@ export class CacheService {
             const redisHit = await this._readRedisEntry<T>(client, k, true);
             const redisElapsed = performance.now() - redisStart;
             this.watchdog.recordRedis(redisElapsed);
+            try { this._spillShadow?.recordRedisSingleRead(redisElapsed); } catch { /* Fail-soft diagnostics. */ }
             this.cb.onSuccess();
             if (redisHit && !redisHit.stale && (redisHit.staleAt === undefined || redisHit.staleAt > Date.now() || optSwr > 0)) {
               const parsed = redisHit.value;
@@ -3126,7 +3304,7 @@ export class CacheService {
               return parsed as T;
             }
           } catch (err) {
-            this.cb.onFailure();
+            this.cb.onFailure(err);
             this.logger.debug('Redis unavailable, continuing to fetch', { cacheKey, error: (err as Error).message });
           }
         }
@@ -3163,10 +3341,11 @@ export class CacheService {
           this.latencyTracker.record(k, delta);
           const p95 = this.latencyTracker.p95(k);
           if (p95 !== null) {
-            const adaptedMs = Math.round(p95 * this.opts.adaptiveTtlMultiplier * 1_000);
-            effectiveTtl = Math.max(
+            effectiveTtl = resolveAdaptiveTtlMs(
+              p95,
+              this.opts.adaptiveTtlMultiplier,
               this.opts.adaptiveTtlMinMs,
-              Math.min(this.opts.adaptiveTtlMaxMs, adaptedMs),
+              this.opts.adaptiveTtlMaxMs,
             );
           }
         }
@@ -3205,8 +3384,8 @@ export class CacheService {
               () => this._getKeyMutationEpoch(k) === mutationEpochAtStart);
             this.cb.onSuccess();
             this.logger.debug('Cached L1+L2', { cacheKey, ttlSeconds, encrypted: this.enc.isEnabled });
-          } catch {
-            this.cb.onFailure();
+          } catch (err) {
+            this.cb.onFailure(err);
             this.logger.debug('Cached L1 only (Redis unavailable)', { cacheKey });
           }
         } else {
@@ -3234,11 +3413,17 @@ export class CacheService {
    * @param timeoutMs Maximum time permitted for snapshot persistence before timing out. Default: 8000ms.
    */
   async flushSnapshotOnShutdown(timeoutMs = 8_000): Promise<boolean> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error('Shutdown timeout must be finite and non-negative');
+    const deadline = performance.now() + timeoutMs;
+    let timedOut = false;
     const flusher = async (): Promise<boolean> => {
       let localOk = true;
       let remoteOk = true;
 
       if (!this._diskDisabled) {
+        localOk = await this._drainPendingDiskWork(timeoutMs);
+        if (!localOk) this.logger.warn('flushSnapshotOnShutdown: disk writes did not drain before snapshot deadline');
+        if (!localOk || timedOut || this._destroyed || performance.now() >= deadline) return false;
         try {
           this.writeSnapshot();
         } catch (err) {
@@ -3248,6 +3433,7 @@ export class CacheService {
       }
 
       if (this.opts.remoteSnapshot && this.opts.remoteSnapshot.saveOnShutdown !== false) {
+        if (timedOut || this._destroyed || performance.now() >= deadline) return false;
         try {
           remoteOk = await this.writeRemoteSnapshot();
         } catch (err) {
@@ -3265,6 +3451,7 @@ export class CacheService {
         flusher(),
         new Promise<boolean>((resolve) => {
           timer = setTimeout(() => {
+            timedOut = true;
             this.logger.warn(`flushSnapshotOnShutdown timed out after ${timeoutMs}ms`);
             resolve(false);
           }, timeoutMs);
@@ -3273,6 +3460,23 @@ export class CacheService {
       ]);
     } finally {
       if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async _drainPendingDiskWork(timeoutMs: number): Promise<boolean> {
+    if (this._diskDisabled) return true;
+    const deadline = performance.now() + timeoutMs;
+    while (true) {
+      if (this._pendingSpillCount > 0) {
+        if (performance.now() >= deadline) return false;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        continue;
+      }
+      const remaining = Math.max(0, deadline - performance.now());
+      if (!await this.disk.drain(remaining)) return false;
+      if (this._pendingSpillCount === 0 && this.disk.backpressure.getStats().activeWrites === 0 &&
+          this.disk.backpressure.getStats().pendingWrites === 0) return true;
+      if (performance.now() >= deadline) return false;
     }
   }
 
@@ -3446,7 +3650,7 @@ export class CacheService {
             () => this._getKeyMutationEpoch(k) === epoch);
           this.cb.onSuccess();
         } catch (err) {
-          this.cb.onFailure();
+          this.cb.onFailure(err);
           this.logger.debug('set: Redis unavailable', { cacheKey, error: (err as Error).message });
         }
       }
@@ -3485,7 +3689,7 @@ export class CacheService {
         }
         await pl.exec();
         this.cb.onSuccess();
-      } catch { this.cb.onFailure(); /* tags are best-effort */ }
+      } catch (err) { this.cb.onFailure(err); /* tags are best-effort */ }
     }
   }
 
@@ -3500,9 +3704,11 @@ export class CacheService {
     this._assertActive('delete');
     const span      = this._startSpan('tricache.delete');
     if (this.opts.tracer) span.setAttribute('cache.key_prefix', cacheKey.split(':')[0]);
+    let finishInvalidation = () => {};
     try {
       const isPattern = cacheKey.includes('*');
       const k         = this.nk(cacheKey);
+      finishInvalidation = this._beginRedisInvalidation(k, isPattern);
       this.counters.deletes++;
 
       if (isPattern) {
@@ -3555,7 +3761,7 @@ export class CacheService {
           }
           this.cb.onSuccess();
         } catch (err) {
-          this.cb.onFailure();
+          this.cb.onFailure(err);
           this.logger.debug('delete: Redis unavailable', { cacheKey, error: (err as Error).message });
         }
       }
@@ -3570,6 +3776,7 @@ export class CacheService {
       span.recordException?.(err);
       throw err;
     } finally {
+      finishInvalidation();
       span.end();
     }
   }
@@ -3631,7 +3838,7 @@ export class CacheService {
       return count;
     } catch (err) {
       this.counters.counterErrors++;
-      this.cb.onFailure();
+      this.cb.onFailure(err);
       this.logger.error('increment: Redis error', { cacheKey }, err as Error);
       if (this.opts.failClosed) throw err;
       return 0;
@@ -3651,11 +3858,13 @@ export class CacheService {
     this._assertActive('clear');
     const span = this._startSpan('tricache.clear');
     if (this.opts.tracer) span.setAttribute('cache.prefix', prefix || '*');
+    let finishInvalidation = () => {};
     try {
       this.counters.deletes++;
       const k = prefix
         ? this.nk(prefix.includes('*') ? prefix : `${prefix}*`)
         : undefined;
+      finishInvalidation = this._beginRedisInvalidation(k ?? this.nk('*'), true);
 
       if (k) {
         this._fenceInvalidation();
@@ -3715,6 +3924,7 @@ export class CacheService {
       span.recordException?.(err);
       throw err;
     } finally {
+      finishInvalidation();
       span.end();
     }
   }
@@ -3897,6 +4107,7 @@ export class CacheService {
   async peek<T = unknown>(cacheKey: string): Promise<T | null> {
     this._assertActive('peek');
     const k = this.nk(cacheKey);
+    if (this._spillShadow?.explorationEnabled) this._observeSpillDemand(k);
     const epoch = this._getKeyMutationEpoch(k);
     this.counters.gets++;
 
@@ -3914,6 +4125,7 @@ export class CacheService {
     // 2. L1.5 Disk
     const diskHit = await this._readDiskEntry<T>(k, epoch);
     if (diskHit) {
+      if (this._spillShadow) this._recordSpillShadowHit(k, diskHit.entry, diskHit.loadMs!, diskHit.loadStartedAt!);
       this.counters.diskHits++;
       return this._prepareReadValue(diskHit.value);
     }
@@ -3926,6 +4138,7 @@ export class CacheService {
         const redisHit = await this._readRedisEntry<T>(client, k);
         const redisElapsed = performance.now() - redisStart;
         this.watchdog.recordRedis(redisElapsed);
+        try { this._spillShadow?.recordRedisSingleRead(redisElapsed); } catch { /* Fail-soft diagnostics. */ }
         this.cb.onSuccess();
         if (redisHit && !redisHit.stale) {
           const parsed = redisHit.value;
@@ -3935,7 +4148,7 @@ export class CacheService {
           return this._prepareReadValue(parsed as T);
         }
       } catch (err) {
-        this.cb.onFailure();
+        this.cb.onFailure(err);
         this.logger.debug('peek: Redis read failed', { cacheKey, error: (err as Error).message });
       }
     }
@@ -3974,6 +4187,7 @@ export class CacheService {
       const now = Date.now();
       for (let i = 0; i < keys.length; i++) {
         const k = this.nk(keys[i]);
+        if (this._spillShadow?.explorationEnabled) this._observeSpillDemand(k);
         const entry = this.l1.getEntry(k);
         if (entry && entry.expiresAt > now && (entry.staleAt === undefined || entry.staleAt > now)) {
           if (await this._isGenerationalEntryStale(entry.tagVersions)) {
@@ -4032,7 +4246,7 @@ export class CacheService {
           missIndexes.push(...remainingIdx);
           missKeys.push(...remainingKeys);
         } catch (err) {
-          this.cb.onFailure();
+          this.cb.onFailure(err);
           this.logger.debug('mget: Redis unavailable, continuing to disk/fetch', { error: (err as Error).message });
         }
       }
@@ -4043,11 +4257,12 @@ export class CacheService {
           const k = this.nk(missKeys[j]);
           const diskHit = await this._readDiskEntry<T>(k, epochs.get(k)!);
           if (diskHit && (diskHit.entry.staleAt === undefined || diskHit.entry.staleAt > Date.now())) {
+            if (this._spillShadow) this._recordSpillShadowHit(k, diskHit.entry, diskHit.loadMs!, diskHit.loadStartedAt!);
             this.counters.diskHits++;
             result[missIndexes[j]] = this._prepareReadValue(diskHit.value);
             missIndexes.splice(j, 1);
             missKeys.splice(j, 1);
-          }
+          } else if (diskHit && this._spillShadow) this._rejectSpillShadowHit(k, diskHit.entry, diskHit.loadStartedAt!);
         }
       }
 
@@ -4236,7 +4451,7 @@ export class CacheService {
       });
       return loaded;
     } catch (err) {
-      this.cb.onFailure();
+      this.cb.onFailure(err);
       this.logger.debug('warmFromL2: Redis unavailable', { error: (err as Error).message });
       return 0;
     }
@@ -4600,12 +4815,23 @@ export class CacheService {
     // L2: PING command
     let l2: number | null = null;
     if (!this._redisDisabled) {
+      let client: AnyRedisClient;
       try {
-        const client = await this.getRedis();
+        client = await this.getRedis();
+      } catch {
+        // Admission rejection is not a failed Redis command. In particular it
+        // must not release another caller's half-open probe reservation.
+        return { l1, disk, l2: null };
+      }
+      try {
         const t2 = Date.now();
         await client.ping();
+        this.cb.onSuccess();
         l2 = Date.now() - t2;
-      } catch { l2 = null; }
+      } catch {
+        this.cb.onFailure();
+        l2 = null;
+      }
     }
 
     return { l1, disk, l2 };
@@ -4740,7 +4966,7 @@ export class CacheService {
         this.cb.onSuccess();
         if (result === null) return false; // already exists in Redis
       } catch (err) {
-        this.cb.onFailure();
+        this.cb.onFailure(err);
         this.logger.debug('setIfAbsent: Redis unavailable, falling back to L1 check', { cacheKey, error: (err as Error).message });
         // Re-check L1 after Redis failure — another thread may have won the race
         if (this.l1.has(k)) return false;
@@ -5076,6 +5302,9 @@ export class CacheService {
         ...this.disk.stats,
         disabled: this._diskDisabled,
         latencyWatchdog: this.watchdog.getTelemetry(),
+        ...(this._spillShadow && { admissionShadow: this._spillShadow.snapshot() }),
+        ...(this._verifiedSpillGate && { verifiedSpillExperiment: { ...this._verifiedSpillGate.snapshot(),
+          candidate: this.opts.verifiedSpillCandidate, candidateFiltered: this._verifiedSpillCandidateFiltered } }),
       },
       ...(this.latencyTracker && {
         adaptiveTtl: {
@@ -5204,6 +5433,8 @@ export class CacheService {
   /** Close Redis connections and stop all background timers. */
   async destroy(): Promise<void> {
     this._destroyed = true;
+    this._spillShadow?.close();
+    this._verifiedSpillGate?.close();
     this._fenceInvalidation();
     this._backplaneAvailable = false;
     this.l1.clear();
@@ -5212,6 +5443,7 @@ export class CacheService {
     this.tagVersions.clear();
     for (const dispose of this._backplaneDisposers.splice(0)) dispose();
     this._pendingDiskDeletes.clear();
+    this._pendingRedisInvalidations.clear();
     this._keyMutationEpochs.clear();
     this.inflight.clear();
     this.revalidating.clear();
@@ -5262,7 +5494,14 @@ export class CacheService {
       await this._ipcServer.close();
       this._ipcServer = undefined;
     }
-    if (!this._diskDisabled) this.disk.close();
+    if (!this._diskDisabled) {
+      const drained = await this._drainPendingDiskWork(8_000);
+      if (drained) this.disk.close();
+      else {
+        this.logger.warn('destroy: disk work did not drain; deferring disk index close until physical writes settle');
+        void this.disk.whenIdle().then(() => this.disk.close());
+      }
+    }
   }
 
   /**

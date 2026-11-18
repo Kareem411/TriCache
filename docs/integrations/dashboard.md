@@ -2,7 +2,7 @@
 
 > Package entry: `tricache/dashboard` and CLI binary `npx tricache`
 
-TriCache includes an enterprise visual administration suite with **zero external CDN dependencies** (100% air-gappable), plus a command-line interface for terminal workflows.
+TriCache includes a self-contained visual administration dashboard with no external CDN dependencies, plus a command-line interface for terminal workflows. Review authentication and network exposure before enabling administrative access.
 
 ---
 

@@ -125,6 +125,13 @@ export class MemoryRedis extends EventEmitter implements IRedisDriver {
   async eval(script: string, _numkeys: number, ...args: (string | number)[]): Promise<unknown> {
     this.commands.push('eval');
     const key = String(args[0]);
+    if (script.includes('tricache:verified-spill-fallback:v1')) {
+      this.purge(key);
+      const hash = this.state.hashes.get(key);
+      if (!hash) return [this.state.strings.has(key) ? 'string' : this.state.sets.has(key) ? 'set' : 'none'];
+      if (Buffer.byteLength(hash.d ?? '', 'utf8') > 8192 || ['t', 'e', 'tv', 's', 'tags', 'deps'].some(field => Buffer.byteLength(hash[field] ?? '', 'utf8') > 512)) return ['oversized'];
+      return ['hash', ['d', 't', 'e', 'tv', 's', 'tags', 'deps'].map(field => hash[field] ?? false), await this.pttl(key)];
+    }
     if (script.includes("redis.call('PEXPIRE'")) {
       this.purge(key);
       const hash = this.state.hashes.get(key);
