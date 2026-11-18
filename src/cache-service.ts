@@ -3234,11 +3234,17 @@ export class CacheService {
    * @param timeoutMs Maximum time permitted for snapshot persistence before timing out. Default: 8000ms.
    */
   async flushSnapshotOnShutdown(timeoutMs = 8_000): Promise<boolean> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error('Shutdown timeout must be finite and non-negative');
+    const deadline = performance.now() + timeoutMs;
+    let timedOut = false;
     const flusher = async (): Promise<boolean> => {
       let localOk = true;
       let remoteOk = true;
 
       if (!this._diskDisabled) {
+        localOk = await this._drainPendingDiskWork(timeoutMs);
+        if (!localOk) this.logger.warn('flushSnapshotOnShutdown: disk writes did not drain before snapshot deadline');
+        if (!localOk || timedOut || this._destroyed || performance.now() >= deadline) return false;
         try {
           this.writeSnapshot();
         } catch (err) {
@@ -3248,6 +3254,7 @@ export class CacheService {
       }
 
       if (this.opts.remoteSnapshot && this.opts.remoteSnapshot.saveOnShutdown !== false) {
+        if (timedOut || this._destroyed || performance.now() >= deadline) return false;
         try {
           remoteOk = await this.writeRemoteSnapshot();
         } catch (err) {
@@ -3265,6 +3272,7 @@ export class CacheService {
         flusher(),
         new Promise<boolean>((resolve) => {
           timer = setTimeout(() => {
+            timedOut = true;
             this.logger.warn(`flushSnapshotOnShutdown timed out after ${timeoutMs}ms`);
             resolve(false);
           }, timeoutMs);
@@ -3273,6 +3281,23 @@ export class CacheService {
       ]);
     } finally {
       if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async _drainPendingDiskWork(timeoutMs: number): Promise<boolean> {
+    if (this._diskDisabled) return true;
+    const deadline = performance.now() + timeoutMs;
+    while (true) {
+      if (this._pendingSpillCount > 0) {
+        if (performance.now() >= deadline) return false;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        continue;
+      }
+      const remaining = Math.max(0, deadline - performance.now());
+      if (!await this.disk.drain(remaining)) return false;
+      if (this._pendingSpillCount === 0 && this.disk.backpressure.getStats().activeWrites === 0 &&
+          this.disk.backpressure.getStats().pendingWrites === 0) return true;
+      if (performance.now() >= deadline) return false;
     }
   }
 
@@ -5262,7 +5287,14 @@ export class CacheService {
       await this._ipcServer.close();
       this._ipcServer = undefined;
     }
-    if (!this._diskDisabled) this.disk.close();
+    if (!this._diskDisabled) {
+      const drained = await this._drainPendingDiskWork(8_000);
+      if (drained) this.disk.close();
+      else {
+        this.logger.warn('destroy: disk work did not drain; deferring disk index close until physical writes settle');
+        void this.disk.whenIdle().then(() => this.disk.close());
+      }
+    }
   }
 
   /**

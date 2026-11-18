@@ -9,15 +9,40 @@ import { ChaosTcpProxy } from './chaos-tcp-proxy.js';
 import { DiskChaosInjector } from './disk-chaos-injector.js';
 import { consoleLogger } from '../../src/types.js';
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+function pauseDiskWrites() {
+  const started = deferred<void>();
+  const resume = deferred<void>();
+  const writeFile = fs.promises.writeFile.bind(fs.promises);
+  vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (...args) => {
+    started.resolve();
+    await resume.promise;
+    return writeFile(...args);
+  });
+  return { started, resume };
+}
+
 describe('Milestone 1: Fleet Chaos Engineering & Resilience', () => {
   let tmpDir: string;
+  const disks: DiskTier[] = [];
+  const caches: CacheService[] = [];
 
   beforeEach(() => {
-    tmpDir = path.join(os.tmpdir(), `tricache-chaos-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const tempRoot = process.platform === 'win32' && process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'Temp', 'opencode') : os.tmpdir();
+    tmpDir = fs.mkdtempSync(path.join(fs.existsSync(tempRoot) ? tempRoot : os.tmpdir(), 'tricache-chaos-'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await Promise.all(caches.splice(0).map(cache => cache.destroy()));
+    for (const disk of disks.splice(0)) disk.close();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch { /* ok */ }
@@ -139,6 +164,8 @@ describe('Milestone 1: Fleet Chaos Engineering & Resilience', () => {
 
   describe('DiskTier Backpressure Integration', () => {
     it('surfaces backpressure stats in disk stats and handles NVMe stalls gracefully', async () => {
+      // Filesystem work is real; only the caller deadline is clock-controlled.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const disk = new DiskTier({
         dir: tmpDir,
         maxBytes: 10 * 1024 * 1024,
@@ -150,6 +177,7 @@ describe('Milestone 1: Fleet Chaos Engineering & Resilience', () => {
         diskWriteTimeoutMs: 50,
         diskCircuitBreakerThreshold: 3,
       });
+      disks.push(disk);
 
       const stats = disk.stats;
       expect(stats.backpressure).toBeDefined();
@@ -160,7 +188,8 @@ describe('Milestone 1: Fleet Chaos Engineering & Resilience', () => {
       // Write valid entry
       const codec = (disk as any).codec;
       const data = codec.encode({ hello: 'world' });
-      await disk.save('key:1', {
+      const { started, resume } = pauseDiskWrites();
+      const pending = disk.save('key:1', {
         data,
         isCompressed: true,
         size: data.length,
@@ -170,10 +199,68 @@ describe('Milestone 1: Fleet Chaos Engineering & Resilience', () => {
         expiresAt: Date.now() + 60_000,
       });
 
-      expect(disk.stats.files).toBe(1);
-      const loaded = disk.load('key:1');
-      expect(loaded).not.toBeNull();
-      expect(codec.decode(loaded?.data as Buffer)).toEqual({ hello: 'world' });
+      try {
+        await started.promise;
+        expect(disk.stats.backpressure?.activeWrites).toBe(1);
+        await vi.advanceTimersByTimeAsync(49);
+        expect(disk.stats.backpressure?.spillsDropped).toBe(0);
+        resume.resolve();
+        await pending;
+
+        expect(disk.stats.files).toBe(1);
+        expect(disk.stats.backpressure?.activeWrites).toBe(0);
+        const loaded = disk.load('key:1');
+        expect(loaded).not.toBeNull();
+        expect(codec.decode(loaded?.data as Buffer)).toEqual({ hello: 'world' });
+      } finally {
+        resume.resolve();
+        await pending;
+      }
+    });
+
+    it('retains a timed-out disk write until its physical I/O and accounting settle', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const disk = new DiskTier({
+        dir: tmpDir,
+        maxBytes: 10 * 1024 * 1024,
+        entryMaxBytes: 1024 * 1024,
+        logger: consoleLogger,
+        diskMaxConcurrentWrites: 1,
+        diskMaxPendingWrites: 1,
+        diskWriteTimeoutMs: 50,
+      });
+      disks.push(disk);
+      const { started, resume } = pauseDiskWrites();
+      const schedule = disk.backpressure.schedule.bind(disk.backpressure);
+      let physicalWrite: Promise<unknown> = Promise.resolve();
+      vi.spyOn(disk.backpressure, 'schedule').mockImplementation(<T>(task: () => Promise<T>) => schedule(() => {
+        const operation = task();
+        physicalWrite = operation;
+        return operation;
+      }));
+
+      const pending = disk.save('slow', {
+        data: JSON.stringify('late-value'), isCompressed: false, size: 12,
+        hits: 1, lastAccess: Date.now(), priority: 2, expiresAt: Date.now() + 60_000,
+      });
+      try {
+        await started.promise;
+        await vi.advanceTimersByTimeAsync(51);
+        await pending;
+        expect(disk.stats.files).toBe(0);
+        expect(disk.stats.backpressure).toMatchObject({ activeWrites: 1, spillsDropped: 1 });
+
+        resume.resolve();
+        await physicalWrite;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(disk.stats.files).toBe(1);
+        expect(disk.stats.backpressure).toMatchObject({ activeWrites: 0, pendingWrites: 0 });
+        expect(disk.load('slow')?.data).toBe(JSON.stringify('late-value'));
+      } finally {
+        resume.resolve();
+        await physicalWrite;
+        await pending;
+      }
     });
 
     it('surfaces disk backpressure in CacheService.stats()', async () => {
@@ -184,6 +271,7 @@ describe('Milestone 1: Fleet Chaos Engineering & Resilience', () => {
         diskMaxConcurrentWrites: 2,
         diskMaxPendingWrites: 8,
       });
+      caches.push(cache);
 
       const serviceStats = cache.stats();
       expect(serviceStats.disk.backpressure).toBeDefined();
@@ -205,6 +293,7 @@ describe('Milestone 1: Fleet Chaos Engineering & Resilience', () => {
         disableRedis: true,
         clockSkewToleranceMs: 300,
       });
+      caches.push(cache);
 
       // Write an entry, create snapshot, then skew writtenAt by +150ms
       await cache.set('user:42', { name: 'Alice' }, 300);
@@ -234,6 +323,7 @@ describe('Milestone 1: Fleet Chaos Engineering & Resilience', () => {
         disableRedis: true,
         clockSkewToleranceMs: 200,
       });
+      caches.push(cache);
 
       // Write an entry, create snapshot, then skew writtenAt by +600ms (exceeds 200ms)
       await cache.set('bad:key', { bad: true }, 300);
@@ -261,6 +351,7 @@ describe('Milestone 1: Fleet Chaos Engineering & Resilience', () => {
         tagStrategy: 'generational',
         tagVersionTtlMs: 2000,
       });
+      caches.push(cache);
 
       // Seed local tag version
       (cache as any)._setLocalTagVersion('users', 1);
