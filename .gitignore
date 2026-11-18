@@ -11,3 +11,4 @@ dist/
 test-output.log
 docs/.vitepress/dist/
 docs/.vitepress/cache/
+bench/results/
