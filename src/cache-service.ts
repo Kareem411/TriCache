@@ -659,6 +659,8 @@ export class CacheService {
   private readonly _backplaneDisposers: Array<() => void> = [];
   private _destroyed = false;
   private readonly _pendingDiskDeletes = new Set<string>();
+  /** Active invalidations fence cold Redis reads until their asynchronous deletion settles. */
+  private readonly _pendingRedisInvalidations = new Set<{ key: string; isPattern: boolean }>();
   private _globalEpoch = 0;
   private _pendingSpillCount = 0;
   private _suppressSpills = false;
@@ -701,6 +703,21 @@ export class CacheService {
     if (this._destroyed) {
       throw new Error(`TriCacheError: Cannot perform '${operation}' on a destroyed CacheService instance (namespace: '${this._namespace || "(default)"}').`);
     }
+  }
+
+  private _beginRedisInvalidation(key: string, isPattern: boolean): () => void {
+    if (this._redisDisabled || this.opts.l2WriteMode !== 'read-write') return () => {};
+    const invalidation = { key, isPattern };
+    this._pendingRedisInvalidations.add(invalidation);
+    // Distinct tokens keep overlapping invalidations fenced until every operation settles.
+    return () => { this._pendingRedisInvalidations.delete(invalidation); };
+  }
+
+  private _isRedisReadInvalidated(key: string): boolean {
+    for (const invalidation of this._pendingRedisInvalidations) {
+      if (invalidation.isPattern ? this._matchesGlob(key, invalidation.key) : key === invalidation.key) return true;
+    }
+    return false;
   }
 
   private _bumpKeyMutation(namespacedKey: string): number {
@@ -2239,6 +2256,7 @@ export class CacheService {
     k: string,
     allowAutoPipeline = false,
   ): Promise<RedisCacheEntry<T> | null> {
+    if (this._isRedisReadInvalidated(k)) return null;
     const readStartedAt = Date.now();
     const read = async (hash: boolean) => allowAutoPipeline && this.opts.autoPipeline && this.pipeliner
       ? this.pipeliner.read(k, hash)
@@ -2308,6 +2326,7 @@ export class CacheService {
     const entries = new Map<string, RedisCacheEntry<T>>();
     const groups = new Map<string, string[]>();
     for (const key of new Set(keys)) {
+      if (this._isRedisReadInvalidated(key)) continue;
       const group = client instanceof RedisCluster ? client.slots[redisHashSlot(key)]?.[0] ?? String(redisHashSlot(key)) : 'single';
       const members = groups.get(group) ?? [];
       members.push(key);
@@ -2331,6 +2350,7 @@ export class CacheService {
         if (!results) throw new Error('Redis batch read aborted');
         for (let index = 0; index < chunk.length; index++) {
           try {
+            if (this._isRedisReadInvalidated(chunk[index])) continue;
             const tuple = results[index];
             if (!tuple) continue;
             let [error, raw] = tuple;
@@ -2372,6 +2392,7 @@ export class CacheService {
   }
 
   private _promoteRedisEntry<T>(key: string, entry: RedisCacheEntry<T>, fallbackTtlMs: number, priority: CachePriority): boolean {
+    if (this._isRedisReadInvalidated(key)) return false;
     const expiresAt = entry.expiresAt ?? Date.now() + fallbackTtlMs;
     if (expiresAt <= Date.now()) return false;
     const admitted = this.l1.set(key, entry.value, expiresAt - Date.now(), priority, entry.staleAt, undefined,
@@ -3532,9 +3553,11 @@ export class CacheService {
     this._assertActive('delete');
     const span      = this._startSpan('tricache.delete');
     if (this.opts.tracer) span.setAttribute('cache.key_prefix', cacheKey.split(':')[0]);
+    let finishInvalidation = () => {};
     try {
       const isPattern = cacheKey.includes('*');
       const k         = this.nk(cacheKey);
+      finishInvalidation = this._beginRedisInvalidation(k, isPattern);
       this.counters.deletes++;
 
       if (isPattern) {
@@ -3602,6 +3625,7 @@ export class CacheService {
       span.recordException?.(err);
       throw err;
     } finally {
+      finishInvalidation();
       span.end();
     }
   }
@@ -3683,11 +3707,13 @@ export class CacheService {
     this._assertActive('clear');
     const span = this._startSpan('tricache.clear');
     if (this.opts.tracer) span.setAttribute('cache.prefix', prefix || '*');
+    let finishInvalidation = () => {};
     try {
       this.counters.deletes++;
       const k = prefix
         ? this.nk(prefix.includes('*') ? prefix : `${prefix}*`)
         : undefined;
+      finishInvalidation = this._beginRedisInvalidation(k ?? this.nk('*'), true);
 
       if (k) {
         this._fenceInvalidation();
@@ -3747,6 +3773,7 @@ export class CacheService {
       span.recordException?.(err);
       throw err;
     } finally {
+      finishInvalidation();
       span.end();
     }
   }
@@ -5255,6 +5282,7 @@ export class CacheService {
     this.tagVersions.clear();
     for (const dispose of this._backplaneDisposers.splice(0)) dispose();
     this._pendingDiskDeletes.clear();
+    this._pendingRedisInvalidations.clear();
     this._keyMutationEpochs.clear();
     this.inflight.clear();
     this.revalidating.clear();
