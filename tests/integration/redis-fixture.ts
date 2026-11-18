@@ -4,6 +4,7 @@ import { Redis } from 'ioredis';
 import { createClient } from 'redis';
 import { CacheService } from '../../src/cache-service.js';
 import type { CacheOptions } from '../../src/types.js';
+import { closeRedisProbe, connectRedisProbe } from '../helpers/redis-probe.js';
 
 export const REDIS_URL = process.env.TEST_REDIS_URL ?? 'redis://127.0.0.1:6379';
 export const NS = `it-${randomUUID()}`;
@@ -11,16 +12,8 @@ export const silentLogger = { debug() {}, info() {}, warn() {}, error() {} };
 export const probe = createClient({ url: REDIS_URL, socket: { connectTimeout: 1500, reconnectStrategy: false } });
 probe.on('error', () => {}); // A failed optional probe must not emit an unhandled error or retry forever.
 
-export let redisUp = false;
-try {
-  await probe.connect();
-  redisUp = true;
-} catch {
-  probe.destroy();
-  if (process.env.TEST_REDIS_REQUIRED === '1' || process.env.TEST_REDIS_URL) {
-    throw new Error('Required integration Redis is unreachable; verify TEST_REDIS_URL');
-  }
-}
+export const redisUp = await connectRedisProbe(probe,
+  process.env.TEST_REDIS_REQUIRED === '1' || Boolean(process.env.TEST_REDIS_URL));
 
 const instances: CacheService[] = [];
 const drivers: Redis[] = [];
@@ -45,7 +38,7 @@ afterAll(async () => {
       if (keys.length) await probe.del(keys);
     }
     await probe.del(`tricache:stream:{${NS}}`);
-  } finally { probe.destroy(); }
+  } finally { closeRedisProbe(probe); }
 });
 
 /** Bounded assertion wait for asynchronous transport delivery, not a fixed sleep. */
