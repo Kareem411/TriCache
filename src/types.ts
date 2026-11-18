@@ -860,17 +860,19 @@ export interface CacheOptions {
 
   /**
    * When `true`, tricache tracks per-key fetch latency in a rolling ring buffer
-   * and automatically derives an optimal TTL from the p95 fetch duration:
+   * and derives a cost-based TTL from the p95 fetch duration:
    *
    * ```
-   * adaptedTtl = clamp(p95LatencyMs × adaptiveTtlMultiplier, adaptiveTtlMin, adaptiveTtlMax)
+   * adaptedTtlMs = clamp(round(p95LatencyMs × adaptiveTtlMultiplier),
+   *                      adaptiveTtlMin × 1000, adaptiveTtlMax × 1000)
    * ```
    *
    * The caller-supplied `ttlSeconds` is used until at least 5 samples are collected
    * for a key, then the library takes over TTL management autonomously.
    *
-   * Expensive keys (slow DB queries) get cached longer; cheap keys stay close to
-   * their base TTL. Callers no longer need to reason about individual TTL values.
+   * More expensive keys receive longer derived TTLs than cheaper keys, subject
+   * to the configured bounds. Fetch latency does not establish data freshness:
+   * choose adaptiveTtlMin/Max to match your application's stale-data tolerance.
    *
    * Default: `false`.
    */
@@ -891,11 +893,13 @@ export interface CacheOptions {
   adaptiveTtlMax?: number;
 
   /**
-   * `p95FetchLatencyMs × adaptiveTtlMultiplier = adaptedTtlSeconds`.
+   * Dimensionless factor: `p95FetchLatencyMs × adaptiveTtlMultiplier = adaptedTtlMs`
+   * before applying the minimum and maximum (configured in seconds).
    *
    * Intuition: a 200 ms p95 fetch with the default multiplier of 20 yields a
-   * 4-second TTL. A 2 000 ms fetch yields 40 seconds. Increase the multiplier
-   * if you want the cache to absorb more upstream pressure.
+   * 4-second derived TTL, raised to 10 seconds by the default minimum.
+   * A 2 000 ms fetch yields 40 seconds. Increase the multiplier if you want
+   * the cache to absorb more upstream pressure, within your freshness bounds.
    *
    * Default: `20`.
    */

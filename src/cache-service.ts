@@ -299,6 +299,11 @@ interface LatencyMeta {
   dirty: boolean;  // true when a new sample was written since last p95 computation
 }
 
+/** Fetch durations and internal TTL bounds are milliseconds; the multiplier is dimensionless. */
+function resolveAdaptiveTtlMs(p95Ms: number, multiplier: number, minMs: number, maxMs: number): number {
+  return Math.max(minMs, Math.min(maxMs, Math.round(p95Ms * multiplier)));
+}
+
 class LatencyTracker {
   private readonly samples: number;
   private readonly maxKeys: number;
@@ -336,7 +341,7 @@ class LatencyTracker {
 
   /**
    * Recomputes the p95 for the given key into `m.p95` and clears `m.dirty`.
-   * Uses the shared scratch buffer — no heap allocation.
+   * Reuses the scratch storage; subarray views still allocate small wrapper objects.
    */
   private _computeP95(buf: Float64Array, m: LatencyMeta): void {
     const n = m.count;
@@ -367,12 +372,12 @@ class LatencyTracker {
    * Keys with < 5 samples are excluded (not enough data for a reliable p95).
    *
    * Only dirty keys (those with new samples since the last call) pay the sort
-   * cost. Keys whose p95 is already cached are O(1) reads — so repeated
-   * metrics() calls with no intervening fetches are essentially free.
+   * cost. Cached p95 reads are O(1), but the snapshot still allocates, scans
+   * tracked keys, and sorts the rankings.
    */
   snapshot(
     prefixLen: number,
-    multiplierSec: number,
+    multiplier: number,
     minMs: number,
     maxMs: number,
   ): Array<{ key: string; p95Ms: number; adaptedTtlSec: number }> {
@@ -382,7 +387,7 @@ class LatencyTracker {
       if (m.count < 5) continue;
       if (m.dirty) this._computeP95(buf, m); // sort only when new sample arrived
       const p95       = m.p95;
-      const adaptedMs = Math.max(minMs, Math.min(maxMs, Math.round(p95 * multiplierSec * 1_000)));
+      const adaptedMs = resolveAdaptiveTtlMs(p95, multiplier, minMs, maxMs);
       out.push({
         key:           prefixLen > 0 ? key.slice(prefixLen) : key,
         p95Ms:         Math.round(p95),
@@ -3191,10 +3196,11 @@ export class CacheService {
           this.latencyTracker.record(k, delta);
           const p95 = this.latencyTracker.p95(k);
           if (p95 !== null) {
-            const adaptedMs = Math.round(p95 * this.opts.adaptiveTtlMultiplier * 1_000);
-            effectiveTtl = Math.max(
+            effectiveTtl = resolveAdaptiveTtlMs(
+              p95,
+              this.opts.adaptiveTtlMultiplier,
               this.opts.adaptiveTtlMinMs,
-              Math.min(this.opts.adaptiveTtlMaxMs, adaptedMs),
+              this.opts.adaptiveTtlMaxMs,
             );
           }
         }
