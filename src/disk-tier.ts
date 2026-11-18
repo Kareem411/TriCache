@@ -338,6 +338,9 @@ export class DiskTier {
   private readonly pendingSaves = new Map<string, { token: symbol; setAt: number }>();
   private closed = false;
   private readonly invalidatedKeys = new Set<string>();
+  /** Hash buckets are bounded to 256; successful creation can be reused between spills. */
+  private readonly readyBuckets = new Set<string>();
+  private readonly pendingBuckets = new Map<string, Promise<void>>();
   /** Next bucket index (0–255) for the staggered janitor wheel. */
   private _nextJanitorBucket = 0;
 
@@ -385,6 +388,21 @@ export class DiskTier {
     } catch (err) {
       this.opts.logger.warn('DiskTier: cannot create cache dir', { dir: this.opts.dir, error: (err as Error).message });
     }
+  }
+
+  private ensureBucket(hash: string): Promise<void> {
+    const bucket = hash.slice(0, 2);
+    if (this.readyBuckets.has(bucket)) return Promise.resolve();
+    const pending = this.pendingBuckets.get(bucket);
+    if (pending) return pending;
+    const creation = Promise.resolve().then(async () => {
+      await fs.promises.mkdir(path.join(this.opts.dir, bucket), { recursive: true });
+      if (!this.closed) this.readyBuckets.add(bucket);
+    }).finally(() => {
+      if (this.pendingBuckets.get(bucket) === creation) this.pendingBuckets.delete(bucket);
+    });
+    this.pendingBuckets.set(bucket, creation);
+    return creation;
   }
 
   /**
@@ -623,11 +641,10 @@ export class DiskTier {
    *   `void disk.save(key, entry)`
    *
    * Implementation notes:
-   *  - pack() + AES-256-GCM encrypt run synchronously — both are pure CPU,
-   *    sub-millisecond for entries up to diskEntryMaxBytes, and do not block
-   *    on any external resource.
-   *  - The actual write syscall (mkdir + writeFile) is async via fs.promises,
-   *    so the Node.js event loop is never stalled waiting for disk I/O.
+   *  - Serialization/compression/encryption run synchronously; CPU cost depends
+   *    on payload shape and size. Index and version-cleanup work can also block.
+   *  - Staging writes and rename use fs.promises. Bucket creation is coalesced,
+   *    and failed staging cleanup has one owner in the physical task's finally.
    */
   async save(key: string, entry: DiskCacheEntry): Promise<void> {
     if (this.closed || this.diskQueue.isSaturated) return;
@@ -719,12 +736,25 @@ export class DiskTier {
 
     const result = await this.diskQueue.schedule(async () => {
       started = true;
+      let cleanupTemporary = false;
       try {
         if (!current()) return false;
         const previous = this.findFilePath(hash);
         if (previous && this.fileWrittenAt(previous) > setAt) return false;
-        await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-        await fs.promises.writeFile(tmpPath, final, { mode: 0o600 });
+        await this.ensureBucket(hash);
+        if (!current()) return false;
+        cleanupTemporary = true; // A failed write can still leave a partial staging file.
+        try {
+          await fs.promises.writeFile(tmpPath, final, { mode: 0o600 });
+        } catch (writeError: unknown) {
+          // Another process/operator may remove a known bucket. Retry once after
+          // invalidating its cached readiness; do not retry other filesystem errors.
+          if ((writeError as { code?: string })?.code !== 'ENOENT' || !current()) throw writeError;
+          this.readyBuckets.delete(hash.slice(0, 2));
+          await this.ensureBucket(hash);
+          if (!current()) return false;
+          await fs.promises.writeFile(tmpPath, final, { mode: 0o600 });
+        }
         if (!current()) return false;
 
         // Atomic rename with micro-retry loop for Windows NTFS handle release
@@ -739,6 +769,7 @@ export class DiskTier {
             throw renameErr;
           }
         }
+        cleanupTemporary = false; // Successful rename consumed the staging path.
 
         if (!current()) {
           try { await fs.promises.unlink(filePath); } catch { /* already removed */ }
@@ -762,12 +793,13 @@ export class DiskTier {
         this.opts.logger.debug('DiskTier: entry saved', { key: key.slice(0, 50), bytes: final.length });
         return true;
       } catch (err) {
-        try { await fs.promises.unlink(tmpPath); } catch { /* ignore if already gone/failed */ }
         if (accounted) this.removeFile(filePath);
         this.opts.logger.debug('DiskTier: save failed', { key: key.slice(0, 50), error: (err as Error).message });
         throw err;
       } finally {
-        try { await fs.promises.unlink(tmpPath); } catch { /* renamed, removed, or never created */ }
+        if (cleanupTemporary) {
+          try { await fs.promises.unlink(tmpPath); } catch { /* removed, partially created, or never created */ }
+        }
         releaseReservation();
         if (this.invalidatedKeys.has(key) && !this.pendingSaves.has(key)) this.delete(key, true);
       }
@@ -1379,7 +1411,7 @@ export class DiskTier {
     while (true) {
       await this.diskQueue.whenIdle();
       await new Promise<void>(resolve => setImmediate(resolve));
-      if (this.pendingSaves.size === 0 &&
+      if (this.pendingSaves.size === 0 && this.pendingBuckets.size === 0 &&
           this.diskQueue.getStats().activeWrites === 0 && this.diskQueue.getStats().pendingWrites === 0) return;
     }
   }
@@ -1395,6 +1427,8 @@ export class DiskTier {
     this.epoch++;
     this.pendingSaves.clear();
     this.invalidatedKeys.clear();
+    this.readyBuckets.clear();
+    this.pendingBuckets.clear();
     if (this._db) {
       try { this._db.close(); } catch { /* ok */ }
       this._db = this._stmtInsert = this._stmtSelect = this._stmtDelete =
