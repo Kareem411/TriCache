@@ -189,6 +189,9 @@ function getGlobRegex(pattern: string): RegExp {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const enum CBState { CLOSED, OPEN, HALF_OPEN }
+class RedisCircuitOpenError extends Error {
+  constructor() { super('tricache: L2 circuit breaker is open'); }
+}
 
 class L2CircuitBreaker {
   private state      = CBState.CLOSED;
@@ -233,7 +236,11 @@ class L2CircuitBreaker {
   }
 
   /** Call on Redis failure. */
-  onFailure(): void {
+  onFailure(error?: unknown): void {
+    if (error instanceof RedisCircuitOpenError) return;
+    // An open circuit already rejected work. Rejections (and late failures from
+    // older requests) must not postpone its next recovery opportunity.
+    if (this.state === CBState.OPEN) return;
     this.failures++;
     this.probing = false;
     if (this.state === CBState.HALF_OPEN || this.failures >= this.threshold) {
@@ -2538,7 +2545,7 @@ export class CacheService {
 
   private async getRedis(): Promise<AnyRedisClient> {
     this._assertActive('getRedis');
-    if (!this.cb.isAllowed()) throw new Error('tricache: L2 circuit breaker is open');
+    if (!this.cb.isAllowed()) throw new RedisCircuitOpenError();
     if (this.redis) return this.redis;
     if (this.redisConnecting) return this.redisConnecting;
 
@@ -3126,7 +3133,7 @@ export class CacheService {
               return parsed as T;
             }
           } catch (err) {
-            this.cb.onFailure();
+            this.cb.onFailure(err);
             this.logger.debug('Redis unavailable, continuing to fetch', { cacheKey, error: (err as Error).message });
           }
         }
@@ -3205,8 +3212,8 @@ export class CacheService {
               () => this._getKeyMutationEpoch(k) === mutationEpochAtStart);
             this.cb.onSuccess();
             this.logger.debug('Cached L1+L2', { cacheKey, ttlSeconds, encrypted: this.enc.isEnabled });
-          } catch {
-            this.cb.onFailure();
+          } catch (err) {
+            this.cb.onFailure(err);
             this.logger.debug('Cached L1 only (Redis unavailable)', { cacheKey });
           }
         } else {
@@ -3471,7 +3478,7 @@ export class CacheService {
             () => this._getKeyMutationEpoch(k) === epoch);
           this.cb.onSuccess();
         } catch (err) {
-          this.cb.onFailure();
+          this.cb.onFailure(err);
           this.logger.debug('set: Redis unavailable', { cacheKey, error: (err as Error).message });
         }
       }
@@ -3510,7 +3517,7 @@ export class CacheService {
         }
         await pl.exec();
         this.cb.onSuccess();
-      } catch { this.cb.onFailure(); /* tags are best-effort */ }
+      } catch (err) { this.cb.onFailure(err); /* tags are best-effort */ }
     }
   }
 
@@ -3580,7 +3587,7 @@ export class CacheService {
           }
           this.cb.onSuccess();
         } catch (err) {
-          this.cb.onFailure();
+          this.cb.onFailure(err);
           this.logger.debug('delete: Redis unavailable', { cacheKey, error: (err as Error).message });
         }
       }
@@ -3656,7 +3663,7 @@ export class CacheService {
       return count;
     } catch (err) {
       this.counters.counterErrors++;
-      this.cb.onFailure();
+      this.cb.onFailure(err);
       this.logger.error('increment: Redis error', { cacheKey }, err as Error);
       if (this.opts.failClosed) throw err;
       return 0;
@@ -3960,7 +3967,7 @@ export class CacheService {
           return this._prepareReadValue(parsed as T);
         }
       } catch (err) {
-        this.cb.onFailure();
+        this.cb.onFailure(err);
         this.logger.debug('peek: Redis read failed', { cacheKey, error: (err as Error).message });
       }
     }
@@ -4057,7 +4064,7 @@ export class CacheService {
           missIndexes.push(...remainingIdx);
           missKeys.push(...remainingKeys);
         } catch (err) {
-          this.cb.onFailure();
+          this.cb.onFailure(err);
           this.logger.debug('mget: Redis unavailable, continuing to disk/fetch', { error: (err as Error).message });
         }
       }
@@ -4261,7 +4268,7 @@ export class CacheService {
       });
       return loaded;
     } catch (err) {
-      this.cb.onFailure();
+      this.cb.onFailure(err);
       this.logger.debug('warmFromL2: Redis unavailable', { error: (err as Error).message });
       return 0;
     }
@@ -4625,12 +4632,23 @@ export class CacheService {
     // L2: PING command
     let l2: number | null = null;
     if (!this._redisDisabled) {
+      let client: AnyRedisClient;
       try {
-        const client = await this.getRedis();
+        client = await this.getRedis();
+      } catch {
+        // Admission rejection is not a failed Redis command. In particular it
+        // must not release another caller's half-open probe reservation.
+        return { l1, disk, l2: null };
+      }
+      try {
         const t2 = Date.now();
         await client.ping();
+        this.cb.onSuccess();
         l2 = Date.now() - t2;
-      } catch { l2 = null; }
+      } catch {
+        this.cb.onFailure();
+        l2 = null;
+      }
     }
 
     return { l1, disk, l2 };
@@ -4765,7 +4783,7 @@ export class CacheService {
         this.cb.onSuccess();
         if (result === null) return false; // already exists in Redis
       } catch (err) {
-        this.cb.onFailure();
+        this.cb.onFailure(err);
         this.logger.debug('setIfAbsent: Redis unavailable, falling back to L1 check', { cacheKey, error: (err as Error).message });
         // Re-check L1 after Redis failure — another thread may have won the race
         if (this.l1.has(k)) return false;
