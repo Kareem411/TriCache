@@ -34,12 +34,14 @@ export function packageVersion(name: string, from = require): string {
   }
 }
 
-export async function makeBackend(provider: Provider, config: CompareConfig, namespace: string, redisUrl: string, directory: string): Promise<Backend> {
+export const OUTAGE_REDIS_OPTIONS = { redisCommandTimeoutMs: 250, l2CircuitBreakerThreshold: 5, l2CircuitBreakerCooldownMs: 1500 } as const;
+
+export async function makeBackend(provider: Provider, config: CompareConfig, namespace: string, redisUrl: string, directory: string, replicas = 1): Promise<Backend> {
   const expanded = provider === 'tricache-2tier-expanded';
   const entries = entryLimit(config, expanded);
   const bytes = config.l1Bytes + (expanded ? config.diskBytes : 0);
   const common = { provider, ttlMs: config.ttlMs, l1Entries: entries, localByteTarget: bytes,
-    immutablePayloads: true, swr: false, compression: 'none', encryption: false, replicas: 1,
+    immutablePayloads: true, swr: false, compression: 'none', encryption: false, replicas,
     backplane: 'disabled; this suite does not measure fleet consistency' };
 
   if (provider.startsWith('tricache-')) {
@@ -56,6 +58,7 @@ export async function makeBackend(provider: Provider, config: CompareConfig, nam
       diskCacheDir: path.join(directory, 'spill'), snapshotPath: path.join(directory, 'snapshot'),
       diskMaxBytes: config.diskBytes, diskMaxConcurrentWrites: 4, diskMaxPendingWrites: 512,
       diskLatencyWatchdog: true, invalidationBackplane: false, adaptiveTtl: false,
+      ...(replicas > 1 ? OUTAGE_REDIS_OPTIONS : {}),
       ttlJitterFactor: 0, cloneStrategy: 'none', oomProtection: true, oomCheckIntervalMs: 250, logger });
     await cache.ready();
     const internal = cache as unknown as { _pendingSpillCount: number; _pendingDiskDeletes: Set<string>; disk: { indexMode: string } };
@@ -80,6 +83,7 @@ export async function makeBackend(provider: Provider, config: CompareConfig, nam
       close: async () => { try { await drain(); } finally { await cache.destroy(); } },
       settings: { ...common, admission: 'W-TinyLFU', l1LimitKind: 'entries and packed bytes',
         spillBytes: diskEnabled ? config.diskBytes : 0,
+        ...(replicas > 1 ? OUTAGE_REDIS_OPTIONS : {}),
         version: packageVersion('tricache'), redisClientVersion: packageVersion('ioredis', createRequire(require.resolve('tricache'))) },
     };
   }

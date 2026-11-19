@@ -9,17 +9,23 @@ export function startOrigin(token: string, port = 3001) {
   const versions = new Map<string, number>();
   let reads = 0, writes = 0, active = 0;
   let delayMs = 8, payloadBytes = 2048, ttlMs = 60000;
+  const readStarts: number[] = [];
+  let recordReadStarts = false;
   const server = createServer(async (request, response) => {
     if (request.headers.authorization !== `Bearer ${token}`) { json(response, 401, { error: 'Unauthorized' }); return; }
     const url = new URL(request.url ?? '/', 'http://origin');
     try {
       if (url.pathname === '/health') { json(response, 200, { ready: true }); return; }
-      if (url.pathname === '/stats') { json(response, 200, { reads, writes, active }); return; }
+      if (url.pathname === '/stats') { json(response, 200, { reads, writes, active, nowMs: performance.now() }); return; }
+      if (url.pathname === '/read-starts' && recordReadStarts) {
+        json(response, 200, { reads, active, readStarts }); return;
+      }
       if (url.pathname === '/reset' && request.method === 'POST') {
         if (active) throw new Error('Cannot reset origin while requests are active');
-        const config = await readJson(request) as { originDelayMs: number; payloadBytes: number; ttlMs: number };
+        const config = await readJson(request) as { originDelayMs: number; payloadBytes: number; ttlMs: number; recordReadStarts?: boolean };
         if (![config.originDelayMs, config.payloadBytes, config.ttlMs].every(Number.isSafeInteger) || config.originDelayMs < 0 || config.payloadBytes < 1 || config.payloadBytes > 65536 || config.ttlMs < 1) throw new Error('Invalid origin settings');
         delayMs = config.originDelayMs; payloadBytes = config.payloadBytes; ttlMs = config.ttlMs;
+        recordReadStarts = config.recordReadStarts === true; readStarts.length = 0;
         versions.clear(); reads = 0; writes = 0;
         json(response, 200, { reset: true }); return;
       }
@@ -34,6 +40,7 @@ export function startOrigin(token: string, port = 3001) {
       // Capture before the delay to expose in-flight invalidation races, like an old query snapshot.
       const version = versions.get(key) ?? 1;
       active++; reads++;
+      if (recordReadStarts && readStarts.length < 50000) readStarts.push(performance.now());
       try {
         if (delayMs) await sleep(delayMs);
         json(response, 200, makePayload(key, version, payloadBytes, Date.now() + ttlMs));

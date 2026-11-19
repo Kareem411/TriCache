@@ -108,6 +108,7 @@
     "bench:compression": "tsx bench/compression.bench.ts",
     "bench:compare": "tsx bench/compare/runner.ts",
     "bench:compare:smoke": "tsx bench/compare/runner.ts --quick",
+    "bench:outage": "node bench/compare/outage-runner.ts",
     "lint:bench": "oxlint bench/compare",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
