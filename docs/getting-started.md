@@ -1,6 +1,6 @@
 # Getting Started
 
-Welcome to **TriCache** — an enterprise three-tier caching engine engineered for high-throughput Node.js microservices, Next.js applications, and containerized cloud workloads.
+**TriCache** is a Node.js cache library with bounded in-process memory, optional local spill, and Redis/Valkey support. It may fit services that need these controls and the included framework adapters; spill and additional policies have resource and operational costs. See [when to choose TriCache](./when-to-choose.md) before selecting a tier.
 
 ---
 
@@ -32,10 +32,11 @@ Node.js $\ge 20.10.0$ is required. `ioredis` and `msgpackr` are bundled as produ
 ```typescript
 import { CacheService } from 'tricache';
 
-// 1. Initialize with an optimal production preset
+// 1. Start with a preset for your environment, then review its options
 const cache = CacheService.preset('nextjs', {
   redisHost: process.env.REDIS_HOST ?? '127.0.0.1',
   redisPort: Number(process.env.REDIS_PORT ?? 6379),
+  disableDisk: true, // Start with RAM + Redis; evaluate local spill separately
 });
 
 // 2. Wrap expensive queries in get-or-fetch with SWR
@@ -48,15 +49,17 @@ const user = await cache.get(
   { swr: 60 }     // 60s soft TTL: serve stale instantly while refreshing in background
 );
 
-// 3. Invalidate tags in O(1) time across your entire cluster
+// 3. Invalidate entries associated with a concrete tag
 await cache.invalidateTag('users');
 ```
+
+For a separate spill evaluation, set `disableDisk: false` and configure a writable `diskCacheDir` and a suitable `diskMaxBytes` budget. See [the measured tradeoffs and evaluation guidance](./when-to-choose.md#spill-is-a-tradeoff-to-measure) before enabling it.
 
 ---
 
 ## Production Presets
 
-Rather than tuning dozens of configuration flags, use `CacheService.preset(type, overrides)` to apply battle-tested profiles for your specific environment:
+Use `CacheService.preset(type, overrides)` as a starting point for common environments. Review the selected options and validate them against your deployment:
 
 ```typescript
 import { CacheService } from 'tricache';
@@ -72,7 +75,7 @@ const cache = CacheService.preset('nextjs', { redisHost: 'redis.internal' });
 | `'nextjs'` | Next.js 16 Cache Components, React 19 RSC | `cloneStrategy: 'none'`, W-TinyLFU, `tagStrategy: 'generational'`, Redis Streams backplane, 300s `staleIfError`. |
 | `'microservice'` | Express, Fastify, NestJS, gRPC | W-TinyLFU, Redis Streams backplane, `ttlJitterFactor: 0.15` (anti-synchronicity), L2 circuit breaker (5 failures $\rightarrow$ 15s cooldown). |
 | `'serverless'` | AWS Lambda, Cloud Run, Vercel Serverless | `disableDisk: true` (memory-only), 1,000ms Redis command timeouts, ephemeral Pub/Sub backplane. |
-| `'enterprise-hardened'` | Financial, High-Security, Strict SLA | Generational tags, `strictSingleton: true`, `failClosed: true`, `oomProtection: true` (80% heap threshold emergency shed). |
+| `'enterprise-hardened'` | Deployments that want stricter singleton and fail-closed defaults | Generational tags, `strictSingleton: true`, `failClosed: true`, `oomProtection: true` (80% heap threshold emergency shed). This preset is not a security certification or an SLA guarantee. |
 
 All preset configurations can be selectively customized by passing an overrides object:
 
@@ -89,11 +92,7 @@ const cache = CacheService.preset('microservice', {
 
 ### 1. Read-Through with Singleflight Coalescing (`cache.get`)
 
-`cache.get(key, fetchFn, ttlSec, options)` executes the three-tier cascade:
-1. Checks **L1 RAM** (~350 ns). If found and fresh, returns immediately.
-2. Checks **L1.5 Off-Heap `/dev/shm`** (~20 µs). If found, promotes back to L1.
-3. Checks **L2 Redis** (~1.2 ms). If found, populates L1 and returns.
-4. On miss, invokes `fetchFn()`. Concurrent callers for the identical key coalesce into a single execution.
+`cache.get(key, fetchFn, ttlSec, options)` checks configured tiers: **L1 RAM**, optional local spill, then configured **L2 Redis/Valkey**. A lower-tier hit may be promoted to L1. On a complete miss it invokes `fetchFn()`. Concurrent callers for the same key coalesce within one process. Actual latency and tier usage depend on configuration, hardware, and workload; measure them in your deployment.
 
 ```typescript
 const product = await cache.get(
@@ -118,9 +117,9 @@ await cache.set('config:rate-limits', rateLimits, 3600, CachePriority.CRITICAL, 
 });
 ```
 
-### 3. Cluster-Wide Tag Invalidation (`cache.invalidateTag` & `cache.invalidateTags`)
+### 3. Tag Invalidation (`cache.invalidateTag` & `cache.invalidateTags`)
 
-Invalidates tagged entries through shared metadata and the configured backplane. A concrete tag under `tagStrategy: 'generational'` uses an atomic version bump; wildcards and cascades resolve matching metadata first. Delivery is asynchronous unless publication is explicitly awaited, and publication does not acknowledge every peer.
+Invalidates tagged entries through shared metadata and the configured backplane. A concrete tag under `tagStrategy: 'generational'` uses an atomic version bump; wildcards and cascades resolve matching metadata first. Delivery is asynchronous unless publication is explicitly awaited, and publication does not acknowledge every peer. See the [invalidation and delivery limits](./cloud-degradation-contract.md).
 
 #### Discrete Tags & Batch Invalidation:
 ```typescript
@@ -176,7 +175,7 @@ await cache.delete(`user:${userId}`);
 
 ### 5. Multi-Key Operations (`cache.mget`, `cache.mset`, `cache.mdel`)
 
-TriCache provides enterprise-grade batch operations with **differential multi-tier waterfall resolution**, eliminating the classic $N+1$ query problem across distributed cache tiers.
+TriCache provides batch operations with **differential multi-tier waterfall resolution**: cached keys are resolved before the remaining keys are passed to your fetch function. Your fetch function determines whether those misses become one batched origin query or several individual queries.
 
 #### Cascading Batch Read (`cache.mget`)
 `cache.mget` queries L1 RAM first. Unresolved keys fall through to bounded Redis pipelines, then L1.5 disk spill. **Only remaining unfulfilled keys** are passed to `fetchFn(missKeys)`, with per-key coalescing and mutation fencing.

@@ -2,15 +2,15 @@
 layout: home
 
 hero:
-  text: "Enterprise 3-Tier Caching for Node.js"
-  tagline: 'L1 RAM → L1.5 disk or <code>/dev/shm</code> spill → L2 Redis/Valkey. Bounded local tiers, per-process singleflight, and configurable distributed invalidation.'
+  text: "Node.js caching with explicit failure behavior"
+  tagline: 'Bounded process-local memory, Redis/Valkey sharing, optional local spill, and framework adapters. Understand the tradeoffs and tested limits before choosing a tier.'
   actions:
     - theme: brand
       text: Get Started →
       link: /getting-started
     - theme: alt
-      text: Architecture Internals
-      link: /architecture-internals
+      text: Is TriCache a fit?
+      link: /when-to-choose
     - theme: alt
       text: Kubernetes SRE Guide
       link: /kubernetes-production-guide
