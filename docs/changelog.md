@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-11-19
+
 ### Fixed
 - Shutdown drains admitted physical disk writes for up to eight seconds, including writes whose callers timed out. If work is still running, index closure is deferred. Explicit snapshot flush also waits for deferred spills within its timeout. This does not guarantee durability under forced termination.
 - Watermark pruning preserves SQLite metadata and accounting when unlink fails. SQLite and file-only modes stop a pass that makes no progress and can retry once permissions recover.
