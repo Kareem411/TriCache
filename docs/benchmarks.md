@@ -45,6 +45,18 @@ For bottleneck diagnosis, add `--cpu-profile`. This captures the warmed measurem
 
 The [spill filesystem fast-path experiment](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-16-spill-fastpath.md) records a small bucket-creation/staging-cleanup optimization and all unprofiled before/after trials. Median CPU and p99 improved in the tested pressure/churn traces, but individual regressions remain visible. This does not establish superiority over expanded RAM, a competitor, physical NVMe, or a production deployment.
 
+## Public production-trace policy screening
+
+`pnpm bench:public-trace` compares LRU, W-TinyLFU, SIEVE, and S3-FIFO at four byte capacities on bounded windows from Twitter clusters 52 and 37. It reports read and byte miss ratios under explicit write and expiry assumptions. The repository includes setup and model details in `bench/public-trace/README.md` and results for all 48 cells in `bench/results-examples/2026-11-19-public-trace-baseline.md`. [Twitter cache-trace](https://github.com/twitter/cache-trace) · [libCacheSim](https://github.com/1a1a11a/libCacheSim)
+
+`pnpm bench:public-trace:l1` runs the projections through TriCache's own `SmartMemoryCache` with disk spill disabled. Its W-TinyLFU window is sized by entry count. The protocol is in `bench/public-trace/L1.md`. The report in `bench/results-examples/2026-11-19-public-trace-l1.md` covers misses, oversize rejections, Node process CPU, and memory.
+
+The benchmark-only S3-FIFO comparison uses the same `SmartMemoryCache` storage, codec, entry ceiling and packed-byte budget for all three Node modes. The protocol is in `bench/public-trace/S3-FIFO.md` and the no-go report is in `bench/results-examples/2026-11-19-public-trace-s3fifo.md`.
+
+`pnpm bench:public-trace:admission` traces the switch between byte-driven eviction and the full-main W-TinyLFU gate. The diagnosis and benchmark-only sketch ablation are in `bench/results-examples/2026-11-19-wtinylfu-admission.md`.
+
+`pnpm bench:public-trace:calibrate-admission` checks, with unchanged W-TinyLFU, whether fresh public traces actually bind at the entry limit and exercise the admission gate while remaining below the byte limit. The predeclared cluster 12/40 calibration selected cluster 12. The subsequent frozen held-out test of conservative sketch updates failed its acceptance screen; see `bench/results-examples/2026-11-19-entry-bound-admission.md`. Both conservative updates and S3-FIFO remain benchmark-only; production cache behavior is unchanged.
+
 ---
 
 ## Tier Latency Hierarchy

@@ -4,7 +4,7 @@
 [![Docs](https://img.shields.io/badge/docs-VitePress-blue.svg)](https://kareem411.github.io/TriCache/)
 [![npm version](https://img.shields.io/npm/v/tricache.svg)](https://www.npmjs.com/package/tricache)
 [![npm downloads](https://img.shields.io/npm/dm/tricache.svg)](https://www.npmjs.com/package/tricache)
-[![Tests](https://img.shields.io/badge/tests-1074%20passing-brightgreen)](tests)
+[![Tests](https://img.shields.io/badge/tests-1087%20passing-brightgreen)](tests)
 [![Code Quality](https://img.shields.io/badge/oxlint-0%20warnings-brightgreen)](src)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Node.js ≥ 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
@@ -148,6 +148,7 @@ const cache = CacheService.preset('enterprise-hardened', { redisHost: 'redis.int
 ## 📚 Documentation & Deep Dives
 
 * 📖 **[Documentation Portal](https://kareem411.github.io/TriCache/)** — Official VitePress guides, architecture, and API reference
+* **[Entry-bound admission result](bench/results-examples/2026-11-19-entry-bound-admission.md)** — Public-trace calibration and conservative-update no-go
 * 🔬 **[Architecture & Implementation Details](docs/architecture-internals.md)** — L1 admission, bounded tiers, invalidation, serialization and snapshot implementation
 * ☸️ **[Kubernetes SRE & Production Guide](docs/kubernetes-production-guide.md)** — `/dev/shm`, cgroups, eviction defense, readiness probes
 * ☁️ **[Cold-Start Cloud Snapshot Hydration](docs/cold-start-cloud-hydration.md)** — S3, Cloudflare R2, readiness gates
