@@ -154,6 +154,8 @@ const cache = CacheService.preset('enterprise-hardened', { redisHost: 'redis.int
 
 * 📖 **[Documentation Portal](https://kareem411.github.io/TriCache/)** — Official VitePress guides, architecture, and API reference
 * **[When to choose TriCache](docs/when-to-choose.md)** — Fit, tested failure behavior, tradeoffs, and an evaluation plan
+* **[Pilot intake sheet](docs/pilot-intake.md)** — Proposed intake and decision record for one prospective-user pilot
+* **[Pilot trace format](docs/pilot-trace-format.md)** — Proposed privacy-safe trace schema; importer intentionally deferred
 * **[Entry-bound admission result](bench/results-examples/2026-11-19-entry-bound-admission.md)** — Public-trace calibration and conservative-update no-go
 * 🔬 **[Architecture & Implementation Details](docs/architecture-internals.md)** — L1 admission, bounded tiers, invalidation, serialization and snapshot implementation
 * ☸️ **[Kubernetes SRE & Production Guide](docs/kubernetes-production-guide.md)** — `/dev/shm`, cgroups, eviction defense, readiness probes

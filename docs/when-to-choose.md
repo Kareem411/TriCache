@@ -43,6 +43,13 @@ Compare the fixed-L1 spill ablation **and** the expanded-RAM two-tier control; i
 
 See the [getting-started guide](./getting-started.md), [Linux comparison guide](./benchmarks.md#reproducible-linux-comparisons), and [tested degradation contract](./cloud-degradation-contract.md).
 
+## Pilot preparation drafts
+
+- [Pilot intake sheet](./pilot-intake.md) — concrete problem, baseline, constraints, success criteria, and decision record.
+- [Minimal pilot trace format](./pilot-trace-format.md) — privacy-safe JSONL proposal for review with a prospective user.
+
+Neither draft represents a customer agreement or a completed pilot. Confirm the fields and privacy constraints with a prospective user before implementing an importer.
+
 ## Admission-policy research status
 
 Public-trace tests confirmed that entry-bound W-TinyLFU behavior can differ from byte-bound eviction, but the benchmark-only conservative-update experiment failed its frozen fresh-window screen. S3-FIFO also remains benchmark-only after its comparison failed the predeclared screen. These results do not support a production-policy change or a higher innovation rating. See the [admission diagnosis](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-19-wtinylfu-admission.md), [S3-FIFO result](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-19-public-trace-s3fifo.md), and [entry-bound held-out result](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-19-entry-bound-admission.md).
