@@ -626,6 +626,8 @@ export class CacheService {
   private readonly keyTags     = new Map<string, { tags: string[]; expiresAt: number }>();
   /** tag → { version, lastSyncedAt } for generational tag invalidation (bounded to 10,000 entries) */
   private readonly tagVersions = new Map<string, { version: number; lastSyncedAt: number; refreshEpoch?: number }>();
+  /** Share active generation reads only; retain at most the tag-cache ceiling. */
+  private readonly _tagVersionRefreshes = new Map<string, { epoch: number; fence: number; startedAt: number; promise: Promise<number> }>();
   private _tagRefreshEpoch = 0;
   /**
    * Dependency index: source glob pattern → Set of namespaced dependent keys.
@@ -754,6 +756,7 @@ export class CacheService {
   refreshTagVersions(): void {
     this._assertActive('refreshTagVersions');
     this._tagRefreshEpoch++;
+    this._tagVersionRefreshes.clear();
   }
 
   private _fenceInvalidation(): void {
@@ -2298,12 +2301,35 @@ export class CacheService {
     return withExpiry({ value, stale: false }, ttlMs);
   }
 
-  private async _getTagVersion(tag: string): Promise<number> {
+  private _getTagVersion(tag: string): Promise<number> {
     const now = performance.now();
     const local = this.tagVersions.get(tag);
     if (local && (local.refreshEpoch ?? 0) === this._tagRefreshEpoch && (now - local.lastSyncedAt < this.opts.tagVersionTtlMs)) {
-      return local.version;
+      return Promise.resolve(local.version);
     }
+    if (this._redisDisabled) {
+      const version = local?.version ?? 0;
+      this._setLocalTagVersion(tag, version, now);
+      return Promise.resolve(version);
+    }
+
+    const epoch = this._tagRefreshEpoch, fence = this._globalEpoch;
+    // A zero TTL requires a new observation per caller. A positive TTL bounds
+    // the age of shared observations just as it bounds completed metadata.
+    if (this.opts.tagVersionTtlMs <= 0) return this._refreshTagVersion(tag, local?.version ?? 0, now, epoch, fence);
+    const pending = this._tagVersionRefreshes.get(tag);
+    if (pending?.epoch === epoch && pending.fence === fence && now - pending.startedAt < this.opts.tagVersionTtlMs) {
+      return pending.promise.then(version => Math.max(version, this.tagVersions.get(tag)?.version ?? 0));
+    }
+    const refresh = { epoch, fence, startedAt: now, promise: this._refreshTagVersion(tag, local?.version ?? 0, now, epoch, fence) };
+    if (this._tagVersionRefreshes.size < 10_000 || pending) this._tagVersionRefreshes.set(tag, refresh);
+    return refresh.promise.then(version => Math.max(version, this.tagVersions.get(tag)?.version ?? 0)).finally(() => {
+      // An older completion cannot delete a newer refresh after an explicit reset.
+      if (this._tagVersionRefreshes.get(tag) === refresh) this._tagVersionRefreshes.delete(tag);
+    });
+  }
+
+  private async _refreshTagVersion(tag: string, fallback: number, now: number, epoch: number, fence: number): Promise<number> {
     if (!this._redisDisabled) {
       try {
         const client = await this.getRedis();
@@ -2315,16 +2341,16 @@ export class CacheService {
           if (raw === null) await client.set(this.nk(`tag_ver:${tag}`), String(version), 'NX');
           else if (version > parsed) await client.eval(LUA_MAX_TAG_VERSION, 1, this.nk(`tag_ver:${tag}`), String(version));
         }
-        this._setLocalTagVersion(tag, version, now);
+        if (!this._destroyed && this._tagRefreshEpoch === epoch && this._globalEpoch === fence) {
+          this._setLocalTagVersion(tag, version, now);
+        }
         this.cb.onSuccess();
-        return version;
+        return Math.max(version, this.tagVersions.get(tag)?.version ?? 0);
       } catch {
         /* fallback to local */
       }
     }
-    const version = this.tagVersions.get(tag)?.version ?? local?.version ?? 0;
-    if (this._redisDisabled) this._setLocalTagVersion(tag, version, now);
-    return version;
+    return Math.max(fallback, this.tagVersions.get(tag)?.version ?? 0);
   }
 
   private async _readRedisBatch<T>(client: AnyRedisClient, keys: string[]): Promise<Map<string, RedisCacheEntry<T>>> {
@@ -5287,6 +5313,7 @@ export class CacheService {
     this._otelCleanup = null;
     this.tagVersions.clear();
     for (const dispose of this._backplaneDisposers.splice(0)) dispose();
+    this._tagVersionRefreshes.clear();
     this._pendingDiskDeletes.clear();
     this._pendingRedisInvalidations.clear();
     this._keyMutationEpochs.clear();
