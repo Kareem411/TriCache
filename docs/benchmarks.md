@@ -22,6 +22,13 @@ The previous competitor throughput table has been withdrawn; its numbers are not
 
 ## Reproducible Linux Comparisons
 
+The repository's `bench/results-examples/2026-11-21-origin-admission.md` records an
+origin-admission prototype compared with an application-level p-limit control.
+Its frozen 45-trial run was inconclusive because six captures missed timing
+gates. The custom wrapper did not justify a native cache feature. The report
+retains every request, rejection and failed capture; it does not establish
+production performance or customer adoption.
+
 ```sh
 pnpm install --frozen-lockfile
 pnpm build
