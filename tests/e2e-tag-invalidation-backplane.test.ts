@@ -69,9 +69,9 @@ function createSharedMockRedisCluster() {
         }
         return ['0', matched];
       },
-      eval: async (_script: string, _numKeys: number, key: string, tsArg: string) => {
+      eval: async (_script: string, _numKeys: number, key: string, revision: string) => {
         const stored = kvStore.get(key);
-        if (stored && typeof stored === 'object' && stored.t === tsArg) {
+        if (stored && typeof stored === 'object' && stored.r === revision) {
           kvStore.delete(key);
           return 1;
         }

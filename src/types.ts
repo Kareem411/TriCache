@@ -125,6 +125,8 @@ export interface SmartCacheEntry {
    * Optional for backward compatibility with snapshots written by older versions.
    */
   setAt?: number;
+  /** Opaque identity of this write, preserved across tiers and snapshots. */
+  revision?: string;
   /** Active tag versions at write time (used when tagStrategy === 'generational') */
   tagVersions?: Record<string, number>;
   /** Set-based tags and dependency patterns preserved through disk/snapshot promotion. */
@@ -151,6 +153,7 @@ export interface CacheHit {
   tagVersions?: Record<string, number>;
   /** Timestamp (ms) when this entry was written into memory */
   setAt?: number;
+  revision?: string;
   tags?: string[];
   dependsOn?: string[];
 }
@@ -172,6 +175,7 @@ export interface DiskCacheEntry {
   tagVersions?: Record<string, number>;
   /** Original write time and TTL, preserved on spill and promotion. */
   setAt?: number;
+  revision?: string;
   ttlMs?: number;
   delta?: number;
   tags?: string[];

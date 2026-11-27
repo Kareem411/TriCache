@@ -308,10 +308,10 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
     expect(mgetAfterInv).toEqual(['v2', 'plain-v1']);
   });
 
-  it('passes matching setAt timestamp to LUA_COMPARE_AND_DELETE even when async serialization takes >= 5ms', async () => {
+  it('passes the observed write revision to cleanup after asynchronous serialization', async () => {
     let redisVer = 0;
     const redisStore = new Map<string, any>();
-    const evalCalls: Array<{ key: string; tsArg: string; storedTs: string | undefined }> = [];
+    const evalCalls: Array<{ key: string; revision: string; storedRevision: string | undefined }> = [];
 
     const mockRedis = {
       get: vi.fn(async (key: string) => (key.includes(':tag-version:') ? String(redisVer) : (redisStore.get(key) ?? null))),
@@ -327,10 +327,10 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
         };
       },
       incr: vi.fn(async () => ++redisVer),
-      eval: vi.fn(async (_script: string, _numKeys: number, key: string, tsArg: string) => {
-        const storedTs = redisStore.get(key)?.t;
-        evalCalls.push({ key, tsArg, storedTs });
-        if (storedTs === tsArg) {
+      eval: vi.fn(async (_script: string, _numKeys: number, key: string, revision: string) => {
+        const storedRevision = redisStore.get(key)?.r;
+        evalCalls.push({ key, revision, storedRevision });
+        if (storedRevision === revision) {
           redisStore.delete(key);
           return 1;
         }
@@ -361,7 +361,8 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
     await svc.get('ts:key', async () => 'new', 60, { tags: ['ts-tag'] });
 
     expect(evalCalls.length).toBe(1);
-    expect(evalCalls[0].tsArg).toBe(evalCalls[0].storedTs);
+    expect(evalCalls[0].revision).toEqual(expect.any(String));
+    expect(evalCalls[0].revision).toBe(evalCalls[0].storedRevision);
   });
 
   it('does not resurrect deleted key into L1 when delete() races with an in-flight L2 Redis read', async () => {

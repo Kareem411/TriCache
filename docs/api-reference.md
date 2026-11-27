@@ -146,6 +146,8 @@ async setIfAbsent<T>(
 ### `cache.touch(key, newTtlSeconds)`
 Updates an existing L1 entry's hard TTL and attempts a matching Redis TTL/expiry-metadata update. Does not search disk for absent L1 entries. TTL must be finite and positive.
 
+For revision-bearing hashes, the Redis update compares the observed write revision. A peer's newer hash is not extended through an older L1 copy. Returning `true` means L1 was touched; Redis updates remain best effort. Stale generational cleanup uses the same write identity across L1, disk, and Redis; timestamps remain time metadata. See the [v3 rollout requirements](./clustering-high-availability.md#namespace-keyspace-upgrades).
+
 ```typescript
 async touch(cacheKey: string, newTtlSeconds: number): Promise<boolean>
 ```

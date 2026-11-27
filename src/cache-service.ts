@@ -61,6 +61,7 @@ import { TierLatencyWatchdog } from './latency-watchdog';
 import { resolveAutonomousL1MaxBytes, readCgroupMemoryLimit, readCgroupMemoryUsage } from './utils/cgroup';
 import { redactDiagnostics } from './utils/diagnostics';
 import { redisHashSlot } from './utils/redis-slot';
+import { isWriteRevision } from './utils/write-revision.js';
 import { encodeNamespaceSegment, namespaceBackplaneChannel, namespaceDomainPrefix, namespaceKeyPrefix, namespaceSingletonKey, namespaceStreamKey } from './utils/namespace-key.js';
 import { withDeadline } from './utils/deadline';
 import { AutoPipeliner, readRedisValue } from './adapters/auto-pipeliner';
@@ -84,8 +85,9 @@ import {
 // ─── Lua scripts ─────────────────────────────────────────────────────────────
 
 const LUA_COMPARE_AND_DELETE = `
-local currentTs = redis.call('HGET', KEYS[1], 't')
-if currentTs and currentTs == ARGV[1] then
+if redis.call('TYPE', KEYS[1]).ok ~= 'hash' then return 0 end
+local currentRevision = redis.call('HGET', KEYS[1], 'r')
+if currentRevision and currentRevision == ARGV[1] then
   return redis.call('DEL', KEYS[1])
 end
 return 0
@@ -118,7 +120,7 @@ return next
 const LUA_TOUCH_CACHE_ENTRY = `
 local kind = redis.call('TYPE', KEYS[1]).ok
 if kind == 'hash' then
-  if redis.call('HGET', KEYS[1], 't') ~= ARGV[1] then return 0 end
+  if redis.call('HGET', KEYS[1], 'r') ~= ARGV[1] then return 0 end
   redis.call('HSET', KEYS[1], 'e', ARGV[2])
 elseif kind ~= 'string' then
   return 0
@@ -132,6 +134,7 @@ interface RedisCacheEntry<T> {
   tags?: string[];
   dependsOn?: string[];
   setAt?: number;
+  revision?: string;
   expiresAt?: number;
   staleAt?: number;
   stale: boolean;
@@ -678,6 +681,7 @@ export class CacheService {
   private readonly _pendingRedisInvalidations = new Set<{ key: string; isPattern: boolean }>();
   private _globalEpoch = 0;
   private _pendingSpillCount = 0;
+  private readonly _pendingSpills = new Set<{ key: string; revision?: string; cancelled: boolean }>();
   private _suppressSpills = false;
   private _diskCleanupScheduled = false;
   private readonly _keyMutationEpochs = new Map<string, number>();
@@ -1198,6 +1202,8 @@ export class CacheService {
         if (this._diskDisabled || this._suppressSpills) return;
         if (this._pendingSpillCount >= (this.opts.diskMaxPendingWrites ?? 512)) return;
         const epoch = this._getKeyMutationEpoch(key);
+        const spill = { key, revision: entry.revision, cancelled: false };
+        this._pendingSpills.add(spill);
         this._pendingSpillCount++;
         // Defer disk.save() entirely to the next event-loop tick so the synchronous
         // preamble inside save() (SHA-256 keyToPath + msgpackr pack) does not block
@@ -1205,7 +1211,8 @@ export class CacheService {
         // backplane handler already does for remote invalidations.
         setImmediate(() => {
           this._pendingSpillCount--;
-          if (!this._destroyed && this._getKeyMutationEpoch(key) === epoch) void this.disk.save(key, entry as unknown as DiskCacheEntry);
+          this._pendingSpills.delete(spill);
+          if (!spill.cancelled && !this._destroyed && this._getKeyMutationEpoch(key) === epoch) void this.disk.save(key, entry as unknown as DiskCacheEntry);
         });
       },
       onEviction: (key: string, reason: EvictionReason) => {
@@ -2283,6 +2290,7 @@ export class CacheService {
     hashData: Record<string, string>,
   ): Promise<RedisCacheEntry<T> | null> {
     if (!hashData || !hashData.d) return null;
+    const revision = isWriteRevision(hashData.r) ? hashData.r : undefined;
     let storedTagVersions: Record<string, number> = {};
     if (hashData.tv) {
       try {
@@ -2293,8 +2301,7 @@ export class CacheService {
       } catch { return null; }
     }
     if (await this._isGenerationalEntryStale(storedTagVersions)) {
-      const setAtMs = parseInt(hashData.t, 10) || 0;
-      this._deleteIfStale(k, setAtMs);
+      this._deleteIfStale(k, revision);
       return { stale: true };
     }
     const value = await this._decryptAndDeserialize<T>(hashData.d);
@@ -2308,7 +2315,7 @@ export class CacheService {
       if (Array.isArray(parsedTags) && parsedTags.every(tag => typeof tag === 'string')) tags = parsedTags;
       if (Array.isArray(parsedDependencies) && parsedDependencies.every(pattern => typeof pattern === 'string')) dependsOn = parsedDependencies;
     } catch { return null; }
-    return { value, tagVersions: storedTagVersions, stale: false, tags, dependsOn, setAt: Number(hashData.t) || undefined,
+    return { value, tagVersions: storedTagVersions, stale: false, tags, dependsOn, revision, setAt: Number(hashData.t) || undefined,
       expiresAt: Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : undefined,
       staleAt: Number.isFinite(staleAt) && staleAt > 0 ? staleAt : undefined };
   }
@@ -2458,7 +2465,7 @@ export class CacheService {
     const expiresAt = entry.expiresAt ?? Date.now() + fallbackTtlMs;
     if (expiresAt <= Date.now()) return false;
     const admitted = this.l1.set(key, entry.value, expiresAt - Date.now(), priority, entry.staleAt, undefined,
-      entry.tagVersions, entry.setAt, entry.tags, entry.dependsOn);
+      entry.tagVersions, entry.setAt, entry.tags, entry.dependsOn, entry.revision);
     if (admitted) this._restoreEntryMetadata(key, { ...entry, expiresAt });
     return true;
   }
@@ -2482,7 +2489,7 @@ export class CacheService {
 
   /** Common write policy and metadata across get/set/revalidation/draining. */
   private async _writeRedisEntry(
-    key: string, data: unknown, expiresAt: number, setAt: number, tagVersions?: Record<string, number>,
+    key: string, data: unknown, expiresAt: number, setAt: number, revision: string, tagVersions?: Record<string, number>,
     staleAt?: number, tags?: string[], dependsOn?: string[], canCommit: () => boolean = () => true,
   ): Promise<void> {
     if (this._redisDisabled || this.opts.l2WriteMode !== 'read-write' || !canCommit() || this._destroyed) return;
@@ -2497,7 +2504,7 @@ export class CacheService {
     if (useHash) {
       const transaction = client.multi();
       transaction.del(key); // Safely migrate legacy string values into a hash.
-      const hash: Record<string, string> = { d: stored, t: String(setAt), tv: JSON.stringify(tagVersions ?? {}), e: String(expiresAt) };
+      const hash: Record<string, string> = { d: stored, t: String(setAt), r: revision, tv: JSON.stringify(tagVersions ?? {}), e: String(expiresAt) };
       if (staleAt !== undefined) hash.s = String(staleAt);
       if (tags?.length) hash.tags = JSON.stringify(tags);
       if (dependsOn?.length) hash.deps = JSON.stringify(dependsOn);
@@ -2515,12 +2522,18 @@ export class CacheService {
     this.cb.onSuccess();
   }
 
-  private _deleteIfStale(k: string, setAtMs: number): void {
-    this.l1.deleteIfSetBefore(k, setAtMs);
-    if (!this._diskDisabled) this.disk.delete(k);
+  private _deleteIfStale(k: string, revision: string | undefined): void {
+    // No timestamp fallback: revisionless entries are rejected as stale but left
+    // for expiry/replacement because their write identity was never observed.
+    if (!isWriteRevision(revision)) return;
+    this.l1.deleteIfRevision(k, revision);
+    for (const spill of this._pendingSpills) {
+      if (spill.key === k && spill.revision === revision) spill.cancelled = true;
+    }
+    if (!this._diskDisabled) this.disk.deleteIfRevision(k, revision);
     if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
       void this.getRedis().then(client => {
-        return client.eval(LUA_COMPARE_AND_DELETE, 1, k, String(setAtMs));
+        return client.eval(LUA_COMPARE_AND_DELETE, 1, k, revision);
       }).catch(() => {});
     }
   }
@@ -3092,7 +3105,7 @@ export class CacheService {
       const isGenerationalStale = await this._isGenerationalEntryStale(l1Hit.tagVersions);
 
       if (isGenerationalStale) {
-        this._deleteIfStale(k, l1Hit.setAt ?? 0);
+        this._deleteIfStale(k, l1Hit.revision);
       } else if (!l1Hit.isStale || optSwr > 0) {
         if (l1Hit.isStale) {
           const swrGraceMs = optSwr * 1_000;
@@ -3305,13 +3318,14 @@ export class CacheService {
         }
 
         const writeTs = Date.now();
+        const revision = crypto.randomUUID();
         this._invalidateDiskKey(k);
-        this.l1.set(k, data, storeTtl, priority, staleAt, delta, activeTagVersions, writeTs, optTags, optDependencies);
+        this.l1.set(k, data, storeTtl, priority, staleAt, delta, activeTagVersions, writeTs, optTags, optDependencies, revision);
         this._restoreEntryMetadata(k, { tags: optTags, dependsOn: optDependencies, expiresAt: writeTs + storeTtl });
 
         if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
           try {
-            await this._writeRedisEntry(k, data, writeTs + storeTtl, writeTs, activeTagVersions, staleAt, optTags, optDependencies,
+            await this._writeRedisEntry(k, data, writeTs + storeTtl, writeTs, revision, activeTagVersions, staleAt, optTags, optDependencies,
               () => this._getKeyMutationEpoch(k) === mutationEpochAtStart);
             this.cb.onSuccess();
             this.logger.debug('Cached L1+L2', { cacheKey, ttlSeconds, encrypted: this.enc.isEnabled });
@@ -3499,13 +3513,14 @@ export class CacheService {
       }
 
       const writeTs = Date.now();
+      const revision = crypto.randomUUID();
       this._invalidateDiskKey(cacheKey);
-      this.l1.set(cacheKey, data, ttlMs + swrGraceMs, priority, staleAt, delta, activeTagVersions, writeTs, tags, dependencies);
+      this.l1.set(cacheKey, data, ttlMs + swrGraceMs, priority, staleAt, delta, activeTagVersions, writeTs, tags, dependencies, revision);
       this._restoreEntryMetadata(cacheKey, { tags, dependsOn: dependencies, expiresAt: writeTs + ttlMs + swrGraceMs });
 
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         try {
-          await this._writeRedisEntry(cacheKey, data, writeTs + ttlMs + swrGraceMs, writeTs, activeTagVersions, staleAt, tags, dependencies,
+          await this._writeRedisEntry(cacheKey, data, writeTs + ttlMs + swrGraceMs, writeTs, revision, activeTagVersions, staleAt, tags, dependencies,
             () => this._getKeyMutationEpoch(cacheKey) === startEpoch);
         } catch { /* ok */ }
       }
@@ -3574,7 +3589,8 @@ export class CacheService {
 
       if (this._destroyed || this._getKeyMutationEpoch(k) !== epoch) return;
       const writeTs = Date.now();
-      this.l1.set(k, data, ttlMs, p, undefined, undefined, activeTagVersions, writeTs, tagsToRegister, requestedDependencies);
+      const revision = crypto.randomUUID();
+      this.l1.set(k, data, ttlMs, p, undefined, undefined, activeTagVersions, writeTs, tagsToRegister, requestedDependencies, revision);
       this._rememberTags(k, tagsToRegister ?? [], writeTs + ttlMs);
 
       // Register dependency patterns: when any key matching a pattern is deleted,
@@ -3583,7 +3599,7 @@ export class CacheService {
 
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         try {
-          await this._writeRedisEntry(k, data, writeTs + ttlMs, writeTs, activeTagVersions, undefined, tagsToRegister, requestedDependencies,
+          await this._writeRedisEntry(k, data, writeTs + ttlMs, writeTs, revision, activeTagVersions, undefined, tagsToRegister, requestedDependencies,
             () => this._getKeyMutationEpoch(k) === epoch);
           this.cb.onSuccess();
         } catch (err) {
@@ -3998,7 +4014,7 @@ export class CacheService {
         const client = await this.getRedis();
         if (this._destroyed || this._getKeyMutationEpoch(k) !== epoch) return hit;
         if (entry && typeof client.pttl === 'function' && typeof client.eval === 'function') {
-          await client.eval(LUA_TOUCH_CACHE_ENTRY, 1, k, String(entry.setAt ?? 0), String(entry.expiresAt), String(Math.ceil(newTtlSeconds * 1000)));
+          await client.eval(LUA_TOUCH_CACHE_ENTRY, 1, k, entry.revision ?? '', String(entry.expiresAt), String(Math.ceil(newTtlSeconds * 1000)));
         } else await client.expire(k, Math.ceil(newTtlSeconds));
         this.cb.onSuccess();
       } catch { /* ok */ }
@@ -4051,7 +4067,7 @@ export class CacheService {
     const l1Hit = this.l1.get(k);
     if (l1Hit !== null) {
       if (await this._isGenerationalEntryStale(l1Hit.tagVersions)) {
-        this._deleteIfStale(k, l1Hit.setAt ?? 0);
+        this._deleteIfStale(k, l1Hit.revision);
       } else {
         this.counters.l1Hits++;
         return this._prepareReadValue(l1Hit.value as T);
@@ -4124,7 +4140,7 @@ export class CacheService {
         const entry = this.l1.getEntry(k);
         if (entry && entry.expiresAt > now && (entry.staleAt === undefined || entry.staleAt > now)) {
           if (await this._isGenerationalEntryStale(entry.tagVersions)) {
-            this._deleteIfStale(k, entry.setAt ?? 0);
+            this._deleteIfStale(k, entry.revision);
             missIndexes.push(i);
             missKeys.push(keys[i]);
           } else {
@@ -4844,7 +4860,7 @@ export class CacheService {
       await Promise.all(entries.map(async ({ key, entry }) => {
         const epoch = this._getKeyMutationEpoch(key);
         if (entry.expiresAt <= Date.now()) return;
-        await this._writeRedisEntry(key, this.l1.resolveValue(entry), entry.expiresAt, entry.setAt ?? Date.now(),
+        await this._writeRedisEntry(key, this.l1.resolveValue(entry), entry.expiresAt, entry.setAt ?? Date.now(), entry.revision ?? crypto.randomUUID(),
           entry.tagVersions, entry.staleAt, entry.tags, entry.dependsOn, () => this._getKeyMutationEpoch(key) === epoch);
         written++;
       }));
@@ -5424,6 +5440,7 @@ export class CacheService {
     for (const dispose of this._backplaneDisposers.splice(0)) dispose();
     this._pendingDiskDeletes.clear();
     this._pendingRedisInvalidations.clear();
+    this._pendingSpills.clear();
     this._keyMutationEpochs.clear();
     this.inflight.clear();
     this.revalidating.clear();

@@ -2,7 +2,7 @@
  * LIVE-Redis integration tests.
  *
  * These exercise the real ioredis → RESP paths that every other suite stubs
- * out: hash envelopes {d, t, tv}, SET NX EX + Lua release, pub/sub delivery,
+ * out: hash envelopes {d, t, r, tv}, SET NX EX + Lua release, pub/sub delivery,
  * SCAN-based warming, and the adapters' L2 round-trips.
  *
  * Skipped automatically when no Redis is reachable (local dev without Docker,
@@ -26,10 +26,11 @@ d('LIVE Redis — core three-tier behavior', () => {
     await cache.set('live:user:1', { name: 'Layla', roles: ['admin'] }, 120, undefined, { tags: ['users'] });
 
     const raw = await probe!.hGetAll(namespaceKey(NS, 'live:user:1'));
-    expect(Object.keys(raw).sort()).toEqual(['d', 'e', 't', 'tags', 'tv']);
+    expect(Object.keys(raw).sort()).toEqual(['d', 'e', 'r', 't', 'tags', 'tv']);
     expect(Number(raw.e)).toBeGreaterThan(Date.now());
     expect(JSON.parse(raw.d)).toEqual({ name: 'Layla', roles: ['admin'] });
     expect(Number.isInteger(Number(raw.t))).toBe(true);
+    expect(raw.r).toEqual(expect.any(String));
     expect(JSON.parse(raw.tv)).toHaveProperty('users');
 
     // Fresh instance, cold L1 — must come back from real Redis

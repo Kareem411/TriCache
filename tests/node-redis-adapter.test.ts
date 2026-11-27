@@ -121,9 +121,13 @@ function createMockNodeRedisClient() {
         }
 
         // Lua compare and delete emulation
-        if (script.includes("redis.call('HGET', KEYS[1], 't')")) {
-          store.delete(keys[0]);
-          return 1;
+        if (script.includes("redis.call('HGET', KEYS[1], 'r')")) {
+          const raw = store.get(keys[0]);
+          if (raw && JSON.parse(raw).r === scriptArgs[0]) {
+            store.delete(keys[0]);
+            return 1;
+          }
+          return 0;
         }
 
         return 'OK';
