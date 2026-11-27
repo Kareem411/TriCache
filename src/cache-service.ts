@@ -175,7 +175,7 @@ interface DependencyCascade {
 const SNAPSHOT_VERSION         = 3;
 const DEFAULT_SNAPSHOT_MAX_AGE = 2 * 60 * 60 * 1000; // 2 hours
 /** ttl 0 ("indefinite", per the NestJS store contract) maps to a 1-year expiry. */
-const INDEFINITE_TTL_SECONDS   = 31_536_000;
+export const INDEFINITE_TTL_SECONDS = 31_536_000;
 /** Keep discovery metadata beyond the latest known hard entry deadline. */
 const TAG_REGISTRY_GRACE_MS    = 3_600_000;
 /** Versioned Redis plaintext envelope, inside optional compression/encryption. */
@@ -1126,7 +1126,9 @@ export class CacheService {
       diskCircuitBreakerThreshold: options.diskCircuitBreakerThreshold,
       diskCircuitBreakerCooldownMs: options.diskCircuitBreakerCooldownMs,
       redisCommandTimeoutMs:    options.redisCommandTimeoutMs,
-      clockSkewToleranceMs:     options.clockSkewToleranceMs ?? 250,
+      clockSkewToleranceMs:     Number.isFinite(options.clockSkewToleranceMs)
+        ? Math.max(0, options.clockSkewToleranceMs as number)
+        : 250,
       l1AdmissionPolicy:        options.l1AdmissionPolicy,
       diskLatencyWatchdog:      options.diskLatencyWatchdog ?? true,
       diskLatencyBypassRatio:   options.diskLatencyBypassRatio ?? 1.5,
@@ -1542,6 +1544,9 @@ export class CacheService {
       awaitInvalidationBackplane: o.awaitInvalidationBackplane,
       lockFailClosed:      o.lockFailClosed,
       strictSingleton:     o.strictSingleton,
+      // Nonsecret timing configuration. Framework adapters read the effective
+      // value here instead of re-deriving defaults from their own inputs.
+      clockSkewToleranceMs: o.clockSkewToleranceMs,
       remoteSnapshot:      redactDiagnostics(o.remoteSnapshot),
       crossRegion:         redactDiagnostics(o.crossRegion),
     } as CacheOptions;

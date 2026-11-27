@@ -1,4 +1,5 @@
 import type { CacheService } from '../index.js';
+import { INDEFINITE_TTL_SECONDS } from '../cache-service.js';
 import type { NestCacheStore } from './types.js';
 import { EventEmitter } from 'node:events';
 
@@ -32,11 +33,11 @@ export class TriCacheStore extends EventEmitter implements NestCacheStore {
    * Set an item in the cache.
    * @param key   - Cache key
    * @param value - Cache value
-   * @param ttl   - TTL in milliseconds (0 = indefinite / default engine TTL)
+   * @param ttl   - TTL in milliseconds. Omitted uses the engine default (300 s);
+   *                `0` means indefinite; positive values are converted to seconds.
    */
   async set<T>(key: string, value: T, ttl?: number): Promise<T> {
-    const ttlSeconds = typeof ttl === 'number' && ttl > 0 ? ttl / 1000 : (ttl === 0 ? 0 : undefined);
-    await this.cache.set(key, value, ttlSeconds);
+    await this.cache.set(key, value, this._ttlSeconds(ttl) ?? 300);
     return value;
   }
 
@@ -75,10 +76,7 @@ export class TriCacheStore extends EventEmitter implements NestCacheStore {
     if (entries.length === 0) return [];
     const batch: Record<string, { value: unknown; ttl?: number }> = {};
     for (const e of entries) {
-      batch[e.key] = {
-        value: e.value,
-        ttl: typeof e.ttl === 'number' && e.ttl > 0 ? e.ttl / 1000 : (e.ttl === 0 ? 0 : undefined),
-      };
+      batch[e.key] = { value: e.value, ttl: this._ttlSeconds(e.ttl) ?? 300 };
     }
     await this.cache.mset(batch);
     return entries;
@@ -116,9 +114,23 @@ export class TriCacheStore extends EventEmitter implements NestCacheStore {
   }
 
   async wrap<T>(key: string, fetch: () => T | Promise<T>, ttl?: number, refreshThreshold?: number): Promise<T> {
-    const seconds = ttl === undefined ? 0 : ttl / 1000;
+    const seconds = this._ttlSeconds(ttl);
     const refreshAhead = ttl && refreshThreshold ? Math.max(0, Math.min(1, (ttl - refreshThreshold) / ttl)) : undefined;
     return this.cache.wrap(key, async () => await fetch(), { ttl: seconds, refreshAhead });
+  }
+
+  /**
+   * Translate a cache-manager millisecond TTL into engine seconds using the same
+   * contract as `set()`: omitted keeps the engine default, `0` means indefinite,
+   * and positive values convert exactly (sub-second values round up).
+   */
+  private _ttlSeconds(ttl: number | undefined): number | undefined {
+    if (ttl === undefined) return undefined;
+    if (typeof ttl !== 'number' || !Number.isFinite(ttl) || ttl < 0) {
+      throw new TypeError('TriCacheStore TTL must be a finite non-negative number of milliseconds');
+    }
+    if (ttl === 0) return INDEFINITE_TTL_SECONDS;
+    return Math.max(0.001, ttl / 1000);
   }
 
   cacheId(): string { return `tricache:${this.cache.options.namespace ?? 'default'}`; }

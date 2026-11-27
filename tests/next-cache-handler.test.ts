@@ -248,6 +248,33 @@ describe('Next.js 16 Modern App Router CacheHandler (TriCacheHandler)', () => {
     expect(exp).toBe(Infinity);
     expect(await handler.getExpiration([])).toBe(0);
   });
+
+  it('uses the effective configured clock-skew tolerance when accepting timestamps', async () => {
+    const tolerant = new TriCacheHandler({
+      namespace: `test-next-skew-${Date.now()}`,
+      disableRedis: true,
+      disableDisk: true,
+      clockSkewToleranceMs: 5000,
+    });
+    expect((tolerant as unknown as { cache: { options: { clockSkewToleranceMs?: number } } })
+      .cache.options.clockSkewToleranceMs).toBe(5000);
+
+    const ahead = Date.now() + 1000;
+    await tolerant.set('skew:accepted', Promise.resolve({ value: 'ahead', timestamp: ahead, expire: 60 }), { tags: [] });
+    expect(await tolerant.get('skew:accepted')).not.toBeUndefined();
+
+    await tolerant.set('skew:beyond', Promise.resolve({ value: 'far', timestamp: Date.now() + 6000, expire: 60 }), { tags: [] });
+    expect(await tolerant.get('skew:beyond')).toBeUndefined();
+
+    // Default tolerance (250 ms) rejects the same one-second-ahead timestamp.
+    const strict = new TriCacheHandler({
+      namespace: `test-next-skew-strict-${Date.now()}`,
+      disableRedis: true,
+      disableDisk: true,
+    });
+    await strict.set('skew:default', Promise.resolve({ value: 'ahead', timestamp: Date.now() + 1000, expire: 60 }), { tags: [] });
+    expect(await strict.get('skew:default')).toBeUndefined();
+  });
 });
 
 describe('Next.js 15/16 Legacy ISR CacheHandler (TriCacheISRHandler)', () => {

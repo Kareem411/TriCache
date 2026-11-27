@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Runtime key rotation preserves worker count, compression algorithm, and compression threshold while draining old tasks; it no longer silently switches resource budgets or wire formats.
+- Nest `TriCacheStore.wrap()` now follows the same TTL contract as `set()`/`mset()`: an omitted TTL keeps the engine default, `0` means indefinite, positive milliseconds convert to seconds, and invalid TTLs throw. Previously an omitted or zero TTL produced an instantly-dead fill. `@Cacheable` no longer infers milliseconds from round values; only an explicit `ttlUnit: 'milliseconds'` converts.
+- Next.js `CacheHandler` reads the effective `clockSkewToleranceMs` from the sanitized options view instead of falling back to 250 ms, so a configured tolerance is honored when accepting entry timestamps. Non-finite or negative values normalize to the default.
 - Prevent namespace/key collisions in Node and Edge with a shared, injective v3 encoding, including empty namespaces, delimiters, glob characters, and lone UTF-16 surrogates. Namespace-scoped reads, scans, clears, tag metadata, invalidations, disk keys, and singleton identities use the same encoding.
 - Separate data, tag sets, tag versions, and locks into disjoint key domains. User keys such as `tag_ver:catalog`, `_tag_:catalog`, and `lock:catalog` cannot overwrite internal metadata. Warming includes those user keys; data clears preserve active locks and tag generations.
 - Exact-key dependency invalidation collects a stable transitive closure, fences pending fills, writes, refreshes, and disk spills, and deletes dependent Redis values before publishing. Pub/Sub, Streams, and regional relays apply the same local closure; publication failures do not skip remaining keys. Dependency discovery remains process local, and deletion during Redis outages remains best effort.
@@ -27,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Versioned default disk/snapshot paths and invalidation channels/streams apply to every namespace, including the default. `backplaneStreamKey` is now an encoded, namespace-scoped logical base rather than a literal Redis key; update external stream consumers and cleanup scripts.
 
 ### Validation
-- 1,284 unit tests across 113 files with four workers, plus 64 live Redis integration tests across 9 files.
+- 1,288 unit tests across 113 files with four workers, plus 64 live Redis integration tests across 9 files.
 - Source/test type checks, lint, ESM/CJS builds and consumer/worker smoke tests, browser-only Edge bundling, and the documentation build passed.
 
 ## [1.0.3] - 2026-11-19
