@@ -46,6 +46,53 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
     expect(fetchCount).toBe(2);
   });
 
+  it('preserves tags and dependencies when mget refills a stale generational L1 entry', async () => {
+    svc = new CacheService({
+      tagStrategy: 'generational',
+      disableRedis: true,
+      disableDisk: true,
+      invalidationBackplane: false,
+    });
+
+    await svc.set('source', 'source-v1', 60);
+    await svc.set('derived', 'derived-v1', 60, undefined, { tags: ['items'], dependsOn: ['source'] });
+    (svc as any).l1.getEntry(namespaceKey('', 'derived')).dependsOn = undefined;
+    let fetchCount = 0;
+    const fetchFn = vi.fn(async (missKeys: string[]) => {
+      fetchCount++;
+      return Object.fromEntries(missKeys.map(key => [key, `derived-v${fetchCount + 1}`]));
+    });
+
+    await svc.invalidateTag('items');
+    expect(await svc.mget(['derived'], fetchFn)).toEqual(['derived-v2']);
+    await svc.invalidateTag('items');
+    expect(await svc.mget(['derived'], fetchFn)).toEqual(['derived-v3']);
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+
+    await svc.delete('source');
+    expect(svc.has('derived')).toBe(false);
+    expect(await svc.peek('derived')).toBeNull();
+  });
+
+  it.each(['source deletion', 'replacement'] as const)('fences pending mget refill metadata after %s', async mutation => {
+    svc = new CacheService({ tagStrategy: 'generational', disableRedis: true, disableDisk: true,
+      invalidationBackplane: false });
+    await svc.set('derived', 'old', 60, undefined, { tags: ['items'], dependsOn: ['source'] });
+    await svc.invalidateTag('items');
+    let release!: (value: Record<string, string>) => void;
+    let started!: () => void;
+    const origin = new Promise<Record<string, string>>(resolve => { release = resolve; });
+    const beginning = new Promise<void>(resolve => { started = resolve; });
+    const refill = svc.mget(['derived'], () => { started(); return origin; });
+    try {
+      await beginning;
+      if (mutation === 'replacement') await svc.set('derived', 'replacement', 60, undefined, { tags: [], dependsOn: [] });
+      await svc.delete('source');
+    } finally { release({ derived: 'obsolete' }); await refill; }
+    expect(await svc.peek('derived')).toBe(mutation === 'replacement' ? 'replacement' : null);
+    expect((svc as any)._pendingDependencies.size).toBe(0);
+  });
+
   it('invalidates multiple keys tagged with the same tag in O(1)', async () => {
     svc = new CacheService({
       tagStrategy: 'generational',

@@ -4179,6 +4179,7 @@ export class CacheService {
     this.counters.gets += keys.length;
     const epochs = new Map(keys.map(key => [this.nk(key), this._getKeyMutationEpoch(this.nk(key))]));
     const span = this._startSpan('tricache.mget');
+    const finishDependencies: Array<() => void> = [];
     if (this.opts.tracer) {
       span.setAttribute('cache.batch.size', keys.length);
     }
@@ -4186,6 +4187,7 @@ export class CacheService {
       const result: (T | undefined)[] = Array.from({ length: keys.length });
       const missIndexes: number[] = [];
       const missKeys:   string[]  = [];
+      const refillMetadata = new Map<string, { tags?: string[]; dependsOn?: string[] }>();
 
       // ── Tier 1: L1 (in-memory) ──
       const now = Date.now();
@@ -4194,6 +4196,15 @@ export class CacheService {
         const entry = this.l1.getEntry(k);
         if (entry && entry.expiresAt > now && (entry.staleAt === undefined || entry.staleAt > now)) {
           if (await this._isGenerationalEntryStale(entry.tagVersions)) {
+            const tags = entry.tags ?? (entry.tagVersions ? Object.keys(entry.tagVersions) : this.keyTags.get(k)?.tags);
+            const dependsOn = entry.dependsOn ?? this.keyDependencies.get(k)?.map(pattern => this.undk(pattern));
+            if (tags?.length || dependsOn?.length) {
+              refillMetadata.set(keys[i], {
+                ...(tags?.length && { tags: [...tags] }),
+                ...(dependsOn?.length && { dependsOn: [...dependsOn] }),
+              });
+              finishDependencies.push(this._trackPendingDependencies(k, dependsOn));
+            }
             this._deleteIfStale(k, entry.revision);
             missIndexes.push(i);
             missKeys.push(keys[i]);
@@ -4298,7 +4309,10 @@ export class CacheService {
               const value = fetched instanceof Map ? fetched.get(key) : Object.hasOwn(fetched, key) ? fetched[key] : undefined;
               if (!this._destroyed && this._getKeyMutationEpoch(this.nk(key)) === epochs.get(this.nk(key))) {
                 const resolvedTtl = value == null && this.opts.notFoundTtl > 0 ? this.opts.notFoundTtl : typeof ttl === 'function' ? ttl(key) : ttl;
-                if (value !== undefined || this.opts.notFoundTtl > 0) await this.set(key, value === undefined && this.opts.notFoundTtl > 0 ? null : value, resolvedTtl, priority);
+                if (value !== undefined || this.opts.notFoundTtl > 0) {
+                  await this.set(key, value === undefined && this.opts.notFoundTtl > 0 ? null : value, resolvedTtl, priority,
+                    refillMetadata.get(key));
+                }
               }
               entry.resolve(value);
             }));
@@ -4331,6 +4345,7 @@ export class CacheService {
       span.recordException?.(err);
       throw err;
     } finally {
+      for (const finish of finishDependencies) finish();
       span.end();
     }
   }
