@@ -135,6 +135,36 @@ describe('prisma integration', () => {
       expect(mockCache.wrap).not.toHaveBeenCalled();
     });
 
+    it('strips cache pseudo-options from pass-through reads, writes, and disabled invalidation', async () => {
+      const mockCache: any = {
+        wrap: vi.fn(),
+        invalidateTag: vi.fn(),
+      };
+      const extension = withTriCache({ cache: mockCache, autoCache: false, autoInvalidate: false });
+      const opHandler = extension.query.$allModels.$allOperations;
+      const readQuery = vi.fn().mockResolvedValue([]);
+      const writeQuery = vi.fn().mockResolvedValue({ id: 1 });
+      const passthroughQuery = vi.fn().mockResolvedValue({ ok: true });
+
+      await opHandler({
+        model: 'User', operation: 'findMany',
+        args: { where: { active: true }, cache: false }, query: readQuery,
+      });
+      await opHandler({
+        model: 'User', operation: 'create',
+        args: { data: { active: true }, cache: { ttl: 60 } }, query: writeQuery,
+      });
+      await opHandler({
+        model: 'User', operation: 'customOperation',
+        args: { data: { active: true }, cache: false }, query: passthroughQuery,
+      });
+
+      expect(readQuery).toHaveBeenCalledWith({ where: { active: true } });
+      expect(writeQuery).toHaveBeenCalledWith({ data: { active: true } });
+      expect(passthroughQuery).toHaveBeenCalledWith({ data: { active: true } });
+      expect(mockCache.invalidateTag).not.toHaveBeenCalled();
+    });
+
     it('automatically caches read queries when autoCache is true', async () => {
       const mockCache: any = {
         wrap: vi.fn().mockImplementation(async (_key, fn) => await fn()),

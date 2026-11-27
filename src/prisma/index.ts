@@ -90,24 +90,27 @@ export function withTriCache(options: PrismaTriCacheOptions) {
           query: (args: unknown) => Promise<unknown>;
         }) {
           const modelTag = model.toLowerCase();
+          const queryArgs = args ?? {};
+          const cacheConfig = (queryArgs as { cache?: PrismaCacheQueryOptions | boolean }).cache;
+          // `cache` is a TriCache-only pseudo-option. Remove it before every
+          // Prisma engine call, including pass-through reads and mutations when
+          // automatic invalidation/caching is disabled.
+          let cleanArgs: Record<string, unknown> | undefined = args;
+          if (args && Object.prototype.hasOwnProperty.call(args, 'cache')) {
+            const { cache: _cacheOpt, ...rest } = args;
+            cleanArgs = rest;
+          }
 
           // Auto-invalidation on write operations
           if (autoInvalidate && MUTATION_OPERATIONS.has(operation)) {
-            // Strip the cache pseudo-option here too — the read path removes it,
-            // but the mutation path forwarded it verbatim to the Prisma engine.
-            const { cache: _cacheOpt, ...cleanMutationArgs } = (args ?? {}) as Record<string, unknown>;
-            const result = await query(cleanMutationArgs);
+            const result = await query(cleanArgs);
             await cache.invalidateTag(modelTag);
             return result;
           }
 
           // Read operations
           if (READ_OPERATIONS.has(operation)) {
-            const queryArgs = args ?? {};
-            const cacheConfig = (queryArgs as { cache?: PrismaCacheQueryOptions | boolean }).cache;
-
             if (cacheConfig === false) {
-              const { cache: _c, ...cleanArgs } = queryArgs;
               return query(cleanArgs);
             }
 
@@ -116,10 +119,7 @@ export function withTriCache(options: PrismaTriCacheOptions) {
                 ? cacheConfig
                 : {};
 
-              // Clone args without the `cache` property to pass clean args to Prisma query engine
-              const { cache: _c, ...cleanArgs } = queryArgs as Record<string, unknown>;
-
-              const key = opts.key ?? generatePrismaCacheKey(model, operation, cleanArgs);
+              const key = opts.key ?? generatePrismaCacheKey(model, operation, cleanArgs ?? {});
               const tags = [...new Set([modelTag, ...(opts.tags ?? [])])];
 
               return cache.wrap(
@@ -139,7 +139,7 @@ export function withTriCache(options: PrismaTriCacheOptions) {
             }
           }
 
-          return query(args);
+          return query(cleanArgs);
         },
       },
     },
