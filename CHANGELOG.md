@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pub/Sub and Streams now apply identical validation to backplane `tagVersion` values: only non-negative safe integers are accepted, so fractional, unsafe, and partially numeric values cannot make the transports disagree.
 - Prometheus exposition escapes namespace and instance label values and rejects invalid metric prefixes, preventing malformed or injection-prone metric text.
 - Shutdown snapshot flushing now propagates local snapshot write failures instead of reporting success after `writeSnapshot()` swallowed the error.
+- Singleton divergence checks now include `disableDisk`, so strict singleton mode rejects a second initialization that would change disk-tier availability.
 - Prevent namespace/key collisions in Node and Edge with a shared, injective v3 encoding, including empty namespaces, delimiters, glob characters, and lone UTF-16 surrogates. Namespace-scoped reads, scans, clears, tag metadata, invalidations, disk keys, and singleton identities use the same encoding.
 - Separate data, tag sets, tag versions, and locks into disjoint key domains. User keys such as `tag_ver:catalog`, `_tag_:catalog`, and `lock:catalog` cannot overwrite internal metadata. Warming includes those user keys; data clears preserve active locks and tag generations.
 - Exact-key dependency invalidation collects a stable transitive closure, fences pending fills, writes, refreshes, and disk spills, and deletes dependent Redis values before publishing. Pub/Sub, Streams, and regional relays apply the same local closure; publication failures do not skip remaining keys. Dependency discovery remains process local, and deletion during Redis outages remains best effort.
@@ -34,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Versioned default disk/snapshot paths and invalidation channels/streams apply to every namespace, including the default. `backplaneStreamKey` is now an encoded, namespace-scoped logical base rather than a literal Redis key; update external stream consumers and cleanup scripts.
 
 ### Validation
-- 1,293 unit tests across 113 files with four workers, plus 64 live Redis integration tests across 9 files.
+- 1,294 unit tests across 113 files with four workers, plus 64 live Redis integration tests across 9 files.
 - Source/test type checks, lint, ESM/CJS builds and consumer/worker smoke tests, browser-only Edge bundling, and the documentation build passed.
 
 ## [1.0.3] - 2026-11-19

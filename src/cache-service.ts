@@ -1502,7 +1502,7 @@ export class CacheService {
    */
   private static readonly DIVERGENT_KEYS: Array<keyof CacheOptions> = [
     'redisHost', 'redisPort', 'redisTls', 'disableRedis',
-    'redisClusterNodes', 'redisSentinel', 'encryptionKey', 'encryptionMode',
+    'redisClusterNodes', 'redisSentinel', 'disableDisk', 'encryptionKey', 'encryptionMode',
     'l1MaxBytes', 'l1MaxEntries', 'namespace', 'frozen', 'adaptiveTtl',
     'l2WriteMode', 'instanceName', 'invalidationBackplane', 'awaitInvalidationBackplane', 'lockFailClosed',
     'tagStrategy', 'cloneStrategy', 'compression', 'backplaneMode', 'redisProtocol', 'failClosed',
