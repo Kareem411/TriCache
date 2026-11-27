@@ -180,6 +180,38 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
     expect(count).toBe(0);
   });
 
+  it('skips malformed entries individually and reports the imported count', async () => {
+    const now = Date.now();
+    const r2 = createMockR2Bucket();
+    const payload = JSON.stringify({
+      version: 3,
+      namespace: namespaceKeyPrefix(''),
+      writtenAt: now,
+      entries: [
+        { key: 'good:one', value: 'ok', expiresAt: now + 60_000, staleUntil: now + 60_000 },
+        { key: 'missing:value', expiresAt: now + 60_000, staleUntil: now + 60_000 },
+        { key: 'bad:tags', value: 'v', tags: 'not-an-array', expiresAt: now + 60_000, staleUntil: now + 60_000 },
+        { key: 'bad:versions', value: 'v', tagVersions: { catalog: 'nope' }, expiresAt: now + 60_000, staleUntil: now + 60_000 },
+        { key: 'bad:deadlines', value: 'v', expiresAt: 'soon', staleUntil: now + 60_000 },
+        { key: 42, value: 'v', expiresAt: now + 60_000, staleUntil: now + 60_000 },
+        { key: 'good:two', value: { nested: true }, tags: ['items'], expiresAt: now + 60_000, staleUntil: now + 60_000 },
+      ],
+    });
+    await r2.put('tricache-edge.snap', payload);
+
+    const edge = new EdgeCacheService();
+    const imported = await edge.hydrate(r2);
+
+    // Malformed entries are skipped; the healthy ones still import.
+    expect(imported).toBe(2);
+    expect(await edge.get('good:one')).toBe('ok');
+    expect(await edge.get('good:two')).toEqual({ nested: true });
+    for (const key of ['missing:value', 'bad:tags', 'bad:versions', 'bad:deadlines']) {
+      expect(await edge.get(key)).toBeNull();
+    }
+    expect(edge.stats().keys).toBe(2);
+  });
+
   it('handles missing snapshot in R2 cleanly without throwing (first cold start)', async () => {
     const emptyR2 = createMockR2Bucket();
     const edge = new EdgeCacheService();
