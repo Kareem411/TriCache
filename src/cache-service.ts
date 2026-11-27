@@ -1615,6 +1615,23 @@ export class CacheService {
     return key.startsWith(this._dataPrefix) ? key.slice(this._dataPrefix.length) : key;
   }
 
+  /**
+   * Validate a snapshot write timestamp before age/skew arithmetic.
+   *
+   * NaN and non-numeric values previously made every comparison false, so a
+   * malformed timestamp skipped both the future-skew and maximum-age gates.
+   * Missing or invalid values are rejected outright rather than treated as 0.
+   */
+  private _snapshotWrittenAt(value: unknown, label: string): number | null {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      this.logger.warn(`${label} rejected: writtenAt is not a finite non-negative number`, {
+        writtenAtType: typeof value,
+      });
+      return null;
+    }
+    return value;
+  }
+
   /** Apply TTL jitter: multiply ttlMs by (1 ± jitterFactor). */
   private _jitterTtl(ttlMs: number): number {
     const j = this.opts.ttlJitterFactor;
@@ -2903,7 +2920,8 @@ export class CacheService {
       }
 
       const now = Date.now();
-      const writtenAt = snapshot.writtenAt ?? 0;
+      const writtenAt = this._snapshotWrittenAt(snapshot.writtenAt, 'Snapshot');
+      if (writtenAt === null) return;
       const tolerance = this.opts.clockSkewToleranceMs ?? 250;
       if (writtenAt - now > tolerance) {
         this.logger.warn('Snapshot rejected: timestamp too far in future (exceeds clock skew tolerance)', {
@@ -3032,7 +3050,11 @@ export class CacheService {
       }
 
       const now = Date.now();
-      const writtenAt = snapshot.writtenAt ?? 0;
+      const writtenAt = this._snapshotWrittenAt(snapshot.writtenAt, 'Remote');
+      if (writtenAt === null) {
+        this.counters.remoteSnapshotErrors++;
+        return 0;
+      }
       const tolerance = this.opts.clockSkewToleranceMs ?? 250;
       if (writtenAt - now > tolerance) {
         this.counters.remoteSnapshotErrors++;
