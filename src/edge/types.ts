@@ -84,7 +84,7 @@ export interface EdgeCacheOptions {
     mode?: 'aes-256-gcm' | 'aes-128-gcm';
   };
 
-  /** Multi-tenant key namespace prefix. */
+  /** Namespace identifier encoded into a collision-free versioned storage keyspace. Upgrades start cold; do not mix legacy writers during rollout. */
   namespace?: string;
 
   /** OpenTelemetry-compatible tracer for distributed tracing. */
@@ -220,6 +220,8 @@ export interface EdgeExportSnapshotOptions {
  */
 export interface EdgeSnapshotPayload {
   version: number;
+  /** Encoded storage namespace identity, not the raw namespace option. */
+  namespace: string;
   writtenAt: number;
   entries: Array<{
     key: string;

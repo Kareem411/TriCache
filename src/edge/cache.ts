@@ -14,6 +14,7 @@ import { WebCryptoEncryption } from './crypto';
 import { WasmBloomFilter } from '../wasm/bloom-filter-wasm';
 import { Murmur3BloomFilter } from './utils/murmur3';
 import { isWildcardTag, matchesTagPattern, isChildTag } from '../utils/tag-matcher';
+import { namespaceKeyPrefix } from '../utils/namespace-key';
 
 interface EdgeL1Entry<T = unknown> {
   value: T;
@@ -44,6 +45,7 @@ export class EdgeCacheService {
   private readonly maxBytes: number;
   private readonly defaultTtl: number;
   private readonly namespace: string;
+  private readonly namespacePrefix: string;
   private readonly remoteStorage: IEdgeRemoteStorage | null;
   private readonly enc: WebCryptoEncryption;
   private readonly tracer: ICacheTracer | null;
@@ -73,6 +75,7 @@ export class EdgeCacheService {
     this.maxBytes = options?.maxBytes ?? 32 * 1024 * 1024; // 32 MB
     this.defaultTtl = options?.defaultTtlSeconds ?? 300;
     this.namespace = options?.namespace?.trim() ?? '';
+    this.namespacePrefix = namespaceKeyPrefix(this.namespace);
     this.remoteStorage = options?.remoteStorage ?? null;
     this.tracer = options?.tracer ?? null;
     this.enc = new WebCryptoEncryption(options?.encryption);
@@ -101,7 +104,7 @@ export class EdgeCacheService {
   }
 
   private nk(key: string): string {
-    return this.namespace ? `${this.namespace}:${key}` : key;
+    return `${this.namespacePrefix}${key}`;
   }
 
   private _estimateBytes(key: string, serialized: string): number {
@@ -644,7 +647,7 @@ export class EdgeCacheService {
         this.bloomFilter.reset();
       }
       if (this.remoteStorage) {
-        await this.remoteStorage.clear?.(this.namespace ? this.namespace + ':' : undefined);
+        await this.remoteStorage.clear?.(this.namespacePrefix);
       }
       this._setTagVersionCache(NAMESPACE_TAG, previousNamespace, Date.now() + this.tagVersionTtlMs);
       await this._invalidateConcreteTag(NAMESPACE_TAG);
@@ -720,9 +723,8 @@ export class EdgeCacheService {
 
     for (const [nsKey, entry] of this.l1.entries()) {
       if (entry.expiresAt > now || entry.staleUntil > now) {
-        const cleanKey = this.namespace && nsKey.startsWith(this.namespace + ':')
-          ? nsKey.slice(this.namespace.length + 1)
-          : nsKey;
+        if (!nsKey.startsWith(this.namespacePrefix)) continue;
+        const cleanKey = nsKey.slice(this.namespacePrefix.length);
 
         entries.push({
           key: cleanKey,
@@ -736,7 +738,8 @@ export class EdgeCacheService {
     }
 
     const payload: EdgeSnapshotPayload = {
-      version: 1,
+      version: 2,
+      namespace: this.namespacePrefix,
       writtenAt: now,
       entries,
     };
@@ -812,7 +815,8 @@ export class EdgeCacheService {
       return 0; // Malformed JSON -> fallback cold
     }
 
-    if (!payload || payload.version !== 1 || !Array.isArray(payload.entries) || this.globalEpoch !== epoch) {
+    if (!payload || payload.version !== 2 || payload.namespace !== this.namespacePrefix ||
+        !Array.isArray(payload.entries) || this.globalEpoch !== epoch) {
       return 0;
     }
 

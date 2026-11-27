@@ -13,6 +13,7 @@ import { generatePrismaCacheKey, withTriCache } from '../src/prisma/index.js';
 import { TriCacheStore } from '../src/nestjs/tricache.store.js';
 import { MemoryRedis } from './helpers/memory-redis.js';
 import { redactDiagnostics } from '../src/utils/diagnostics.js';
+import { namespaceKey } from '../src/utils/namespace-key.js';
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 const caches: CacheService[] = [];
@@ -115,7 +116,7 @@ describe('Production hardening: cache consistency', () => {
     vi.useFakeTimers();
     const redis = new MemoryRedis();
     const instance = cache({ namespace: 'ttl-hardening', disableRedis: false, redisClient: redis, invalidationBackplane: false });
-    await redis.set('ttl-hardening:item', JSON.stringify('old'), 'PX', 1000);
+    await redis.set(namespaceKey('ttl-hardening', 'item'), JSON.stringify('old'), 'PX', 1000);
     expect(await instance.get('item', async () => 'unexpected', 300)).toBe('old');
     await vi.advanceTimersByTimeAsync(1100);
     expect(await instance.get('item', async () => 'fresh', 300)).toBe('fresh');
@@ -270,7 +271,7 @@ describe('Production hardening: admission and disk bounds', () => {
     const instance = cache({ disableDisk: false, diskCacheDir: dir, snapshotPath: path.join(dir, 'snapshot') });
     const disk = (instance as unknown as { disk: DiskTier }).disk;
     const now = Date.now();
-    await disk.save(`${instance.options.namespace}:old:item`, { data: JSON.stringify('old'), isCompressed: false,
+    await disk.save(namespaceKey(instance.options.namespace ?? '', 'old:item'), { data: JSON.stringify('old'), isCompressed: false,
       expiresAt: now + 3 * 3600000, setAt: now, size: 5, hits: 1, lastAccess: now, priority: 2 });
     await instance.delete('old:*');
     await vi.advanceTimersByTimeAsync(3600001);

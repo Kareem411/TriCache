@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { EdgeCacheService } from '../src/edge/cache.js';
+import { namespaceKey, namespaceKeyPrefix } from '../src/utils/namespace-key.js';
 import type { CloudflareR2Bucket, CloudflareR2Object } from '../src/edge/types.js';
 
 describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
@@ -69,8 +70,8 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
     expect(flag).toBe(true);
 
     // Bloom filter is primed
-    expect(edge2.bloom?.mightContain('user:edge:100')).toBe(true);
-    expect(edge2.bloom?.mightContain('config:edge:flag')).toBe(true);
+    expect(edge2.bloom?.mightContain(namespaceKey('', 'user:edge:100'))).toBe(true);
+    expect(edge2.bloom?.mightContain(namespaceKey('', 'config:edge:flag'))).toBe(true);
   });
 
   it('seamlessly encrypts and decrypts R2 snapshots using Web Crypto AEAD (AES-256-GCM)', async () => {
@@ -109,7 +110,8 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
     const r2 = createMockR2Bucket();
 
     const stalePayload = JSON.stringify({
-      version: 1,
+      version: 2,
+      namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now() - (4 * 3600 * 1000), // 4 hours ago
       entries: [
         { key: 'stale:key', value: 'old', expiresAt: Date.now() + 3600000, staleUntil: Date.now() + 3600000 },
@@ -124,12 +126,26 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
     expect(await edge.get('stale:key')).toBeNull();
   });
 
+  it('rejects legacy snapshots without a namespace binding', async () => {
+    const r2 = createMockR2Bucket();
+    await r2.put('tricache-edge.snap', JSON.stringify({
+      version: 1,
+      writtenAt: Date.now(),
+      entries: [{ key: 'sensitive:key', value: 'legacy', expiresAt: Date.now() + 60_000, staleUntil: Date.now() + 60_000 }],
+    }));
+
+    const edge = new EdgeCacheService({ namespace: 'tenant-b' });
+    expect(await edge.hydrate(r2)).toBe(0);
+    expect(await edge.get('sensitive:key')).toBeNull();
+  });
+
   it('tolerates future timestamps within clockSkewToleranceMs', async () => {
     const r2 = createMockR2Bucket();
 
     // Clock skew: written 150ms in the future
     const skewedPayload = JSON.stringify({
-      version: 1,
+      version: 2,
+      namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now() + 150,
       entries: [
         { key: 'skew:key', value: 'valid', expiresAt: Date.now() + 3600000, staleUntil: Date.now() + 3600000 },
@@ -149,7 +165,8 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
 
     // Clock skew: written 5000ms in future
     const skewedPayload = JSON.stringify({
-      version: 1,
+      version: 2,
+      namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now() + 5000,
       entries: [
         { key: 'skew:key', value: 'valid', expiresAt: Date.now() + 3600000, staleUntil: Date.now() + 3600000 },
@@ -183,7 +200,8 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
 
   it('supports direct hydration from raw string or ArrayBuffer', async () => {
     const rawPayload = JSON.stringify({
-      version: 1,
+      version: 2,
+      namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now(),
       entries: [
         { key: 'direct:key', value: 42, expiresAt: Date.now() + 60000, staleUntil: Date.now() + 60000 },

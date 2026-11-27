@@ -8,6 +8,7 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import { CacheService } from '../src/cache-service';
+import { namespaceSingletonKey } from '../src/utils/namespace-key';
 import { CachePriority } from '../src/types';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -36,9 +37,10 @@ function makeSvc(extra: Record<string, unknown> = {}) {
 afterEach(async () => {
   try {
     const g = globalThis as Record<string, unknown>;
-    const inst = g['__tricache_shop__'] as CacheService | undefined;
+    const key = namespaceSingletonKey('shop');
+    const inst = g[key] as CacheService | undefined;
     await inst?.destroy();
-    delete g['__tricache_shop__'];
+    delete g[key];
   } catch {}
 });
 

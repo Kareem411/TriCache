@@ -90,6 +90,24 @@ describe('Remote Blob Storage Cold-Start Hydration (Gap 3)', () => {
     expect(counter).toBe(12345);
   });
 
+  it('rejects a remote snapshot whose namespace does not match the reader', async () => {
+    const memoryAdapter = createMemorySnapshotAdapter();
+    const writer = track(new CacheService({
+      namespace: 'tenant-a', disableRedis: true, disableDisk: true,
+      remoteSnapshot: { adapter: memoryAdapter },
+    }));
+    await writer.set('b:item', 'tenant-a-secret', 3600);
+    expect(await writer.writeRemoteSnapshot()).toBe(true);
+
+    const reader = track(new CacheService({
+      namespace: 'tenant-a:b', disableRedis: true, disableDisk: true,
+      remoteSnapshot: { adapter: memoryAdapter },
+    }));
+    await reader.ready();
+    expect(await reader.get('item', async () => 'tenant-b-value')).toBe('tenant-b-value');
+    expect(reader.metrics().remoteSnapshot?.errors).toBeGreaterThan(0);
+  });
+
   it('rejects stale remote snapshots beyond maxAgeMs', async () => {
     const memoryAdapter = createMemorySnapshotAdapter();
 

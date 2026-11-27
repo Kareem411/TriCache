@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Prevent namespace/key collisions in Node and Edge with a shared, injective v2 encoding, including empty namespaces, delimiters, glob characters, and lone UTF-16 surrogates. Namespace-scoped reads, scans, clears, tag metadata, invalidations, disk keys, and singleton identities use the same encoding.
+- Bind local, remote, and Edge snapshots to their encoded namespace identity. Reject legacy, unbound, and foreign snapshots; Node also rejects stored entries outside the owning namespace. Logical category quotas and public key iteration remain independent of the storage prefix.
+
+### Changed
+- **Breaking keyspace change:** Existing cache entries and snapshots are not read through a legacy fallback or automatically migrated. Plan for a cold cache, reset counters, and new lock identities. Drain and upgrade all writers/invalidators together, or isolate storage for the new fleet. See the [namespace upgrade guide](./clustering-high-availability.md#namespace-keyspace-upgrades).
+- Versioned default disk/snapshot paths and invalidation channels/streams apply to every namespace, including the default. `backplaneStreamKey` is now an encoded, namespace-scoped logical base rather than a literal Redis key; update external stream consumers and cleanup scripts.
+
+### Validation
+- 1,121 unit tests across 106 files with four workers, plus 23 live Redis integration tests across 3 files.
+- Source/test type checks, lint, ESM/CJS builds and consumer/worker smoke tests, browser-only Edge bundling, and the documentation build passed.
+
 ## [1.0.3] - 2026-11-19
 
 ### Fixed

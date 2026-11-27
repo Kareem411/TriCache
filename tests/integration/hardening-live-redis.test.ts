@@ -6,6 +6,7 @@ import { NodeRedisAdapter } from '../../src/adapters/node-redis.js';
 import { TriCacheStore } from '../../src/nestjs/tricache.store.js';
 import { NS, REDIS_URL, makeSvc, probe, redisUp, waitFor } from './redis-fixture.js';
 import { makeTestTempDir } from '../helpers/temp-dir.js';
+import { namespaceKey, namespaceStreamKey } from '../../src/utils/namespace-key.js';
 
 const d = redisUp ? describe : describe.skip;
 function deferred() {
@@ -40,7 +41,7 @@ d('LIVE Redis — production hardening', () => {
     await waitFor(async () => await peer.peek('tagged') === 'old');
     await writer.invalidateTag('live-items');
     await waitFor(() => peer.getIfFresh('tagged') === null);
-    expect(await probe.exists(`${NS}:tagged`)).toBe(0);
+    expect(await probe.exists(namespaceKey(NS, 'tagged'))).toBe(0);
     expect(await peer.peek('tagged')).toBeNull();
   });
 
@@ -51,15 +52,15 @@ d('LIVE Redis — production hardening', () => {
     await Promise.all([destination.ready(), peer.ready()]);
     await destination.set('regional', 'old', 60);
     await waitFor(async () => await peer.peek('regional') === 'old');
-    expect(await destination.receiveCrossRegionInvalidation({ id: 'regional-delete', op: 'del', key: `${NS}:regional`,
+    expect(await destination.receiveCrossRegionInvalidation({ id: 'regional-delete', op: 'del', key: namespaceKey(NS, 'regional'),
       namespace: NS, originRegion: 'region-a', originInstanceId: 'foreign', timestamp: Date.now() })).toBe(true);
     await waitFor(() => peer.getIfFresh('regional') === null);
-    expect(await probe.exists(`${NS}:regional`)).toBe(0);
+    expect(await probe.exists(namespaceKey(NS, 'regional'))).toBe(0);
     expect(await peer.peek('regional')).toBeNull();
   });
 
   it('advances regional generations even when the incoming region has a smaller counter', async () => {
-    await probe.set(`${NS}:tag_ver:regional-tag`, '7');
+    await probe.set(namespaceKey(NS, 'tag_ver:regional-tag'), '7');
     const destination = makeSvc({ invalidationBackplane: true, awaitInvalidationBackplane: true, tagStrategy: 'generational',
       crossRegion: { currentRegion: 'region-b', relay: { async broadcast() {} } } });
     const peer = makeSvc({ invalidationBackplane: true, tagStrategy: 'generational' });
@@ -68,13 +69,13 @@ d('LIVE Redis — production hardening', () => {
     await waitFor(async () => await peer.peek('regional-tagged') === 'old');
     await destination.receiveCrossRegionInvalidation({ id: 'regional-generation', op: 'tag_incr', key: 'regional-tag', tagVersion: 3,
       namespace: NS, originRegion: 'region-a', originInstanceId: 'foreign', timestamp: Date.now() });
-    expect(Number(await probe.get(`${NS}:tag_ver:regional-tag`))).toBeGreaterThanOrEqual(8);
+    expect(Number(await probe.get(namespaceKey(NS, 'tag_ver:regional-tag')))).toBeGreaterThanOrEqual(8);
     await waitFor(async () => await peer.peek('regional-tagged') === null);
   });
 
   it('detects a real trimmed-stream gap without relying on Redis to throw', async () => {
-    const streamKey = `tricache:stream:{${NS}}`;
-    await probe.xAdd(streamKey, '*', { op: 'del', key: `${NS}:bootstrap`, src: 'foreign' });
+    const streamKey = namespaceStreamKey(NS);
+    await probe.xAdd(streamKey, '*', { op: 'del', key: namespaceKey(NS, 'bootstrap'), src: 'foreign' });
     const cache = makeSvc({ invalidationBackplane: true, backplaneMode: 'stream', backplaneStreamBlockMs: 50 });
     await cache.ready();
     await cache.set('trimmed', 'old', 60);
@@ -89,9 +90,9 @@ d('LIVE Redis — production hardening', () => {
     };
     try {
       await paused.promise;
-      await probe.del(`${NS}:trimmed`);
-      await probe.xAdd(streamKey, '*', { op: 'del', key: `${NS}:trimmed`, src: 'foreign' });
-      await probe.xAdd(streamKey, '*', { op: 'del', key: `${NS}:later`, src: 'foreign' });
+      await probe.del(namespaceKey(NS, 'trimmed'));
+      await probe.xAdd(streamKey, '*', { op: 'del', key: namespaceKey(NS, 'trimmed'), src: 'foreign' });
+      await probe.xAdd(streamKey, '*', { op: 'del', key: namespaceKey(NS, 'later'), src: 'foreign' });
       await probe.sendCommand(['XTRIM', streamKey, 'MAXLEN', '=', '1']);
       release.resolve();
       await waitFor(() => (cache.metrics().backplane.streamGaps ?? 0) > 0);
@@ -104,16 +105,16 @@ d('LIVE Redis — production hardening', () => {
   it('replays a saved stream cursor before exposing restored snapshot entries', async () => {
     const dir = makeTestTempDir('tricache-live-snapshot-');
     const snapshotPath = path.join(dir, 'snapshot');
-    const streamKey = `tricache:stream:{${NS}}`;
+    const streamKey = namespaceStreamKey(NS);
     try {
-      await probe.xAdd(streamKey, '*', { op: 'del', key: `${NS}:bootstrap-snapshot`, src: 'foreign' });
+      await probe.xAdd(streamKey, '*', { op: 'del', key: namespaceKey(NS, 'bootstrap-snapshot'), src: 'foreign' });
       const writer = makeSvc({ invalidationBackplane: true, backplaneMode: 'stream', backplaneStreamBlockMs: 50 });
       await writer.ready();
       await writer.set('snapshot-item', 'old', 60);
       writer.writeSnapshot(snapshotPath);
       await writer.destroy();
-      await probe.del(`${NS}:snapshot-item`);
-      await probe.xAdd(streamKey, '*', { op: 'del', key: `${NS}:snapshot-item`, src: 'foreign' });
+      await probe.del(namespaceKey(NS, 'snapshot-item'));
+      await probe.xAdd(streamKey, '*', { op: 'del', key: namespaceKey(NS, 'snapshot-item'), src: 'foreign' });
       const restored = makeSvc({ disableDisk: false, diskCacheDir: path.join(dir, 'spill'), snapshotPath,
         invalidationBackplane: true, backplaneMode: 'stream', backplaneStreamBlockMs: 50 });
       await restored.ready();
@@ -128,11 +129,11 @@ d('LIVE Redis — production hardening', () => {
     const batch = makeSvc();
     const warm = makeSvc();
     await Promise.all([single.ping(), batch.ping(), warm.ping()]);
-    for (const key of ['ttl-single', 'ttl-batch', 'ttl-warm']) await probe.set(`${NS}:${key}`, JSON.stringify('old'), { PX: 500 });
+    for (const key of ['ttl-single', 'ttl-batch', 'ttl-warm']) await probe.set(namespaceKey(NS, key), JSON.stringify('old'), { PX: 500 });
     expect(await single.get('ttl-single', async () => 'unexpected', 300)).toBe('old');
     expect(await batch.mget(['ttl-batch'])).toEqual(['old']);
     expect(await warm.warmFromL2('ttl-warm')).toBe(1);
-    await waitFor(async () => await probe.exists(`${NS}:ttl-warm`) === 0);
+    await waitFor(async () => await probe.exists(namespaceKey(NS, 'ttl-warm')) === 0);
     expect(single.getIfFresh('ttl-single')).toBeNull();
     expect(batch.getIfFresh('ttl-batch')).toBeNull();
     expect(warm.getIfFresh('ttl-warm')).toBeNull();
@@ -148,7 +149,7 @@ d('LIVE Redis — production hardening', () => {
     expect(entry).toBeDefined();
     const expectedMs = Math.max(2000, Math.min(60000, entry!.p95Ms * 20));
     expect(entry!.adaptedTtlSec).toBe(Math.round(expectedMs / 1000));
-    const remaining = await probe.pTTL(`${NS}:adaptive-live`);
+    const remaining = await probe.pTTL(namespaceKey(NS, 'adaptive-live'));
     expect(remaining).toBeGreaterThan(expectedMs - 1000);
     expect(remaining).toBeLessThanOrEqual(expectedMs);
   });
@@ -157,9 +158,9 @@ d('LIVE Redis — production hardening', () => {
     const writer = makeSvc({ tagStrategy: 'generational' });
     const peer = makeSvc({ tagStrategy: 'generational' });
     await writer.set('hash-touch', 'value', 1, undefined, { tags: ['touch'] });
-    const oldExpiry = Number(await probe.hGet(`${NS}:hash-touch`, 'e'));
+    const oldExpiry = Number(await probe.hGet(namespaceKey(NS, 'hash-touch'), 'e'));
     expect(await writer.touch('hash-touch', 5)).toBe(true);
-    expect(Number(await probe.hGet(`${NS}:hash-touch`, 'e'))).toBeGreaterThan(oldExpiry);
+    expect(Number(await probe.hGet(namespaceKey(NS, 'hash-touch'), 'e'))).toBeGreaterThan(oldExpiry);
     await waitFor(() => Date.now() > oldExpiry);
     expect(await peer.peek('hash-touch')).toBe('value');
   });
@@ -170,7 +171,7 @@ d('LIVE Redis — production hardening', () => {
     const store = new TriCacheStore(cache);
     await store.set('short-nest', 'value', 100);
     expect(await store.get('short-nest')).toBe('value');
-    await waitFor(async () => await probe.exists(`${NS}:short-nest`) === 0);
+    await waitFor(async () => await probe.exists(namespaceKey(NS, 'short-nest')) === 0);
     expect(await makeSvc().peek('short-nest')).toBeNull();
   });
 
@@ -183,12 +184,12 @@ d('LIVE Redis — production hardening', () => {
       const cache = makeSvc({ redisClient: adapter, invalidationBackplane: true, awaitInvalidationBackplane: true, tagStrategy: 'generational' });
       const peer = makeSvc({ invalidationBackplane: true, awaitInvalidationBackplane: true });
       await Promise.all([cache.ready(), peer.ready()]);
-      await probe.set(`${NS}:node-scan:string`, JSON.stringify('legacy'), { PX: 60000 });
-      await probe.hSet(`${NS}:node-scan:hash`, { d: JSON.stringify('hash'), t: String(Date.now()), tv: '{}', e: String(Date.now() + 60000) });
+      await probe.set(namespaceKey(NS, 'node-scan:string'), JSON.stringify('legacy'), { PX: 60000 });
+      await probe.hSet(namespaceKey(NS, 'node-scan:hash'), { d: JSON.stringify('hash'), t: String(Date.now()), tv: '{}', e: String(Date.now() + 60000) });
       expect(await cache.mget(['node-scan:string', 'node-scan:hash', 'node-scan:absent'])).toEqual(['legacy', 'hash', undefined]);
       expect(await cache.warmFromL2('node-scan:*')).toBe(2);
       const pipeline = adapter.pipeline();
-      pipeline.get(`${NS}:node-scan:hash`).get(`${NS}:node-scan:string`);
+      pipeline.get(namespaceKey(NS, 'node-scan:hash')).get(namespaceKey(NS, 'node-scan:string'));
       const replies = await pipeline.exec();
       expect(replies?.[0][0]).toBeInstanceOf(Error);
       expect(replies?.[1]).toEqual([null, JSON.stringify('legacy')]);

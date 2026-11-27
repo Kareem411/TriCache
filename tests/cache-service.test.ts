@@ -5,6 +5,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { CacheService } from '../src/cache-service';
+import { namespaceKey } from '../src/utils/namespace-key';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import fs, { rmSync } from 'fs';
@@ -380,7 +381,7 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
     expect(svc.has('user:1')).toBe(true);
 
     (svc as unknown as { _handleBackplaneMessage(m: string): void })
-      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: 'user:1', src: PEER_ID }));
+      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: namespaceKey('', 'user:1'), src: PEER_ID }));
 
     expect(svc.has('user:1')).toBe(false);
   });
@@ -388,7 +389,7 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
   it('del message is a no-op for keys not in L1', () => {
     expect(() => {
       (svc as unknown as { _handleBackplaneMessage(m: string): void })
-        ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: 'nonexistent', src: PEER_ID }));
+        ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: namespaceKey('', 'nonexistent'), src: PEER_ID }));
     }).not.toThrow();
   });
 
@@ -398,7 +399,7 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
     await svc.set('other:c', 3, 60);
 
     (svc as unknown as { _handleBackplaneMessage(m: string): void })
-      ._handleBackplaneMessage(JSON.stringify({ op: 'del-glob', key: 'session:*', src: PEER_ID }));
+      ._handleBackplaneMessage(JSON.stringify({ op: 'del-glob', key: namespaceKey('', 'session:*'), src: PEER_ID }));
 
     expect(svc.has('session:a')).toBe(false);
     expect(svc.has('session:b')).toBe(false);
@@ -410,7 +411,7 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
     const ownId = (svc as unknown as { instanceId: string }).instanceId;
 
     (svc as unknown as { _handleBackplaneMessage(m: string): void })
-      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: 'product:1', src: ownId }));
+      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: namespaceKey('', 'product:1'), src: ownId }));
 
     // should still be present — own messages are ignored
     expect(svc.has('product:1')).toBe(true);
@@ -466,14 +467,14 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
     );
 
     (svc as unknown as { _handleBackplaneMessage(m: string): void })
-      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: 'k', src: PEER_ID }));
+      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: namespaceKey('', 'k'), src: PEER_ID }));
 
     // disk.delete must NOT have been called synchronously
     expect(diskSpy).not.toHaveBeenCalled();
 
     // after yielding to the event loop it fires
     await new Promise<void>(resolve => setImmediate(resolve));
-    expect(diskSpy).toHaveBeenCalledWith('k', true);
+    expect(diskSpy).toHaveBeenCalledWith(namespaceKey('', 'k'), true);
   });
 });
 

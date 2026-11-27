@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+import { namespaceKey } from '../src/utils/namespace-key';
 import {
   murmur3_32,
   Murmur3BloomFilter,
@@ -165,8 +166,8 @@ describe('EdgeCacheService — Bloom Filter Penetration Defense', () => {
     const bloom = new Murmur3BloomFilter();
 
     // Pre-populate key in remote storage and mark it in bloom
-    map.set('existing_key', JSON.stringify({ name: 'Alice' }));
-    bloom.add('existing_key');
+    map.set(namespaceKey('', 'existing_key'), JSON.stringify({ name: 'Alice' }));
+    bloom.add(namespaceKey('', 'existing_key'));
 
     const cache = new EdgeCacheService({
       remoteStorage: storage,
@@ -194,7 +195,7 @@ describe('EdgeCacheService — Bloom Filter Penetration Defense', () => {
 
     // Write key
     await cache.set('new_article:101', { title: 'Edge Computing' }, 300);
-    expect(cache.bloom?.mightContain('new_article:101')).toBe(true);
+    expect(cache.bloom?.mightContain(namespaceKey('', 'new_article:101'))).toBe(true);
     const readsBeforePromotion = calls.get; // Namespace generation lookup is a separate remote read.
 
     // Evict from L1 memory to simulate cold edge isolate reboot
@@ -214,9 +215,9 @@ describe('EdgeCacheService — Bloom Filter Penetration Defense', () => {
     });
 
     await cache.set('temp_key', 'temp_val', 60);
-    expect(cache.bloom?.mightContain('temp_key')).toBe(true);
+    expect(cache.bloom?.mightContain(namespaceKey('', 'temp_key'))).toBe(true);
 
     await cache.clear();
-    expect(cache.bloom?.mightContain('temp_key')).toBe(false);
+    expect(cache.bloom?.mightContain(namespaceKey('', 'temp_key'))).toBe(false);
   });
 });

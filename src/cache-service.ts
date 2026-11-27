@@ -61,6 +61,7 @@ import { TierLatencyWatchdog } from './latency-watchdog';
 import { resolveAutonomousL1MaxBytes, readCgroupMemoryLimit, readCgroupMemoryUsage } from './utils/cgroup';
 import { redactDiagnostics } from './utils/diagnostics';
 import { redisHashSlot } from './utils/redis-slot';
+import { encodeNamespaceSegment, namespaceBackplaneChannel, namespaceKeyPrefix, namespaceSingletonKey, namespaceStreamKey } from './utils/namespace-key.js';
 import { withDeadline } from './utils/deadline';
 import { AutoPipeliner, readRedisValue } from './adapters/auto-pipeliner';
 import { IpcTelemetryServer } from './ipc-telemetry.js';
@@ -138,7 +139,7 @@ interface RedisCacheEntry<T> {
 
 // ─── Snapshot constants ───────────────────────────────────────────────────────
 
-const SNAPSHOT_VERSION         = 1;
+const SNAPSHOT_VERSION         = 2;
 const DEFAULT_SNAPSHOT_MAX_AGE = 2 * 60 * 60 * 1000; // 2 hours
 /** ttl 0 ("indefinite", per the NestJS store contract) maps to a 1-year expiry. */
 const INDEFINITE_TTL_SECONDS   = 31_536_000;
@@ -409,9 +410,6 @@ function inferPriority(cacheKey: string): CachePriority {
 //  CacheService
 // ─────────────────────────────────────────────────────────────────────────────
 
-// globalThis key — allows reuse across hot reloads (Next.js, ts-node watch, etc.)
-const GLOBAL_KEY = '__tricache_instance__';
-
 // ── Union type for single-node, Cluster, Sentinel, and pluggable Redis drivers ──
 type AnyRedisClient = RedisClient | RedisCluster | IRedisDriver | any;
 
@@ -612,6 +610,7 @@ export class CacheService {
   };
   /** Pre-computed once — opts.namespace never changes after construction. */
   private readonly _namespace:      string;
+  private readonly _namespacePrefix: string;
   private readonly prefixLen:       number;
   /** Pre-computed once — disableRedis and redisHost never change after construction. */
   private readonly _redisDisabled:  boolean;
@@ -977,12 +976,12 @@ export class CacheService {
       { strictKeyValidation: options.strictKeyValidation ?? false },
     );
 
-    // When a namespace is active, scope the forbidden prefixes so that
-    // auth/session keys like `org_abc:auth:token` are still protected.
+    const namespacePrefix = namespaceKeyPrefix(ns);
+
+    // Snapshot policies operate on stored keys, so scope bare prefixes to the
+    // same collision-free namespace keyspace used by all storage tiers.
     const rawForbidden = options.forbiddenSnapshotPrefixes ?? [...DEFAULT_FORBIDDEN_PREFIXES];
-    const forbiddenPrefixes = ns
-      ? rawForbidden.map(p => `${ns}:${p}`)
-      : rawForbidden;
+    const forbiddenPrefixes = rawForbidden.map(prefix => `${namespacePrefix}${prefix}`);
 
     // Normalised options with defaults
     this.opts = {
@@ -1016,7 +1015,7 @@ export class CacheService {
       encryptionKey:            encKeyRaw,
       encryptionMode:           options.encryptionMode,
       snapshotPath:             options.snapshotPath ?? path.join(
-        os.tmpdir(), ns ? `tricache-snapshot-${ns}.msgpack` : 'tricache-snapshot.msgpack'),
+        os.tmpdir(), `tricache-snapshot-v2-${encodeNamespaceSegment(ns)}.msgpack`),
       snapshotMaxAgeMs:         options.snapshotMaxAgeMs ?? DEFAULT_SNAPSHOT_MAX_AGE,
       invalidationBackplane:    options.invalidationBackplane ?? true,
       awaitInvalidationBackplane: options.awaitInvalidationBackplane ?? false,
@@ -1144,7 +1143,8 @@ export class CacheService {
     });
 
     this._namespace     = ns;
-    this.prefixLen      = ns ? ns.length + 1 : 0;
+    this._namespacePrefix = namespacePrefix;
+    this.prefixLen      = namespacePrefix.length;
     // disableRedis takes unconditional precedence; otherwise, L2 is active when
     // at least one of host / cluster nodes / sentinel is configured.
     this._redisDisabled = this.opts.disableRedis
@@ -1166,6 +1166,7 @@ export class CacheService {
       maxBytes:   this.opts.l1MaxBytes,
       maxEntries: this.opts.l1MaxEntries,
       categories: this.opts.categoryLimits,
+      keyPrefixLength: this.prefixLen,
       evictionWatermark: this.opts.l1EvictionWatermark,
       admissionPolicy: this.opts.l1AdmissionPolicy,
       codec:      this.codec,
@@ -1275,8 +1276,8 @@ export class CacheService {
 
     // Backplane: assign instance ID + channel + streamKey, then subscribe
     this.instanceId         = crypto.randomBytes(8).toString('hex');
-    this.backplaneChannel   = `tricache:inv${ns ? ':' + ns : ''}`;
-    this.backplaneStreamKey = options.backplaneStreamKey ?? `tricache:stream:{${ns || 'default'}}`;
+    this.backplaneChannel   = namespaceBackplaneChannel(ns);
+    this.backplaneStreamKey = namespaceStreamKey(ns, options.backplaneStreamKey);
     const startBackplane = () => withDeadline(this.initBackplane(), this.opts.redisCommandTimeoutMs ?? 2500, 'Backplane initialization')
       .catch(error => this.logger.warn('Backplane initialization failed; continuing with local degradation', { error: (error as Error).message }));
 
@@ -1514,25 +1515,24 @@ export class CacheService {
   /** Derive the globalThis key for a given set of options. */
   private static globalKey(options?: { namespace?: string }): string {
     const ns = options?.namespace?.trim() ?? '';
-    return ns ? `__tricache_${ns}__` : GLOBAL_KEY;
+    return namespaceSingletonKey(ns);
   }
 
   // ── Redis connection ──────────────────────────────────────────────────────
 
   /**
-   * Prepend the configured namespace to a raw cache key.
-   * Returns the key unchanged when namespace is empty.
+   * Encode the configured namespace and raw key as an unambiguous v2 key.
    *
    * This is the only place the namespace prefix is applied — callers always
    * receive and provide un-prefixed keys in the public API.
    */
   private nk(key: string): string {
-    return this._namespace ? `${this._namespace}:${key}` : key;
+    return `${this._namespacePrefix}${key}`;
   }
 
-  /** Strip the instance namespace prefix from a namespaced key (inverse of `nk`). */
+  /** Strip the instance namespace prefix from a v2 key (inverse of `nk`). */
   private unnk(key: string): string {
-    return this._namespace ? key.slice(this._namespace.length + 1) : key;
+    return key.startsWith(this._namespacePrefix) ? key.slice(this._namespacePrefix.length) : key;
   }
 
   /** Apply TTL jitter: multiply ttlMs by (1 ± jitterFactor). */
@@ -1844,7 +1844,7 @@ export class CacheService {
       op === 'tag_pattern_incr' ||
       op === 'tag_pattern_del';
     if (!validOp || typeof key !== 'string' || !key || typeof src !== 'string' || !src ||
-        ((op === 'del' || op === 'del-glob') && this._namespace && !key.startsWith(`${this._namespace}:`))) {
+        ((op === 'del' || op === 'del-glob') && !key.startsWith(this._namespacePrefix))) {
       this.logger.warn('Backplane: rejected invalid stream entry', {
         op: String(op).slice(0, 40),
         key: typeof key === 'string' ? key.slice(0, 100).replace(/[\r\n\t]/g, ' ') : String(key),
@@ -1961,6 +1961,7 @@ export class CacheService {
         Array.isArray(msg) ||
         typeof msg.src !== 'string' ||
         typeof msg.key !== 'string' ||
+        ((msg.op === 'del' || msg.op === 'del-glob') && !msg.key.startsWith(this._namespacePrefix)) ||
         (msg.op !== 'del' && msg.op !== 'del-glob' && msg.op !== 'tag_incr' && msg.op !== 'tag_pattern_incr' && msg.op !== 'tag_pattern_del')
       ) {
         this.logger.warn('Backplane: rejected invalid pubsub message format', {
@@ -2071,7 +2072,7 @@ export class CacheService {
         key,
         tagVersion,
         timestamp: Date.now(),
-        namespace: this._namespace || undefined,
+        namespace: this._namespace,
       };
       await cr.relay.broadcast(event);
       this.counters.crossRegionSent++;
@@ -2115,10 +2116,10 @@ export class CacheService {
     }
 
     // If namespaces don't match, ignore
-    if (event.namespace !== undefined && event.namespace !== (this._namespace || undefined)) {
+    if ((event.namespace ?? '') !== this._namespace) {
       return false;
     }
-    if ((event.op === 'del' || event.op === 'del-glob') && this._namespace && !event.key.startsWith(`${this._namespace}:`)) return false;
+    if ((event.op === 'del' || event.op === 'del-glob') && !event.key.startsWith(this._namespacePrefix)) return false;
     this._markCrossRegionEventSeen(event.id);
 
     this.counters.crossRegionReceived++;
@@ -2731,7 +2732,7 @@ export class CacheService {
       const entries = this.l1.exportEntries(this.opts.forbiddenSnapshotPrefixes);
       if (entries.length === 0) return;
 
-      const payload = { version: SNAPSHOT_VERSION, writtenAt: Date.now(), entries,
+      const payload = { version: SNAPSHOT_VERSION, namespace: this._namespacePrefix, writtenAt: Date.now(), entries,
         streamId: this.opts.backplaneMode === 'stream' && this._lastStreamId !== '$' ? this._lastStreamId : undefined };
       const packed  = this.codec.encode(payload);
       const final   = this.enc.isEnabled ? this.enc.encryptBuffer(packed) : packed;
@@ -2775,13 +2776,15 @@ export class CacheService {
       }
 
       const snapshot = this.codec.decode(buf) as {
-        version?: number; writtenAt?: number;
+        version?: number; namespace?: string; writtenAt?: number;
         entries?: Array<{ key: string; entry: SmartCacheEntry }>;
         streamId?: string;
       };
 
-      if (!snapshot || snapshot.version !== SNAPSHOT_VERSION) {
-        this.logger.warn('Snapshot rejected: version mismatch', { got: snapshot?.version });
+      if (!snapshot || snapshot.version !== SNAPSHOT_VERSION || snapshot.namespace !== this._namespacePrefix) {
+        this.logger.warn('Snapshot rejected: version or namespace mismatch', {
+          got: snapshot?.version, namespaceMatches: snapshot?.namespace === this._namespacePrefix,
+        });
         return;
       }
 
@@ -2803,6 +2806,10 @@ export class CacheService {
 
       if (!Array.isArray(snapshot.entries)) {
         this.logger.warn('Snapshot rejected: entries is not an array');
+        return;
+      }
+      if (snapshot.entries.some(item => !item || typeof item.key !== 'string' || !item.key.startsWith(this._namespacePrefix))) {
+        this.logger.warn('Snapshot rejected: entry outside namespace');
         return;
       }
 
@@ -2833,7 +2840,7 @@ export class CacheService {
       const entries = this.l1.exportEntries(this.opts.forbiddenSnapshotPrefixes);
       if (entries.length === 0) return false;
 
-      const payload = { version: SNAPSHOT_VERSION, writtenAt: Date.now(), entries,
+      const payload = { version: SNAPSHOT_VERSION, namespace: this._namespacePrefix, writtenAt: Date.now(), entries,
         streamId: this.opts.backplaneMode === 'stream' && this._lastStreamId !== '$' ? this._lastStreamId : undefined };
       const packed  = this.codec.encode(payload);
       let final: Buffer;
@@ -2896,14 +2903,17 @@ export class CacheService {
 
       const snapshot = this.codec.decode(buf) as {
         version?: number;
+        namespace?: string;
         writtenAt?: number;
         entries?: Array<{ key: string; entry: SmartCacheEntry }>;
         streamId?: string;
       };
 
-      if (!snapshot || snapshot.version !== SNAPSHOT_VERSION) {
+      if (!snapshot || snapshot.version !== SNAPSHOT_VERSION || snapshot.namespace !== this._namespacePrefix) {
         this.counters.remoteSnapshotErrors++;
-        this.logger.warn('Remote snapshot rejected: version mismatch', { got: snapshot?.version });
+        this.logger.warn('Remote snapshot rejected: version or namespace mismatch', {
+          got: snapshot?.version, namespaceMatches: snapshot?.namespace === this._namespacePrefix,
+        });
         return 0;
       }
 
@@ -2928,6 +2938,11 @@ export class CacheService {
       if (!Array.isArray(snapshot.entries)) {
         this.counters.remoteSnapshotErrors++;
         this.logger.warn('Remote snapshot rejected: entries is not an array');
+        return 0;
+      }
+      if (snapshot.entries.some(item => !item || typeof item.key !== 'string' || !item.key.startsWith(this._namespacePrefix))) {
+        this.counters.remoteSnapshotErrors++;
+        this.logger.warn('Remote snapshot rejected: entry outside namespace');
         return 0;
       }
 
@@ -3757,7 +3772,7 @@ export class CacheService {
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         try {
           const client  = await this.getRedis();
-          const pattern = k ?? (this._namespace ? `${this._namespace}:*` : '*');
+          const pattern = k ?? `${this._namespacePrefix}*`;
           const keys    = await this._scanKeys(client, pattern);
           await this._deleteRedisKeys(client, keys);
         } catch (err) {
@@ -3767,11 +3782,11 @@ export class CacheService {
 
       if (this.opts.awaitInvalidationBackplane) {
         await this.publishInvalidation('del-glob',
-          k ?? (this._namespace ? `${this._namespace}:*` : '*'),
+          k ?? `${this._namespacePrefix}*`,
           undefined, false, true);
       } else {
         void this.publishInvalidation('del-glob',
-          k ?? (this._namespace ? `${this._namespace}:*` : '*'),
+          k ?? `${this._namespacePrefix}*`,
           undefined, false, true);
       }
     } catch (err) {
@@ -3823,10 +3838,10 @@ export class CacheService {
    */
   *keys(): Generator<string> {
     this._assertActive('keys');
-    const prefix = this._namespace ? this._namespace + ':' : '';
+    const prefix = this._namespacePrefix;
     for (const key of this.l1.liveKeys()) {
-      if (prefix && !key.startsWith(prefix)) continue;
-      yield prefix ? key.slice(prefix.length) : key;
+      if (!key.startsWith(prefix)) continue;
+      yield key.slice(prefix.length);
     }
   }
 
@@ -3839,14 +3854,10 @@ export class CacheService {
    */
   *values<T = unknown>(): Generator<T> {
     this._assertActive('values');
-    const prefix = this._namespace ? this._namespace + ':' : '';
-    if (!prefix) {
-      yield* this.l1.liveValues() as Generator<T>;
-    } else {
-      for (const [key, entry] of this.l1.liveEntries()) {
-        if (!key.startsWith(prefix)) continue;
-        yield this.l1.resolveValue(entry) as T;
-      }
+    const prefix = this._namespacePrefix;
+    for (const [key, entry] of this.l1.liveEntries()) {
+      if (!key.startsWith(prefix)) continue;
+      yield this.l1.resolveValue(entry) as T;
     }
   }
 
@@ -3859,10 +3870,10 @@ export class CacheService {
    */
   *entries<T = unknown>(): Generator<[string, T]> {
     this._assertActive('entries');
-    const prefix = this._namespace ? this._namespace + ':' : '';
+    const prefix = this._namespacePrefix;
     for (const [key, entry] of this.l1.liveEntries()) {
-      if (prefix && !key.startsWith(prefix)) continue;
-      yield [prefix ? key.slice(prefix.length) : key, this.l1.resolveValue(entry) as T];
+      if (!key.startsWith(prefix)) continue;
+      yield [key.slice(prefix.length), this.l1.resolveValue(entry) as T];
     }
   }
 
@@ -3888,7 +3899,7 @@ export class CacheService {
    */
   scan<T = unknown>(fn: (rawKey: string, value: T, offset: number) => void): void {
     this._assertActive('scan');
-    const prefixLen = this._namespace ? this._namespace.length + 1 : 0;
+    const prefixLen = this._namespacePrefix.length;
     this.l1.scan((key, entry, pfx) => {
       fn(key, this._prepareReadValue(this.l1.resolveValue(entry) as T), pfx);
     }, prefixLen);
@@ -5013,7 +5024,7 @@ export class CacheService {
    *   console.log(key, hits, (sizeBytes / 1024).toFixed(1) + ' KB'));
    */
   hotKeys(n = 10): Array<{ key: string; hits: number; sizeBytes: number }> {
-    const prefixLen = this._namespace ? this._namespace.length + 1 : 0;
+    const prefixLen = this._namespacePrefix.length;
     return this.l1.hotKeys(n).map(({ key, hits, sizeBytes }) => ({
       key: prefixLen > 0 ? key.slice(prefixLen) : key,
       hits,
@@ -5158,7 +5169,7 @@ export class CacheService {
           enabled: true as const,
           trackedKeys: this.latencyTracker.trackedKeys,
           slowestKeys: this.latencyTracker.snapshot(
-            this._namespace ? this._namespace.length + 1 : 0, // strip "namespace:" prefix
+            this._namespacePrefix.length,
             this.opts.adaptiveTtlMultiplier,
             this.opts.adaptiveTtlMinMs,
             this.opts.adaptiveTtlMaxMs,

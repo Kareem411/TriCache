@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { CacheService } from '../src/cache-service';
+import { namespaceKey } from '../src/utils/namespace-key';
 import { SmartMemoryCache } from '../src/smart-memory-cache';
 import { consoleLogger } from '../src/types';
 
@@ -281,7 +282,7 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
     await svc.set('tagged:1', 'v1', 60, undefined, { tags: ['grp'] });
     await svc.set('plain:1', 'plain-v1', 60);
     // Simulate a legacy untagged string in Redis
-    redisStore.set('legacy:1', JSON.stringify('legacy-v1'));
+    redisStore.set(namespaceKey('', 'legacy:1'), JSON.stringify('legacy-v1'));
 
     expect(await svc.peek('tagged:1')).toBe('v1');
     expect(await svc.mget(['tagged:1', 'plain:1'])).toEqual(['v1', 'plain-v1']);
@@ -401,4 +402,3 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
     expect(svc!.has('race:key')).toBe(false);
   });
 });
-

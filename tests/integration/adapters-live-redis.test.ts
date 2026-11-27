@@ -14,6 +14,7 @@ import { CacheService } from '../../src/cache-service.js';
 import { withTriCache } from '../../src/prisma/index.js';
 import { withCache } from '../../src/drizzle/index.js';
 import { NS, makeSvc, probe, redisUp, waitFor } from './redis-fixture.js';
+import { namespaceKey } from '../../src/utils/namespace-key.js';
 
 const d = redisUp ? describe : describe.skip;
 
@@ -24,7 +25,7 @@ d('LIVE Redis — core three-tier behavior', () => {
     cache = makeSvc({ tagStrategy: 'generational' });
     await cache.set('live:user:1', { name: 'Layla', roles: ['admin'] }, 120, undefined, { tags: ['users'] });
 
-    const raw = await probe!.hGetAll(`${NS}:live:user:1`);
+    const raw = await probe!.hGetAll(namespaceKey(NS, 'live:user:1'));
     expect(Object.keys(raw).sort()).toEqual(['d', 'e', 't', 'tags', 'tv']);
     expect(Number(raw.e)).toBeGreaterThan(Date.now());
     expect(JSON.parse(raw.d)).toEqual({ name: 'Layla', roles: ['admin'] });
@@ -44,10 +45,10 @@ d('LIVE Redis — core three-tier behavior', () => {
   it('delete() removes the key cluster-wide; next get() refetches', async () => {
     cache = makeSvc();
     await cache.set('live:del:1', { v: 'x' }, 60);
-    expect(await probe!.exists(`${NS}:live:del:1`)).toBe(1);
+    expect(await probe!.exists(namespaceKey(NS, 'live:del:1'))).toBe(1);
 
     await cache.delete('live:del:1');
-    expect(await probe!.exists(`${NS}:live:del:1`)).toBe(0);
+    expect(await probe!.exists(namespaceKey(NS, 'live:del:1'))).toBe(0);
 
     let fetches = 0;
     const got = await cache.get('live:del:1', async () => { fetches++; return { v: 'fresh' }; }, 60);

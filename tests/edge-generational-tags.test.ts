@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { namespaceKey } from '../src/utils/namespace-key';
 import { EdgeCacheService, CloudflareKVAdapter, CloudflareDOStorageAdapter } from '../src/edge';
 import type { IEdgeRemoteStorage, CloudflareKVNamespace, CloudflareDOStorage } from '../src/edge';
 
@@ -119,7 +120,7 @@ describe('Edge Generational Tag Synchronization (Phase 3 & Guardrail 3)', () => 
     await isolateSanJose.invalidateTag('finance');
 
     // Remote tag version is now incremented
-    expect(tagVersions.get('finance')).toBe(2);
+    expect(tagVersions.get(namespaceKey('', 'finance'))).toBe(2);
 
     // 5. Wait for the 800ms in-isolate micro-TTL to elapse
     await new Promise(r => setTimeout(r, 850));

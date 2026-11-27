@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { CacheService } from '../src/cache-service.js';
+import { namespaceKey } from '../src/utils/namespace-key.js';
 import {
   createMemoryCrossRegionRelay,
   createHttpMeshRelay,
@@ -153,7 +154,7 @@ describe('Multi-Cluster / Cross-Region Invalidation Relay (Gap 4)', () => {
       originRegion: 'us-east-1',
       originInstanceId: 'peer-us-pod-2',
       op: 'del',
-      key: 'item:1',
+      key: namespaceKey('', 'item:1'),
       timestamp: Date.now(),
     };
 
@@ -167,7 +168,7 @@ describe('Multi-Cluster / Cross-Region Invalidation Relay (Gap 4)', () => {
       originRegion: 'ap-southeast-1',
       originInstanceId: 'asia-pod-1',
       op: 'del',
-      key: 'item:2',
+      key: namespaceKey('', 'item:2'),
       timestamp: Date.now(),
     };
 
@@ -203,7 +204,7 @@ describe('Multi-Cluster / Cross-Region Invalidation Relay (Gap 4)', () => {
       originRegion: 'eu-central-1',
       originInstanceId: 'eu-pod-1',
       op: 'del',
-      key: 'tenant_b:key',
+      key: namespaceKey('tenant_b', 'key'),
       namespace: 'tenant_b',
       timestamp: Date.now(),
     };

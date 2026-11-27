@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { CacheService } from '../src/cache-service';
+import { namespaceKey } from '../src/utils/namespace-key';
 import { pack } from 'msgpackr';
 import { mkdtempSync, rmSync } from 'fs';
 import os from 'os';
@@ -39,7 +40,7 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
     // Write value under Key 1 directly to disk tier
     const payload1 = pack({ name: 'Alice', role: 'admin' });
     const disk = (svc as unknown as { disk: { save: (k: string, e: unknown) => Promise<void> } }).disk;
-    await disk.save('user:profile:1', {
+    await disk.save(namespaceKey('', 'user:profile:1'), {
       data: payload1,
       size: payload1.length,
       expiresAt: Date.now() + 60_000,
@@ -58,7 +59,7 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
 
     // Write new entry under Key 2 to disk tier
     const payload2 = pack({ name: 'Bob', role: 'user' });
-    await disk.save('user:profile:2', {
+    await disk.save(namespaceKey('', 'user:profile:2'), {
       data: payload2,
       size: payload2.length,
       expiresAt: Date.now() + 60_000,
@@ -118,7 +119,7 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
     await svc.set('legacy:item', { version: 'A' }, 60);
 
     // Clear L1
-    (svc as unknown as { l1: { delete: (k: string) => void } }).l1.delete('legacy:item');
+    (svc as unknown as { l1: { delete: (k: string) => void } }).l1.delete(namespaceKey('', 'legacy:item'));
 
     // First rotation: Key A -> prevKey, Key B -> primary
     await svc.rotateEncryptionKey(keyB, 'aes-256-gcm');
@@ -138,7 +139,7 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
     expect(result).toEqual({ version: 'refetched-under-key-c' });
 
     // getIfFresh also returns null rather than throwing
-    (svc as unknown as { l1: { delete: (k: string) => void } }).l1.delete('legacy:item');
+    (svc as unknown as { l1: { delete: (k: string) => void } }).l1.delete(namespaceKey('', 'legacy:item'));
     const fresh = svc.getIfFresh('legacy:item');
     expect(fresh).toBeNull();
   });

@@ -606,7 +606,7 @@ export interface CacheOptions {
   // ── Snapshot ────────────────────────────────────────────────────────────
   /**
    * Path where the cold-start snapshot is written on SIGTERM/SIGINT and loaded
-   * on startup. Default: os.tmpdir()/tricache-snapshot.msgpack
+   * on startup. Default: os.tmpdir()/tricache-snapshot-v2-<namespace-hex>.msgpack
    */
   snapshotPath?: string;
   /**
@@ -620,24 +620,15 @@ export interface CacheOptions {
   remoteSnapshot?: RemoteSnapshotOptions;
 
   /**
-   * Optional namespace prefix for all cache keys.
+   * Namespace identifier used to derive collision-free, versioned storage keys
+   * across L1, disk, Redis, invalidation, and snapshots. The identifier is trimmed.
+   * Consumers continue to use logical keys such as `get('user:1')`.
    *
-   * When set, every key is transparently stored as `${namespace}:${key}` in
-   * L1, L1.5 (disk), and L2 (Redis). This enables:
-   *  - **Multi-tenant isolation**: `CacheService.create({ namespace: 'org_abc' })`
-   *    — tenants sharing the same Redis instance or disk dir are fully isolated.
-   *  - **Environment separation**: `CacheService.create({ namespace: 'staging' })`
-   *  - **Service-level scoping**: microservices sharing one Redis without key collisions.
+   * The v2 key format is not compatible with legacy raw/colon-prefixed keys and
+   * does not read them as a fallback. Upgrades start cold; coordinate all writers
+   * onto v2 or isolate the Redis keyspace during rollout.
    *
-   * Consumers never see the prefix — `get('user:1')` behaves identically
-   * whether namespaced or not. Glob deletes (`delete('user:*')`) automatically
-   * scope to the namespace.
-   *
-   * The process-level singleton, disk cache directory, and cold-start snapshot
-   * path are all scoped per namespace, so two `CacheService.create()` calls
-   * with different namespaces return completely independent instances.
-   *
-   * Default: `''` (no prefix)
+   * Default: `''` (the default namespace, also stored under the v2 format).
    */
   namespace?: string;
 
@@ -1104,8 +1095,8 @@ export interface CacheOptions {
   backplaneStreamBlockMs?: number;
 
   /**
-   * Custom Redis Stream key name.
-   * Default: `tricache:stream:{<namespace>}` (hash-tagged for Redis Cluster single-slot routing).
+   * Custom Redis Stream key base. TriCache adds a namespace-specific suffix so
+   * streams remain isolated. The default is hash-tagged for Redis Cluster routing.
    */
   backplaneStreamKey?: string;
 

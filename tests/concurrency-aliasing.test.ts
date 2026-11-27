@@ -12,8 +12,8 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { SmartMemoryCache } from '../src/smart-memory-cache.js';
 import { CacheService } from '../src/cache-service.js';
-import { tmpdir } from 'os';
-import { join } from 'path';
+import { namespaceKey } from '../src/utils/namespace-key.js';
+import { resolveDefaultDiskDir } from '../src/disk-tier.js';
 import { rmSync } from 'fs';
 
 const silentLogger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
@@ -54,7 +54,7 @@ describe('CacheService.get(): generational tag reads under concurrency', () => {
       // destroy() closes the disk tier's SQLite handle; now the namespaced disk
       // dir can be removed. Retry loop: Windows releases handles asynchronously.
       if (ns) {
-        const dir = join(tmpdir(), `tricache-disk-${ns}`);
+        const dir = resolveDefaultDiskDir(ns).dir;
         for (let i = 0; i < 5; i++) {
           try { rmSync(dir, { recursive: true, force: true }); break; } catch { /* retry */ }
         }
@@ -87,7 +87,7 @@ describe('CacheService.get(): generational tag reads under concurrency', () => {
 
   /** Seed an L1 entry under the instance-namespaced key with captured tag versions. */
   function seedTagged(l1: SmartMemoryCache, bareKey: string, value: unknown, tags: Record<string, number>) {
-    l1.set(`${ns}:x:${bareKey}`, value, 60_000, 2, undefined, undefined, tags);
+    l1.set(namespaceKey(ns, `x:${bareKey}`), value, 60_000, 2, undefined, undefined, tags);
   }
 
   it('concurrent gets of two distinct tagged keys never cross payloads', async () => {
@@ -141,7 +141,7 @@ describe('CacheService.get(): generational tag reads under concurrency', () => {
     // observable only at the compare-and-delete boundary itself: spy on it and
     // require the STALE entry's OWN setAt as the cutoff (a shared hit object would
     // deliver fresh's earlier setAt instead).
-    const oldSetAt = l1.getEntry(`${ns}:x:old`)!.setAt!;
+    const oldSetAt = l1.getEntry(namespaceKey(ns, 'x:old'))!.setAt!;
     const l1Any = l1 as unknown as {
       deleteIfSetBefore: (k: string, cutoff: number) => boolean;
     };
@@ -162,9 +162,9 @@ describe('CacheService.get(): generational tag reads under concurrency', () => {
     expect((rFresh as { who: string }).who).toBe('FRESH');
     // …and the stale-key compare-and-delete must have cut off at the stale
     // entry's own write time — never at another key's earlier setAt.
-    const oldCall = cutoffCalls.find(c => c.k === `${ns}:x:old`);
+    const oldCall = cutoffCalls.find(c => c.k === namespaceKey(ns, 'x:old'));
     expect(oldCall).toBeDefined();
     expect(oldCall!.cutoff).toBeGreaterThanOrEqual(oldSetAt);
-    expect(l1.getEntry(`${ns}:x:fresh`)).toBeDefined();
+    expect(l1.getEntry(namespaceKey(ns, 'x:fresh'))).toBeDefined();
   });
 });

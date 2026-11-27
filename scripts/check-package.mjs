@@ -52,7 +52,7 @@ try {
       try {
         assert.ok(warm._workerPool?.isAvailable, 'Compiled encryption worker unavailable');
         await warm.set('worker:smoke', { payload: 'x'.repeat(140000) }, 60);
-        assert.ok(data.get('worker:smoke').startsWith('enc:v1:'));
+        assert.ok(data.get(warm.nk('worker:smoke')).startsWith('enc:v1:'));
         assert.equal((await cold.get('worker:smoke', async () => { throw new Error('Unexpected origin fetch'); })).payload.length, 140000);
       } finally { await warm.destroy(); await cold.destroy(); }
     }

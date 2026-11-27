@@ -254,6 +254,8 @@ export interface SmartMemoryCacheOptions {
   maxBytes:          number;
   maxEntries:        number;
   categories:        Record<string, CategoryLimit>;
+  /** Storage-key prefix to skip when matching logical category prefixes. */
+  keyPrefixLength?:  number;
   diskSpill?:        (key: string, entry: SmartCacheEntry) => void | Promise<void>;
   onEviction?:       (key: string, reason: EvictionReason) => void;
   logger:            ILogger;
@@ -350,7 +352,7 @@ export class SmartMemoryCache {
 
   private getCategory(key: string): string {
     for (const prefix of this.categoryPrefixes) {
-      if (key.startsWith(prefix)) return prefix;
+      if (key.startsWith(prefix, this.opts.keyPrefixLength ?? 0)) return prefix;
     }
     return 'default';
   }
@@ -718,7 +720,7 @@ export class SmartMemoryCache {
     // the Set during the subsequent iteration are safe.
     if (pattern.endsWith('*') && pattern.indexOf('*') === pattern.length - 1) {
       const prefix = pattern.slice(0, -1);
-      const catKeys = this.categoryKeys.get(prefix);
+      const catKeys = this.categoryKeys.get(prefix.slice(this.opts.keyPrefixLength ?? 0));
       if (catKeys !== undefined) return Array.from(catKeys);
     }
 
