@@ -6,7 +6,7 @@ import { NodeRedisAdapter } from '../../src/adapters/node-redis.js';
 import { TriCacheStore } from '../../src/nestjs/tricache.store.js';
 import { NS, REDIS_URL, makeSvc, probe, redisUp, waitFor } from './redis-fixture.js';
 import { makeTestTempDir } from '../helpers/temp-dir.js';
-import { namespaceKey, namespaceStreamKey } from '../../src/utils/namespace-key.js';
+import { namespaceDomainKey, namespaceKey, namespaceStreamKey } from '../../src/utils/namespace-key.js';
 
 const d = redisUp ? describe : describe.skip;
 function deferred() {
@@ -60,7 +60,7 @@ d('LIVE Redis — production hardening', () => {
   });
 
   it('advances regional generations even when the incoming region has a smaller counter', async () => {
-    await probe.set(namespaceKey(NS, 'tag_ver:regional-tag'), '7');
+    await probe.set(namespaceDomainKey(NS, 'tag-version', 'regional-tag'), '7');
     const destination = makeSvc({ invalidationBackplane: true, awaitInvalidationBackplane: true, tagStrategy: 'generational',
       crossRegion: { currentRegion: 'region-b', relay: { async broadcast() {} } } });
     const peer = makeSvc({ invalidationBackplane: true, tagStrategy: 'generational' });
@@ -69,7 +69,7 @@ d('LIVE Redis — production hardening', () => {
     await waitFor(async () => await peer.peek('regional-tagged') === 'old');
     await destination.receiveCrossRegionInvalidation({ id: 'regional-generation', op: 'tag_incr', key: 'regional-tag', tagVersion: 3,
       namespace: NS, originRegion: 'region-a', originInstanceId: 'foreign', timestamp: Date.now() });
-    expect(Number(await probe.get(namespaceKey(NS, 'tag_ver:regional-tag')))).toBeGreaterThanOrEqual(8);
+    expect(Number(await probe.get(namespaceDomainKey(NS, 'tag-version', 'regional-tag')))).toBeGreaterThanOrEqual(8);
     await waitFor(async () => await peer.peek('regional-tagged') === null);
   });
 

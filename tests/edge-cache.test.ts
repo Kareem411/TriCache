@@ -29,21 +29,21 @@ describe('Universal Edge Portability: EdgeCacheService', () => {
   });
 
   it('enforces byte ceiling eviction based on maxBytes', async () => {
-    // 900 bytes budget
+    // The budget admits the large entry, including its encoded storage key.
     const cache = new EdgeCacheService({
-      maxBytes: 900,
+      maxBytes: 950,
       defaultTtlSeconds: 60,
     });
 
     await cache.set('small1', 'data1');
     await cache.set('small2', 'data2');
 
-    // Insert a large string (approx 874 bytes) that forces eviction of previous keys
+    // The large entry fits alone and forces eviction of both smaller entries.
     const largeStr = 'x'.repeat(400);
     await cache.set('big', largeStr);
 
     const stats = cache.stats();
-    expect(stats.bytes).toBeLessThanOrEqual(900);
+    expect(stats.bytes).toBeLessThanOrEqual(950);
     expect(await cache.get('small1')).toBeNull(); // evicted
     expect(await cache.get('small2')).toBeNull(); // evicted
     expect(await cache.get('big')).toBe(largeStr);

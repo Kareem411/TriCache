@@ -383,7 +383,7 @@ describe('CacheService Integration with NodeRedisAdapter', () => {
     expect(executed).toBe(true);
 
     // Verify lock token was cleaned up from L2
-    const lockKey = (cache as any).nk('lock:sync:job');
+    const lockKey = (cache as any).lockKey('sync:job');
     expect(mock.store.get(lockKey)).toBeUndefined();
   });
 

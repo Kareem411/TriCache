@@ -11,7 +11,7 @@ function createSharedMockRedisCluster() {
   const makeClient = () => {
     const client: any = {
       get: async (k: string) => {
-        if (k.includes('tag_ver:')) {
+        if (k.includes(':tag-version:')) {
           return tagVersions.has(k) ? String(tagVersions.get(k)) : null;
         }
         const v = kvStore.get(k);

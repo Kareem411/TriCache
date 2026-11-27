@@ -96,7 +96,7 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
 
     const mockRedis = {
       get: vi.fn(async (key: string) => {
-        if (key.includes('tag_ver:')) return String(redisCounter);
+        if (key.includes(':tag-version:')) return String(redisCounter);
         return redisStore.get(key) ?? null;
       }),
       set: vi.fn(async () => 'OK'),
@@ -221,7 +221,7 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
 
     const mockRedis = {
       get: vi.fn(async (key: string) => {
-        if (key.includes('tag_ver:')) return String(redisVer);
+        if (key.includes(':tag-version:')) return String(redisVer);
         const val = redisStore.get(key);
         if (val && typeof val === 'object') throw new Error('WRONGTYPE Operation against a key holding the wrong kind of value');
         return val ?? null;
@@ -314,7 +314,7 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
     const evalCalls: Array<{ key: string; tsArg: string; storedTs: string | undefined }> = [];
 
     const mockRedis = {
-      get: vi.fn(async (key: string) => (key.includes('tag_ver:') ? String(redisVer) : (redisStore.get(key) ?? null))),
+      get: vi.fn(async (key: string) => (key.includes(':tag-version:') ? String(redisVer) : (redisStore.get(key) ?? null))),
       setex: vi.fn(async (k: string, _ttl: number, val: string) => { redisStore.set(k, val); return 'OK'; }),
       hgetall: vi.fn(async (k: string) => redisStore.get(k) ?? {}),
       multi: () => {

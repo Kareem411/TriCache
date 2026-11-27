@@ -110,7 +110,7 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
     const r2 = createMockR2Bucket();
 
     const stalePayload = JSON.stringify({
-      version: 2,
+      version: 3,
       namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now() - (4 * 3600 * 1000), // 4 hours ago
       entries: [
@@ -144,7 +144,7 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
 
     // Clock skew: written 150ms in the future
     const skewedPayload = JSON.stringify({
-      version: 2,
+      version: 3,
       namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now() + 150,
       entries: [
@@ -165,7 +165,7 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
 
     // Clock skew: written 5000ms in future
     const skewedPayload = JSON.stringify({
-      version: 2,
+      version: 3,
       namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now() + 5000,
       entries: [
@@ -200,7 +200,7 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
 
   it('supports direct hydration from raw string or ArrayBuffer', async () => {
     const rawPayload = JSON.stringify({
-      version: 2,
+      version: 3,
       namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now(),
       entries: [

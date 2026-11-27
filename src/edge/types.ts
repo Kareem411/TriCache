@@ -22,13 +22,13 @@ export interface IEdgeRemoteStorage {
   /** Optional clear by prefix or all keys. */
   clear?(prefix?: string): Promise<void>;
 
-  /** Optional atomic or monotonic tag version increment for generational tag invalidation. */
+  /** Optional atomic or monotonic tag increment. The service supplies the complete typed storage key; adapters must use it unchanged. */
   incrementTagVersion?(tag: string): Promise<number>;
 
-  /** Optional tag version retrieval. */
+  /** Optional tag version retrieval by complete typed storage key. */
   getTagVersion?(tag: string): Promise<number>;
 
-  /** Optional batch tag version retrieval. */
+  /** Optional batch tag retrieval; result keys must match the complete supplied storage keys. */
   batchGetTagVersions?(tags: string[]): Promise<Record<string, number>>;
 }
 
@@ -84,7 +84,7 @@ export interface EdgeCacheOptions {
     mode?: 'aes-256-gcm' | 'aes-128-gcm';
   };
 
-  /** Namespace identifier encoded into a collision-free versioned storage keyspace. Upgrades start cold; do not mix legacy writers during rollout. */
+  /** Namespace encoded into a v3 storage keyspace with disjoint data/tag domains. Upgrades start cold; coordinate writers. Use a separate namespace from Node, whose value format differs. */
   namespace?: string;
 
   /** OpenTelemetry-compatible tracer for distributed tracing. */

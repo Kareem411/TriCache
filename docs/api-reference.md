@@ -19,7 +19,7 @@ static preset(
 ### `CacheService.create(options?)`
 Returns the process-level singleton for the given namespace. Options are applied only on the first call per namespace. When options conflict on subsequent calls, a warning is logged by default (or an error is thrown if `strictSingleton: true`).
 
-Namespace identifiers are trimmed before deriving the singleton identity and the v2 storage prefix. The default namespace (`''`) has its own encoded identity. Public methods continue to accept logical keys; see [namespace keyspace upgrades](./clustering-high-availability.md#namespace-keyspace-upgrades) before upgrading from 1.0.3 or earlier.
+Namespace identifiers are trimmed before deriving the singleton identity and the v3 storage prefix. Data, tag metadata, and locks use disjoint domains within each namespace, including the default (`''`). Public methods continue to accept logical keys; see [namespace keyspace upgrades](./clustering-high-availability.md#namespace-keyspace-upgrades) before upgrading from 1.0.3 or the unreleased v2 format. Configure separate Node and Edge namespaces because their value formats differ.
 
 ```typescript
 static create(options?: CacheOptions): CacheService
@@ -112,6 +112,10 @@ async set<T>(
   }
 ): Promise<void>
 ```
+
+For an exact `delete(sourceKey)`, `dependsOn` patterns match logical source keys (`*` is the wildcard). Node collects the locally known transitive dependents before removing entries, fences their pending fills and refreshes, cancels stale disk spills, and deletes their writable Redis values before publishing invalidations. Cycles are supported. Incoming exact-key backplane events also cascade; they preserve the source's Redis value because `set()` uses the same event to evict peer copies.
+
+The dependency graph is process local and follows retained entry metadata and active writers. A cold or disconnected replica cannot discover dependencies known only elsewhere. This is not an atomic fleet-wide dependency protocol. Redis deletion remains best effort during outages; `awaitInvalidationBackplane` controls publication error propagation, not guaranteed peer delivery. Pattern deletes do not expand dependency cascades from each matching source.
 
 ### `cache.getIfFresh<T>(key)`
 Synchronous L1 RAM lookup. Returns the cached JS object if present and fresh, or `null` if absent, expired, or spilled to disk. It does not query disk or Redis; lookup cost depends on the runtime and key path.
@@ -433,7 +437,7 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `frozen` | `boolean` | `false` | `Object.freeze()` on L1 hit in dev mode |
 | **L1.5 (Disk Tier)** | | | |
 | `disableDisk` | `boolean` | auto | Disables disk tier (auto-detected in serverless) |
-| `diskCacheDir` | `string` | `/dev/shm` / tmp + `tricache-disk-v2-<namespace-hex>` | Namespace-scoped default directory; use a separate directory per namespace when overriding |
+| `diskCacheDir` | `string` | `/dev/shm` / tmp + `tricache-disk-v3-<namespace-hex>` | Namespace-scoped default directory; use a separate directory per namespace when overriding |
 | `diskMaxBytes` | `number` | `500 MB` | Total disk quota before pruning |
 | `diskLatencyWatchdog` | `boolean` | `true` | Graduated latency watchdog comparing disk vs Redis |
 | `failReadinessOnDegraded` | `boolean` | `false` | Return `healthy: false` when degraded (for `/ready`) |
@@ -447,7 +451,7 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `useShardedPubSub` | `boolean` | `false` | Redis 7+ shard-bound pub/sub routing |
 | `redisClient` | `IRedisDriver` | `undefined` | Pluggable `@redis/client` or custom driver |
 | `backplaneMode` | `'pubsub' \| 'stream'` | `'pubsub'` | Cluster invalidation transport |
-| `backplaneStreamKey` | `string` | `undefined` | Logical stream base encoded into a namespace-specific key; default derived key: `tricache:v2:stream:{ns-<namespace-hex>}:default` |
+| `backplaneStreamKey` | `string` | `undefined` | Logical stream base encoded into a namespace-specific key; default derived key: `tricache:v3:stream:{ns-<namespace-hex>}:default` |
 | **Security & Workers** | | | |
 | `encryptionKey` | `string` | `undefined` | 32-byte base64 AES-256 key |
 | `encryptionMode` | `'aes-256-gcm' \| 'aes-128-gcm' \| 'aes-128-ctr' \| 'xor'` | `'aes-256-gcm'` | Cryptographic cipher |
@@ -458,7 +462,7 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `compressionThresholdBytes`| `number` | `1024` (1 KB) | Minimum byte size threshold before compression is applied |
 | `customCompressor` | `CustomCompressor` | `undefined` | Pluggable custom compressor engine (`{ name, compress, decompress }`) |
 | **Fleet Resilience** | | | |
-| `namespace` | `string` | `''` | Collision-free v2 storage namespace; no legacy fallback; coordinate rollout |
+| `namespace` | `string` | `''` | Collision-free v3 storage namespace with typed key domains; no earlier-format fallback; coordinate rollout |
 | `tagStrategy` | `'set' \| 'generational'` | `'set'` | Set-based invalidation, or optional concrete generational version bumps |
 | `hierarchicalTags` | `boolean` | `false` | Automatically expand tags into ancestor namespaces (e.g. `'org:1:dept:2'` $\rightarrow$ `'org'`, `'org:1'`, `'org:1:dept'`) |
 | `tagHierarchyDelimiter` | `string` | `':'` | Separator used for splitting hierarchical tags |
@@ -475,7 +479,7 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `ipcSocketPath` | `string` | `undefined` | Custom Unix domain socket or Windows named pipe |
 | `crossRegion` | `CrossRegionRelayOptions` | `undefined` | Multi-cluster cross-region invalidation relay |
 | `remoteSnapshot` | `RemoteSnapshotOptions` | `undefined` | S3 / Cloudflare R2 snapshot persistence |
-| `snapshotPath` | `string` | tmp + `tricache-snapshot-v2-<namespace-hex>.msgpack` | Local snapshot path; payload version 2 binds the encoded namespace identity |
+| `snapshotPath` | `string` | tmp + `tricache-snapshot-v3-<namespace-hex>.msgpack` | Local snapshot path; payload version 3 binds the encoded namespace identity and data domain |
 
 ---
 

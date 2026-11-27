@@ -266,7 +266,7 @@ const DISK_TIER_VERSION = 1;
  */
 export function resolveDefaultDiskDir(namespace?: string, logger?: ILogger): { dir: string; isShm: boolean } {
   const ns = namespace?.trim() ?? '';
-  const nsDir = `tricache-disk-v2-${encodeNamespaceSegment(ns)}`;
+  const nsDir = `tricache-disk-v3-${encodeNamespaceSegment(ns)}`;
 
   if (process.platform === 'linux') {
     const shmPath = '/dev/shm';

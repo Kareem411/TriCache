@@ -129,7 +129,7 @@ If object storage returns HTTP 404 (first deployment), 500, or if data is trunca
 
 ### Snapshot namespace ownership
 
-The decoded Node snapshot payload now requires `version: 2` and a `namespace` field containing the encoded v2 namespace identity, such as `tricache:v2:0061:` for namespace `a`. The binding uses the encoded identity so MessagePack cannot replace lone surrogate characters in a raw namespace string. Node validates every stored entry key against that prefix before importing the snapshot. Edge JSON snapshots use the same version and namespace binding, while keeping logical keys in their entries.
+The decoded Node snapshot payload now requires `version: 3` and a `namespace` field containing the encoded v3 namespace identity, such as `tricache:v3:0061:` for namespace `a`. The binding uses the encoded identity so MessagePack cannot replace lone surrogate characters in a raw namespace string. Node validates every stored entry against the namespace's `data:` domain before importing the snapshot; metadata and lock addresses are rejected. Edge JSON snapshots use the same version and namespace binding, while keeping logical keys in their entries. Earlier snapshots, including v2, start cold without fallback. Node and Edge snapshot value formats remain distinct.
 
 Legacy snapshots, missing namespace bindings, and snapshots owned by another namespace start cold. Choose a separate remote object and explicit local snapshot path for each namespace and deployment. Do not copy or rewrite an ambiguous legacy snapshot into the new format; repopulate it from authoritative data. See the [namespace upgrade guide](./clustering-high-availability.md#namespace-keyspace-upgrades) for coordinated rollout and storage isolation.
 

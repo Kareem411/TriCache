@@ -8,15 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- Prevent namespace/key collisions in Node and Edge with a shared, injective v2 encoding, including empty namespaces, delimiters, glob characters, and lone UTF-16 surrogates. Namespace-scoped reads, scans, clears, tag metadata, invalidations, disk keys, and singleton identities use the same encoding.
+- Prevent namespace/key collisions in Node and Edge with a shared, injective v3 encoding, including empty namespaces, delimiters, glob characters, and lone UTF-16 surrogates. Namespace-scoped reads, scans, clears, tag metadata, invalidations, disk keys, and singleton identities use the same encoding.
+- Separate data, tag sets, tag versions, and locks into disjoint key domains. User keys such as `tag_ver:catalog`, `_tag_:catalog`, and `lock:catalog` cannot overwrite internal metadata. Warming includes those user keys; data clears preserve active locks and tag generations.
+- Exact-key dependency invalidation collects a stable transitive closure, fences pending fills, writes, refreshes, and disk spills, and deletes dependent Redis values before publishing. Pub/Sub, Streams, and regional relays apply the same local closure; publication failures do not skip remaining keys. Dependency discovery remains process local, and deletion during Redis outages remains best effort.
 - Bind local, remote, and Edge snapshots to their encoded namespace identity. Reject legacy, unbound, and foreign snapshots; Node also rejects stored entries outside the owning namespace. Logical category quotas and public key iteration remain independent of the storage prefix.
 
 ### Changed
-- **Breaking keyspace change:** Existing cache entries and snapshots are not read through a legacy fallback or automatically migrated. Plan for a cold cache, reset counters, and new lock identities. Drain and upgrade all writers/invalidators together, or isolate storage for the new fleet. See the [namespace upgrade guide](./clustering-high-availability.md#namespace-keyspace-upgrades).
+- **Breaking keyspace change:** Earlier cache entries and snapshots, including the unreleased untyped v2 format, are not read through a fallback or automatically migrated. Plan for a cold cache, reset counters, and new lock identities. Drain and upgrade all writers/invalidators together, or isolate storage for the new fleet. See the [namespace upgrade guide](./clustering-high-availability.md#namespace-keyspace-upgrades).
+- Edge tag adapter methods now receive complete typed storage keys and must use them unchanged; batch results must use the supplied keys. Use separate Node/Edge namespaces because their value formats differ.
 - Versioned default disk/snapshot paths and invalidation channels/streams apply to every namespace, including the default. `backplaneStreamKey` is now an encoded, namespace-scoped logical base rather than a literal Redis key; update external stream consumers and cleanup scripts.
 
 ### Validation
-- 1,121 unit tests across 106 files with four workers, plus 23 live Redis integration tests across 3 files.
+- 1,160 unit tests across 108 files with four workers, plus 33 live Redis integration tests across 4 files.
 - Source/test type checks, lint, ESM/CJS builds and consumer/worker smoke tests, browser-only Edge bundling, and the documentation build passed.
 
 ## [1.0.3] - 2026-11-19

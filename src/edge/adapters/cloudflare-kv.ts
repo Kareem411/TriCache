@@ -91,7 +91,7 @@ export class CloudflareKVAdapter implements IEdgeRemoteStorage {
   }
 
   async incrementTagVersion(tag: string): Promise<number> {
-    const key = `tag_ver:${tag}`;
+    const key = tag;
     const raw = await this.kv.get(key);
     const prev = raw ? parseInt(raw, 10) || 0 : 0;
     const nextVer = Math.max(prev + 1, Date.now());
@@ -100,7 +100,7 @@ export class CloudflareKVAdapter implements IEdgeRemoteStorage {
   }
 
   async getTagVersion(tag: string): Promise<number> {
-    const raw = await this.kv.get(`tag_ver:${tag}`);
+    const raw = await this.kv.get(tag);
     return raw ? parseInt(raw, 10) || 1 : 1;
   }
 
