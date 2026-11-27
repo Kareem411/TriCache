@@ -110,6 +110,13 @@ function createMockNodeRedisClient() {
         const keys = args.slice(3, 3 + numKeys);
         const scriptArgs = args.slice(3 + numKeys);
 
+        if (script.includes("redis.call('INCR',")) {
+          const value = await client.incr(keys[0]);
+          const ttlMs = Number(scriptArgs[0]);
+          if (ttlMs > 0 && !ttls.has(keys[0])) ttls.set(keys[0], ttlMs / 1000);
+          return value;
+        }
+
         // Lua lock release script emulation
         if (script.includes('redis.call("get", KEYS[1]) == ARGV[1]')) {
           const storedToken = store.get(keys[0]);

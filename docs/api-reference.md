@@ -182,7 +182,14 @@ interface LockOptions {
 ```
 
 ### `cache.increment(key, ttlSeconds?)`
-Atomic distributed counter. Increments the Redis integer key, applies TTL on creation, and enforces `failClosed` rules during outages.
+Atomic distributed counter. Redis increment and expiry run in one single-key script (Redis Cluster compatible).
+
+- A positive TTL starts a **fixed window** when the counter has no expiry, including a previously persistent counter. Later increments preserve the current deadline, even if they request a different TTL; this is not a sliding-window limiter.
+- Omitted or zero TTL creates a permanent counter and preserves any existing expiry. Positive fractional seconds round up to milliseconds. Negative, non-finite, or unsafe millisecond deadlines reject before mutation.
+- With Redis disabled or `l2WriteMode: 'read-only'`, the bounded in-process fallback follows the same TTL rules but is not fleet-wide.
+- Redis errors increment `metrics().counters.errors` and return `0` by default, or throw with `failClosed: true`. The method does not retry an ambiguous script response; the increment and expiry may already have happened. Retrying at the application level can increment again. The script closes the client-side INCR/EXPIRE gap; Redis script errors do not roll back earlier writes.
+
+**Upgrade note:** The local fallback previously used 60 seconds for an omitted TTL and expired a zero-TTL counter immediately. Pass an explicit positive TTL for rate limiting; omitted/zero TTL now matches the existing Redis permanent-counter behavior.
 
 ```typescript
 async increment(cacheKey: string, ttlSeconds?: number): Promise<number>

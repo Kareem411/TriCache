@@ -142,6 +142,17 @@ end
 return redis.call('PEXPIRE', KEYS[1], ARGV[3])
 `;
 
+// Positive TTL requests a fixed window, including repair of persistent counters.
+// A zero TTL leaves existing expiry untouched and creates permanent counters.
+const LUA_INCREMENT_COUNTER = `
+local count = redis.call('INCR', KEYS[1])
+local ttlMs = tonumber(ARGV[1])
+if ttlMs > 0 and redis.call('PTTL', KEYS[1]) == -1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return count
+`;
+
 interface RedisCacheEntry<T> {
   value?: T;
   tagVersions?: Record<string, number>;
@@ -178,9 +189,6 @@ const DEFAULT_CATEGORY_LIMITS: Record<string, CategoryLimit> = {
 // ─── Default forbidden prefixes ───────────────────────────────────────────────
 
 const DEFAULT_FORBIDDEN_PREFIXES = ['auth:', 'session:', 'mfa:', 'rate_limit:'] as const;
-
-// ─── Default counter TTL ──────────────────────────────────────────────────────
-const DEFAULT_COUNTER_TTL_SECONDS = 60;
 
 // ─── Glob regex cache (bounded LRU, max 256 compiled patterns) ───────────────
 const GLOB_REGEX_CACHE_MAX = 256;
@@ -1946,6 +1954,7 @@ export class CacheService {
       this.l1.delete(key);
       this._removeKeyTags(key);
       this._removeKeyDependencies(key);
+      this._l1Counters.delete(key);
       this.logger.debug('Backplane: invalidation applied', { op, key: key.slice(0, 60) });
       return cascade;
     } else if (op === 'del-glob') {
@@ -3729,6 +3738,7 @@ export class CacheService {
         this._invalidateDiskKey(k);
         this._removeKeyTags(k);
         this._removeKeyDependencies(k);
+        this._l1Counters.delete(k);
       }
 
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
@@ -3774,8 +3784,12 @@ export class CacheService {
   /**
    * Distributed counter.
    *
-   * When Redis is active, atomically increments the key via `INCR` and returns
-   * the new (fleet-wide) value. On a Redis error it increments `counters.errors`
+   * When Redis is active, one single-key script increments and applies missing
+   * expiry, returning the new fleet-wide value. A positive TTL starts a fixed
+   * window only when no expiry exists; subsequent increments do not extend it.
+   * Omitted/zero TTL creates a permanent counter and preserves existing expiry.
+   * Positive fractional seconds round up to milliseconds. Invalid TTLs reject
+   * before mutation. On a Redis error it increments `counters.errors`
    * and, by default, fails OPEN — returning `0` so a caller's
    * `if (count > LIMIT) reject()` guard does NOT reject during an outage. Set
    * `failClosed: true` to re-throw the error instead, enforcing the limit even
@@ -3789,6 +3803,11 @@ export class CacheService {
    */
   async increment(cacheKey: string, ttlSeconds?: number): Promise<number> {
     this._assertActive('increment');
+    const ttlMs = ttlSeconds === undefined ? 0 : Math.ceil(ttlSeconds * 1_000);
+    if ((ttlSeconds !== undefined && (!Number.isFinite(ttlSeconds) || ttlSeconds < 0)) ||
+        !Number.isSafeInteger(ttlMs) || !Number.isSafeInteger(Date.now() + ttlMs)) {
+      throw new RangeError('Counter TTL must be finite, non-negative, and fit an integer-millisecond deadline');
+    }
     const k = this.nk(cacheKey);
 
     if (this._redisDisabled || this.opts.l2WriteMode === 'read-only') {
@@ -3800,9 +3819,10 @@ export class CacheService {
         );
       }
       const now   = Date.now();
-      const ttlMs = (ttlSeconds ?? DEFAULT_COUNTER_TTL_SECONDS) * 1_000;
       const entry = this._l1Counters.get(k);
       if (entry && entry.expiresAt > now) {
+        if (!Number.isSafeInteger(entry.value + 1)) throw new RangeError('Counter value exceeds the safe integer range');
+        if (ttlMs > 0 && entry.expiresAt === Infinity) entry.expiresAt = now + ttlMs;
         entry.value++;
         return entry.value;
       }
@@ -3815,14 +3835,17 @@ export class CacheService {
           if (oldest !== undefined) this._l1Counters.delete(oldest);
         }
       }
-      this._l1Counters.set(k, { value: 1, expiresAt: now + ttlMs });
+      this._l1Counters.set(k, { value: 1, expiresAt: ttlMs > 0 ? now + ttlMs : Infinity });
       return 1;
     }
 
     try {
       const client = await this.getRedis();
-      const count  = await client.incr(k);
-      if (count === 1 && ttlSeconds) await client.expire(k, ttlSeconds);
+      const result = await client.eval(LUA_INCREMENT_COUNTER, 1, k, String(ttlMs));
+      const count = typeof result === 'number' ? result
+        : typeof result === 'string' && result.trim() !== '' ? Number(result) : NaN;
+      if (!Number.isSafeInteger(count)) throw new Error('Invalid Redis counter result: expected a safe integer');
+      this.cb.onSuccess();
       return count;
     } catch (err) {
       this.counters.counterErrors++;

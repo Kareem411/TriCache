@@ -13,15 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Exact-key dependency invalidation collects a stable transitive closure, fences pending fills, writes, refreshes, and disk spills, and deletes dependent Redis values before publishing. Pub/Sub, Streams, and regional relays apply the same local closure; publication failures do not skip remaining keys. Dependency discovery remains process local, and deletion during Redis outages remains best effort.
 - Stale generational cleanup compares opaque write revisions across L1, Redis hashes, queued/active disk spills, and stored files. Same-millisecond replacements survive delayed cleanup; hash TTL updates compare the same identity. Revisions persist through promotions, snapshots, and Redis draining. Earlier v3 writers and cleanup work must be drained or isolated; revisionless stale hashes have no timestamp-deletion fallback.
 - Set-tag registration atomically extends registry expiry to the latest known hard entry deadline plus cleanup grace, covering TTL jitter, touches, SWR refreshes, stale-if-error retention, and Redis draining. Short-lived members cannot shorten discovery for longer-lived entries. Tagged values use the existing Node hash envelope on hash-capable drivers so cold replicas retain tags for touches; existing persistent registries keep their unknown member lifetimes.
+- Run Redis counter increments and missing-expiry repair in one single-key Lua operation, closing the client-side INCR/EXPIRE failure gap. Positive TTLs start a fixed window without sliding it; omitted/zero TTL keeps new counters permanent and preserves existing expiry. Ambiguous replies are not retried by the method; Redis script errors do not roll back earlier writes.
 - Bind local, remote, and Edge snapshots to their encoded namespace identity. Reject legacy, unbound, and foreign snapshots; Node also rejects stored entries outside the owning namespace. Logical category quotas and public key iteration remain independent of the storage prefix.
 
 ### Changed
+- Local/read-only counters now match Redis: omitted/zero TTL creates a permanent counter, replacing the local 60-second omitted default and immediate zero-TTL expiry. Rate-limit callers should pass a positive TTL; invalid TTLs reject before mutation and fractional seconds round up to milliseconds.
 - **Breaking keyspace change:** Earlier cache entries and snapshots, including the unreleased untyped v2 format, are not read through a fallback or automatically migrated. Plan for a cold cache, reset counters, and new lock identities. Drain and upgrade all writers/invalidators together, or isolate storage for the new fleet. See the [namespace upgrade guide](docs/clustering-high-availability.md#namespace-keyspace-upgrades).
 - Edge tag adapter methods now receive complete typed storage keys and must use them unchanged; batch results must use the supplied keys. Use separate Node/Edge namespaces because their value formats differ.
 - Versioned default disk/snapshot paths and invalidation channels/streams apply to every namespace, including the default. `backplaneStreamKey` is now an encoded, namespace-scoped logical base rather than a literal Redis key; update external stream consumers and cleanup scripts.
 
 ### Validation
-- 1,205 unit tests across 110 files with four workers, plus 54 live Redis integration tests across 6 files.
+- 1,263 unit tests across 111 files with four workers, plus 59 live Redis integration tests across 7 files.
 - Source/test type checks, lint, ESM/CJS builds and consumer/worker smoke tests, browser-only Edge bundling, and the documentation build passed.
 
 ## [1.0.3] - 2026-11-19
