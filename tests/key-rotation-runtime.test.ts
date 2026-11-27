@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { CacheService } from '../src/cache-service';
 import { namespaceKey } from '../src/utils/namespace-key';
 import { defaultCodec } from '../src/codec';
+import type { WorkerPool } from '../src/worker-pool';
 import { mkdtempSync, rmSync } from 'fs';
 import os from 'os';
 import path from 'path';
@@ -100,6 +101,27 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
     const [encryptedResult] = await Promise.all([inFlightEncrypt, rotatePromise]);
     expect(encryptedResult).toBeDefined();
     expect(encryptedResult.startsWith('enc:v1:')).toBe(true);
+  });
+
+  it('retains worker count, compression and threshold through repeated key rotations', async () => {
+    svc = new CacheService({ disableDisk: true, disableRedis: true, workerThreads: true, workerPoolSize: 1,
+      workerThresholdBytes: 1, compression: 'gzip', compressionThresholdBytes: 17, encryptionKey: makeKey(32, 'a') });
+    const internals = svc as unknown as { _workerPool: WorkerPool;
+      _serializeAndEncrypt(value: string): Promise<string> };
+    const pool = internals._workerPool;
+    expect(pool.isAvailable).toBe(true);
+    let previous = await internals._serializeAndEncrypt('x'.repeat(100));
+    expect(previous).toMatch(/^ecp:v1:/);
+    for (const char of ['b', 'c']) {
+      const pending = internals._serializeAndEncrypt('in-flight'.repeat(1000));
+      await svc.rotateEncryptionKey(makeKey(32, char));
+      expect((pool as unknown as { workers: unknown[] }).workers).toHaveLength(1);
+      expect(await pool.decrypt(await pending)).toBe('in-flight'.repeat(1000));
+      expect(await pool.decrypt(previous)).toBe('x'.repeat(100));
+      previous = await internals._serializeAndEncrypt('x'.repeat(100));
+      expect(previous).toMatch(/^ecp:v1:/);
+      expect(await internals._serializeAndEncrypt('small')).toMatch(/^enc:v1:/);
+    }
   });
 
   it('multi-rotation gracefully returns cache miss (calls fetchFn) for N-2 key entries without crashing', async () => {

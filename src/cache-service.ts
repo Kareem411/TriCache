@@ -5494,7 +5494,12 @@ export class CacheService {
     this._assertActive('rotateEncryptionKey');
     this.enc.rotateKey(newKeyBase64, newMode);
     if (this._workerPool) {
-      await this._workerPool.drainAndReinit(this.enc.toWorkerInit());
+      await this._workerPool.drainAndReinit({
+        ...this.enc.toWorkerInit(),
+        size: this.opts.workerPoolSize || undefined,
+        compression: this.opts.compression,
+        compressionThresholdBytes: this.opts.compressionThresholdBytes,
+      });
     }
     this.logger.info('tricache: encryption key rotated dynamically', { mode: this.enc.mode });
   }
