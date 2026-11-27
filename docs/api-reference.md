@@ -148,6 +148,10 @@ Updates an existing L1 entry's hard TTL and attempts a matching Redis TTL/expiry
 
 For revision-bearing hashes, the Redis update compares the observed write revision. A peer's newer hash is not extended through an older L1 copy. Returning `true` means L1 was touched; Redis updates remain best effort. Stale generational cleanup uses the same write identity across L1, disk, and Redis; timestamps remain time metadata. See the [v3 rollout requirements](./clustering-high-availability.md#namespace-keyspace-upgrades).
 
+With set-based tags, registry expiry only extends: it covers the latest known hard entry expiry plus one hour of cleanup grace. Writes use their actual deadlines, including TTL jitter and SWR retention; `touch()`, background refreshes, stale-if-error extensions, and `drainToL2()` retain discovery metadata for their resulting lifetimes. New registries receive an expiry; existing persistent registries remain persistent because other members' deadlines are unknown.
+
+Built-in Redis drivers store tagged values in the Node hash envelope so cold reads and warming preserve tags for subsequent touches. Custom drivers need hash read/write support for this metadata preservation; string-only drivers cannot recover tags on a cold read. Registration failures remain best effort. This change does not make concurrent tag invalidation and writes atomic across replicas.
+
 ```typescript
 async touch(cacheKey: string, newTtlSeconds: number): Promise<boolean>
 ```

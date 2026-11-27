@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Separate data, tag sets, tag versions, and locks into disjoint key domains. User keys such as `tag_ver:catalog`, `_tag_:catalog`, and `lock:catalog` cannot overwrite internal metadata. Warming includes those user keys; data clears preserve active locks and tag generations.
 - Exact-key dependency invalidation collects a stable transitive closure, fences pending fills, writes, refreshes, and disk spills, and deletes dependent Redis values before publishing. Pub/Sub, Streams, and regional relays apply the same local closure; publication failures do not skip remaining keys. Dependency discovery remains process local, and deletion during Redis outages remains best effort.
 - Stale generational cleanup compares opaque write revisions across L1, Redis hashes, queued/active disk spills, and stored files. Same-millisecond replacements survive delayed cleanup; hash TTL updates compare the same identity. Revisions persist through promotions, snapshots, and Redis draining. Earlier v3 writers and cleanup work must be drained or isolated; revisionless stale hashes have no timestamp-deletion fallback.
+- Set-tag registration atomically extends registry expiry to the latest known hard entry deadline plus cleanup grace, covering TTL jitter, touches, SWR refreshes, stale-if-error retention, and Redis draining. Short-lived members cannot shorten discovery for longer-lived entries. Tagged values use the existing Node hash envelope on hash-capable drivers so cold replicas retain tags for touches; existing persistent registries keep their unknown member lifetimes.
 - Bind local, remote, and Edge snapshots to their encoded namespace identity. Reject legacy, unbound, and foreign snapshots; Node also rejects stored entries outside the owning namespace. Logical category quotas and public key iteration remain independent of the storage prefix.
 
 ### Changed
@@ -20,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Versioned default disk/snapshot paths and invalidation channels/streams apply to every namespace, including the default. `backplaneStreamKey` is now an encoded, namespace-scoped logical base rather than a literal Redis key; update external stream consumers and cleanup scripts.
 
 ### Validation
-- 1,184 unit tests across 109 files with four workers, plus 40 live Redis integration tests across 5 files.
+- 1,205 unit tests across 110 files with four workers, plus 54 live Redis integration tests across 6 files.
 - Source/test type checks, lint, ESM/CJS builds and consumer/worker smoke tests, browser-only Edge bundling, and the documentation build passed.
 
 ## [1.0.3] - 2026-11-19

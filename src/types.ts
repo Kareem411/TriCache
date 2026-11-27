@@ -1247,6 +1247,7 @@ export interface IRedisDriver {
   scan?(cursor: string, ...args: (string | number)[]): Promise<[string, string[]]>;
   scanStream?(options?: { match?: string; count?: number }): any;
   hset?(key: string, value: Record<string, string>): Promise<unknown>;
+  /** Enables tagged hash envelopes, preserving tags/deadlines on cold reads and touch(). */
   hgetall?(key: string): Promise<Record<string, string>>;
   publish?(channel: string, message: string): Promise<number>;
   subscribe?(...channels: string[]): Promise<unknown>;

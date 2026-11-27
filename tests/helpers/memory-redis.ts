@@ -125,6 +125,19 @@ export class MemoryRedis extends EventEmitter implements IRedisDriver {
   async eval(script: string, _numkeys: number, ...args: (string | number)[]): Promise<unknown> {
     this.commands.push('eval');
     const key = String(args[0]);
+    if (script.includes("redis.call('SADD'")) {
+      const existed = this.exists(key);
+      // Model one atomic Redis operation; do not yield between add and max expiry.
+      const members = this.state.sets.get(key) ?? new Set<string>();
+      members.add(String(args[1]));
+      this.state.sets.set(key, members);
+      const currentDeadline = this.state.expires.get(key);
+      const deadline = Number(args[2]);
+      if (!existed || (currentDeadline !== undefined && currentDeadline < deadline)) {
+        this.state.expires.set(key, deadline);
+      }
+      return 1;
+    }
     if (script.includes("redis.call('PEXPIRE'")) {
       this.purge(key);
       const hash = this.state.hashes.get(key);

@@ -117,6 +117,20 @@ redis.call('SET', KEYS[1], next)
 return next
 `;
 
+// One tag key per script keeps registration safe for Redis Cluster slots.
+const LUA_REGISTER_TAG = `
+local existed = redis.call('EXISTS', KEYS[1])
+redis.call('SADD', KEYS[1], ARGV[1])
+local ttl = redis.call('PTTL', KEYS[1])
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local deadline = tonumber(ARGV[2])
+if existed == 0 or (ttl >= 0 and now + ttl < deadline) then
+  redis.call('PEXPIREAT', KEYS[1], deadline)
+end
+return 1
+`;
+
 const LUA_TOUCH_CACHE_ENTRY = `
 local kind = redis.call('TYPE', KEYS[1]).ok
 if kind == 'hash' then
@@ -151,6 +165,8 @@ const SNAPSHOT_VERSION         = 3;
 const DEFAULT_SNAPSHOT_MAX_AGE = 2 * 60 * 60 * 1000; // 2 hours
 /** ttl 0 ("indefinite", per the NestJS store contract) maps to a 1-year expiry. */
 const INDEFINITE_TTL_SECONDS   = 31_536_000;
+/** Keep discovery metadata beyond the latest known hard entry deadline. */
+const TAG_REGISTRY_GRACE_MS    = 3_600_000;
 const SNAPSHOT_MAX_FILE_BYTES  = 220 * 1024 * 1024;   // 220 MB guard
 
 // ─── Default category limits ──────────────────────────────────────────────────
@@ -2285,7 +2301,7 @@ export class CacheService {
     }
   }
 
-  private async _parseGenerationalRedisHash<T>(
+  private async _parseRedisHash<T>(
     k: string,
     hashData: Record<string, string>,
   ): Promise<RedisCacheEntry<T> | null> {
@@ -2337,29 +2353,36 @@ export class CacheService {
       }
       return entry.expiresAt !== undefined && entry.expiresAt <= Date.now() ? null : entry;
     };
-    if (this.opts.tagStrategy === 'generational' && typeof (client as any).hgetall === 'function') {
-      try {
-        const { raw: hashData, ttlMs } = await read(true);
-        if (typeof hashData === 'string') {
-          const value = await this._decryptAndDeserialize<T>(hashData);
-          return withExpiry({ value, stale: false }, ttlMs);
-        }
-        if (hashData && hashData.d) {
-          return withExpiry(await this._parseGenerationalRedisHash<T>(k, hashData), ttlMs);
-        }
-        return null;
-      } catch (err) {
+    const readHash = async (): Promise<RedisCacheEntry<T> | null> => {
+      const { raw: hashData, ttlMs } = await read(true);
+      if (typeof hashData === 'string') {
+        const value = await this._decryptAndDeserialize<T>(hashData);
+        return withExpiry({ value, stale: false }, ttlMs);
+      }
+      return hashData?.d ? withExpiry(await this._parseRedisHash<T>(k, hashData), ttlMs) : null;
+    };
+    const supportsHashes = typeof client.hgetall === 'function';
+    if (this.opts.tagStrategy === 'generational' && supportsHashes) {
+      try { return await readHash(); }
+      catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (!msg.includes('WRONGTYPE')) throw err;
         // Fall through to GET if key was stored as a plain string without tags
       }
     }
 
-    const { raw, ttlMs } = await read(false);
-    if (raw == null) return null;
-    if (typeof raw !== 'string') return null;
-    const value = await this._decryptAndDeserialize<T>(raw);
-    return withExpiry({ value, stale: false }, ttlMs);
+    try {
+      const { raw, ttlMs } = await read(false);
+      if (typeof raw !== 'string') return null;
+      const value = await this._decryptAndDeserialize<T>(raw);
+      return withExpiry({ value, stale: false }, ttlMs);
+    } catch (err) {
+      // Set-tagged values carry tags/deadlines in the shared Node hash envelope.
+      // Keep the single GET path for ordinary untagged values.
+      const message = err instanceof Error ? err.message : String(err);
+      if (!supportsHashes || !message.includes('WRONGTYPE')) throw err;
+      return readHash();
+    }
   }
 
   private async _getTagVersion(tag: string): Promise<number> {
@@ -2445,7 +2468,7 @@ export class CacheService {
             const entry = typeof raw === 'string'
               ? { value: await this._decryptAndDeserialize<T>(raw), stale: false } as RedisCacheEntry<T>
               : raw && typeof raw === 'object' && 'd' in raw
-                ? await this._parseGenerationalRedisHash<T>(chunk[index], raw as Record<string, string>) : null;
+                ? await this._parseRedisHash<T>(chunk[index], raw as Record<string, string>) : null;
             if (!entry || entry.stale) continue;
             if (ttl !== undefined && ttl > 0) entry.expiresAt = Math.min(entry.expiresAt ?? Infinity, startedAt + ttl);
             if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) continue;
@@ -2496,7 +2519,12 @@ export class CacheService {
     const client = await this.getRedis();
     const stored = await this._serializeAndEncrypt(JSON.stringify(data) ?? 'undefined');
     if (!canCommit() || this._destroyed) return;
-    const useHash = this.opts.tagStrategy === 'generational' && (tagVersions || (!this.opts.autoPipeline && typeof client.hgetall === 'function'));
+    if (this.opts.tagStrategy === 'set' && tags?.length) {
+      await this._registerTags(key, tags, expiresAt);
+      if (!canCommit() || this._destroyed) return;
+    }
+    const useHash = (this.opts.tagStrategy === 'generational' && (tagVersions || (!this.opts.autoPipeline && typeof client.hgetall === 'function'))) ||
+      (tags?.length && typeof client.hgetall === 'function');
     // Plain legacy Redis strings cannot carry SWR metadata: expire them at soft TTL.
     const remaining = (useHash ? expiresAt : staleAt ?? expiresAt) - Date.now();
     if (remaining <= 0) return;
@@ -3298,13 +3326,7 @@ export class CacheService {
         const storeTtl = swrGraceMs > 0 ? effectiveTtl + swrGraceMs : effectiveTtl;
 
         const activeTagVersions = tagSnapshot;
-        if (optTags?.length) {
-          if (this.opts.tagStrategy === 'generational') {
-            if (await this._isGenerationalEntryStale(tagSnapshot)) return data;
-          } else {
-            await this._registerTags(k, optTags, Math.ceil(storeTtl / 1_000));
-          }
-        }
+        if (optTags?.length && this.opts.tagStrategy === 'generational' && await this._isGenerationalEntryStale(tagSnapshot)) return data;
 
         if (this._getKeyMutationEpoch(k) !== mutationEpochAtStart) {
           this.logger.debug('Aborting in-flight cache commit — key was mutated or deleted during fetch', { cacheKey });
@@ -3321,11 +3343,13 @@ export class CacheService {
         const revision = crypto.randomUUID();
         this._invalidateDiskKey(k);
         this.l1.set(k, data, storeTtl, priority, staleAt, delta, activeTagVersions, writeTs, optTags, optDependencies, revision);
-        this._restoreEntryMetadata(k, { tags: optTags, dependsOn: optDependencies, expiresAt: writeTs + storeTtl });
+        const admitted = this.l1.getEntry(k);
+        const expiresAt = admitted?.revision === revision ? admitted.expiresAt : writeTs + storeTtl;
+        this._restoreEntryMetadata(k, { tags: optTags, dependsOn: optDependencies, expiresAt });
 
         if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
           try {
-            await this._writeRedisEntry(k, data, writeTs + storeTtl, writeTs, revision, activeTagVersions, staleAt, optTags, optDependencies,
+            await this._writeRedisEntry(k, data, expiresAt, writeTs, revision, activeTagVersions, staleAt, optTags, optDependencies,
               () => this._getKeyMutationEpoch(k) === mutationEpochAtStart);
             this.cb.onSuccess();
             this.logger.debug('Cached L1+L2', { cacheKey, ttlSeconds, encrypted: this.enc.isEnabled });
@@ -3516,11 +3540,13 @@ export class CacheService {
       const revision = crypto.randomUUID();
       this._invalidateDiskKey(cacheKey);
       this.l1.set(cacheKey, data, ttlMs + swrGraceMs, priority, staleAt, delta, activeTagVersions, writeTs, tags, dependencies, revision);
-      this._restoreEntryMetadata(cacheKey, { tags, dependsOn: dependencies, expiresAt: writeTs + ttlMs + swrGraceMs });
+      const admitted = this.l1.getEntry(cacheKey);
+      const expiresAt = admitted?.revision === revision ? admitted.expiresAt : writeTs + ttlMs + swrGraceMs;
+      this._restoreEntryMetadata(cacheKey, { tags, dependsOn: dependencies, expiresAt });
 
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         try {
-          await this._writeRedisEntry(cacheKey, data, writeTs + ttlMs + swrGraceMs, writeTs, revision, activeTagVersions, staleAt, tags, dependencies,
+          await this._writeRedisEntry(cacheKey, data, expiresAt, writeTs, revision, activeTagVersions, staleAt, tags, dependencies,
             () => this._getKeyMutationEpoch(cacheKey) === startEpoch);
         } catch { /* ok */ }
       }
@@ -3528,7 +3554,13 @@ export class CacheService {
     } catch (err) {
       if (this.opts.staleIfError > 0 && this._getKeyMutationEpoch(cacheKey) === startEpoch) {
         const additionalMs = this.opts.staleIfError * 1_000;
-        this.l1.bumpExpiry(cacheKey, additionalMs);
+        if (this.l1.bumpExpiry(cacheKey, additionalMs)) {
+          const retained = this.l1.getEntry(cacheKey);
+          if (retained?.tags?.length) {
+            this._rememberTags(cacheKey, retained.tags, retained.expiresAt);
+            if (this.opts.tagStrategy === 'set') await this._registerTags(cacheKey, retained.tags, retained.expiresAt);
+          }
+        }
         this.logger.debug('SWR: revalidation failed, stale-if-error extending expiry', {
           cacheKey, staleIfErrorSecs: this.opts.staleIfError,
         });
@@ -3575,15 +3607,11 @@ export class CacheService {
         ? (this.opts.hierarchicalTags ? expandHierarchicalTags(requestedTags, this.opts.tagHierarchyDelimiter) : requestedTags)
         : undefined;
 
-      if (tagsToRegister?.length) {
-        if (this.opts.tagStrategy === 'generational') {
-          const vers = await Promise.all(tagsToRegister.map(tag => this._getTagVersion(tag)));
-          activeTagVersions = {};
-          for (let i = 0; i < tagsToRegister.length; i++) {
-            activeTagVersions[tagsToRegister[i]] = vers[i];
-          }
-        } else {
-          await this._registerTags(k, tagsToRegister, effectiveTtlSeconds);
+      if (tagsToRegister?.length && this.opts.tagStrategy === 'generational') {
+        const vers = await Promise.all(tagsToRegister.map(tag => this._getTagVersion(tag)));
+        activeTagVersions = {};
+        for (let i = 0; i < tagsToRegister.length; i++) {
+          activeTagVersions[tagsToRegister[i]] = vers[i];
         }
       }
 
@@ -3591,7 +3619,9 @@ export class CacheService {
       const writeTs = Date.now();
       const revision = crypto.randomUUID();
       this.l1.set(k, data, ttlMs, p, undefined, undefined, activeTagVersions, writeTs, tagsToRegister, requestedDependencies, revision);
-      this._rememberTags(k, tagsToRegister ?? [], writeTs + ttlMs);
+      const admitted = this.l1.getEntry(k);
+      const expiresAt = admitted?.revision === revision ? admitted.expiresAt : writeTs + ttlMs;
+      this._rememberTags(k, tagsToRegister ?? [], expiresAt);
 
       // Register dependency patterns: when any key matching a pattern is deleted,
       // this key (k) is automatically cascaded.
@@ -3599,7 +3629,7 @@ export class CacheService {
 
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         try {
-          await this._writeRedisEntry(k, data, writeTs + ttlMs, writeTs, revision, activeTagVersions, undefined, tagsToRegister, requestedDependencies,
+          await this._writeRedisEntry(k, data, expiresAt, writeTs, revision, activeTagVersions, undefined, tagsToRegister, requestedDependencies,
             () => this._getKeyMutationEpoch(k) === epoch);
           this.cb.onSuccess();
         } catch (err) {
@@ -3624,26 +3654,27 @@ export class CacheService {
   }
 
   /**
-   * Register tags for a cache key in the in-process index and (if Redis is enabled) in
-   * the Redis SADD index. Tags are best-effort — a Redis failure does not throw.
+   * Retain remote discovery through the entry's hard deadline plus cleanup grace.
+   * Each atomic registration initializes new sets and only extends expiring sets;
+   * existing persistent sets retain their unknown member lifetimes. Local metadata
+   * is maintained at admission/retention changes. Redis failure remains best effort.
    */
-  private async _registerTags(k: string, tags: string[], ttlSeconds: number): Promise<void> {
-    const effectiveTtl = ttlSeconds > 0 ? ttlSeconds : INDEFINITE_TTL_SECONDS;
-    const expiresAt = Date.now() + effectiveTtl * 1_000;
+  private async _registerTags(k: string, tags: string[], expiresAt: number): Promise<void> {
+    const deadline = Math.ceil(expiresAt) + TAG_REGISTRY_GRACE_MS;
+    if (!Number.isSafeInteger(deadline) || deadline <= 0) return;
     const uniqueTags = Array.from(new Set(tags));
-    this._rememberTags(k, uniqueTags, expiresAt);
     if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
       try {
         const client = await this.getRedis();
-        const pl = client.pipeline();
-        for (const tag of uniqueTags) {
-          const tagKey = this.tagIndexKey(tag);
-          pl.sadd(tagKey, k);
-          pl.expire(tagKey, effectiveTtl + 3_600);
-        }
-        await pl.exec();
+        const results = await Promise.allSettled(uniqueTags.map(tag =>
+          client.eval(LUA_REGISTER_TAG, 1, this.tagIndexKey(tag), k, String(deadline))));
+        const failed = results.find(result => result.status === 'rejected');
+        if (failed?.status === 'rejected') throw failed.reason;
         this.cb.onSuccess();
-      } catch (err) { this.cb.onFailure(err); /* tags are best-effort */ }
+      } catch (err) {
+        this.cb.onFailure(err);
+        this.logger.debug('Tag registry registration failed', { error: (err as Error).message });
+      }
     }
   }
 
@@ -4005,9 +4036,9 @@ export class CacheService {
     const epoch = this._getKeyMutationEpoch(k);
     const hit = this.l1.touch(k, newTtlSeconds * 1_000);
     const entry = this.l1.getEntry(k);
-    if (hit) {
-      const kt = this.keyTags.get(k);
-      if (kt) kt.expiresAt = Date.now() + newTtlSeconds * 1_000;
+    if (hit && entry?.tags?.length) {
+      this._rememberTags(k, entry.tags, entry.expiresAt);
+      if (this.opts.tagStrategy === 'set') await this._registerTags(k, entry.tags, entry.expiresAt);
     }
     if (hit && !this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
       try {
