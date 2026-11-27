@@ -192,6 +192,27 @@ describe('CacheService.metrics()', () => {
     expect(text).toContain('tricache_l1_hit_rate');
   });
 
+  it('escapes Prometheus label values and validates the metric prefix', () => {
+    const metrics = svc.metrics();
+    const hostile = { ...metrics, namespace: 'a"b\\c\nd' };
+    const text = CacheService.toPrometheusText(hostile, 'tricache', 'node"1\\x\ny');
+
+    expect(text).toContain('namespace="a\\"b\\\\c\\nd"');
+    expect(text).toContain('instance="node\\"1\\\\x\\ny"');
+    // No raw newline or unescaped quote leaks out of the label block.
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('tricache_')) continue;
+      const labelStart = line.indexOf('{');
+      if (labelStart === -1) continue;
+      const labelEnd = line.indexOf('}', labelStart);
+      expect(line.slice(labelStart, labelEnd).includes('\n')).toBe(false);
+    }
+
+    expect(() => CacheService.toPrometheusText(metrics, 'bad-prefix')).toThrow(/Invalid Prometheus metric prefix/);
+    expect(() => CacheService.toPrometheusText(metrics, '1starts-with-digit')).toThrow(/Invalid Prometheus metric prefix/);
+    expect(CacheService.toPrometheusText(metrics, 'my_app:cache')).toContain('my_app:cache_gets_total');
+  });
+
   it('toPrometheusText() includes namespace label when set', async () => {
     const nsSvc = CacheService.reset({
       disableRedis: true,

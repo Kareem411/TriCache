@@ -435,6 +435,15 @@ class LatencyTracker {
   }
 }
 
+/**
+ * Escape a Prometheus label value per the text exposition format:
+ * backslash, double quote, and newline are escaped; other characters pass through.
+ * @see https://prometheus.io/docs/instrumenting/exposition_formats/
+ */
+function escapePrometheusLabel(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+}
+
 function inferPriority(cacheKey: string): CachePriority {
   if (cacheKey.includes('auth:') || cacheKey.includes('session:'))                                   return CachePriority.CRITICAL;
   if (cacheKey.includes('user:') || cacheKey.includes('org:') || cacheKey.includes('profile:'))      return CachePriority.HIGH;
@@ -5455,9 +5464,12 @@ export class CacheService {
    * @param prefix - Metric name prefix. Default: `"tricache"`
    */
   static toPrometheusText(m: CacheMetrics, prefix = 'tricache', instanceName?: string): string {
+    if (!/^[a-zA-Z_:][a-zA-Z0-9_:]*$/.test(prefix)) {
+      throw new TypeError(`Invalid Prometheus metric prefix '${prefix}': must match [a-zA-Z_:][a-zA-Z0-9_:]*`);
+    }
     const parts: string[] = [];
-    if (m.namespace) parts.push(`namespace="${m.namespace}"`);
-    if (instanceName) parts.push(`instance="${instanceName}"`);
+    if (m.namespace) parts.push(`namespace="${escapePrometheusLabel(m.namespace)}"`);
+    if (instanceName) parts.push(`instance="${escapePrometheusLabel(instanceName)}"`);
     const lbl  = parts.length ? `{${parts.join(',')}}` : '';
     const lines: string[] = [];
 
