@@ -55,8 +55,10 @@ $$\text{Key} = \text{sha256}(\text{sql} + \text{stringify}(\text{params}))$$
 
 For the same key namespace and hash configuration, identical SQL statements and parameter bindings produce the same derived key. This does not guarantee that every cluster node has the value or that invalidation has been delivered to all peers.
 
+Parameter hashing sorts nested object keys and distinguishes BigInt, Date, and binary values from strings. Parameter and array order still matters. These typed keys replace the earlier JSON-derived Drizzle keys; expect a cold query cache after upgrading. An explicit `key` bypasses automatic hashing.
+
 ### Zero Result Mutation
-Query results are serialized using the configured codec. Round-trip support and precision depend on the value types and codec configuration; verify custom serializers and rich values with the integration tests for your application.
+Node results preserve Date, BigInt, Map, Set, and binary values across Redis reads using the shared MessagePack codec. Custom prototypes and `toJSON()` projections have separate behavior; see [Node value types](../api-reference.md#node-value-types).
 
 ---
 

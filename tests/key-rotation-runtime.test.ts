@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { CacheService } from '../src/cache-service';
 import { namespaceKey } from '../src/utils/namespace-key';
-import { pack } from 'msgpackr';
+import { defaultCodec } from '../src/codec';
 import { mkdtempSync, rmSync } from 'fs';
 import os from 'os';
 import path from 'path';
@@ -38,7 +38,7 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
     });
 
     // Write value under Key 1 directly to disk tier
-    const payload1 = pack({ name: 'Alice', role: 'admin' });
+    const payload1 = defaultCodec.encode({ name: 'Alice', role: 'admin' });
     const disk = (svc as unknown as { disk: { save: (k: string, e: unknown) => Promise<void> } }).disk;
     await disk.save(namespaceKey('', 'user:profile:1'), {
       data: payload1,
@@ -58,7 +58,7 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
     expect(val).toEqual({ name: 'Alice', role: 'admin' });
 
     // Write new entry under Key 2 to disk tier
-    const payload2 = pack({ name: 'Bob', role: 'user' });
+    const payload2 = defaultCodec.encode({ name: 'Bob', role: 'user' });
     await disk.save(namespaceKey('', 'user:profile:2'), {
       data: payload2,
       size: payload2.length,

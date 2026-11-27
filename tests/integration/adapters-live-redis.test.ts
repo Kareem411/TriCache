@@ -11,6 +11,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { CacheService } from '../../src/cache-service.js';
+import { CacheCodec } from '../../src/codec.js';
 import { withTriCache } from '../../src/prisma/index.js';
 import { withCache } from '../../src/drizzle/index.js';
 import { NS, makeSvc, probe, redisUp, waitFor } from './redis-fixture.js';
@@ -28,7 +29,8 @@ d('LIVE Redis — core three-tier behavior', () => {
     const raw = await probe!.hGetAll(namespaceKey(NS, 'live:user:1'));
     expect(Object.keys(raw).sort()).toEqual(['d', 'e', 'r', 't', 'tags', 'tv']);
     expect(Number(raw.e)).toBeGreaterThan(Date.now());
-    expect(JSON.parse(raw.d)).toEqual({ name: 'Layla', roles: ['admin'] });
+    expect(raw.d).toMatch(/^mpk:v1:/);
+    expect(new CacheCodec().decode(Buffer.from(raw.d.slice('mpk:v1:'.length), 'base64'))).toEqual({ name: 'Layla', roles: ['admin'] });
     expect(Number.isInteger(Number(raw.t))).toBe(true);
     expect(raw.r).toEqual(expect.any(String));
     expect(JSON.parse(raw.tv)).toHaveProperty('users');

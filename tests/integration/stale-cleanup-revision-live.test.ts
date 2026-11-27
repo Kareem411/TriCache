@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeSvc, NS, probe, redisUp, waitFor } from './redis-fixture.js';
 import { namespaceKey } from '../../src/utils/namespace-key.js';
+import { CacheCodec } from '../../src/codec.js';
 
 const d = redisUp ? describe : describe.skip;
 interface EvalClient {
@@ -50,7 +51,7 @@ d('LIVE Redis - revision-based stale cleanup', () => {
     } finally { release.resolve(); await finished.promise; await reading; }
     expect(result).toBe(0);
     const current = await probe.hGetAll(key);
-    expect(JSON.parse(current.d)).toBe('new');
+    expect(new CacheCodec().decode(Buffer.from(current.d.slice('mpk:v1:'.length), 'base64'))).toBe('new');
     expect(JSON.parse(current.tags)).toEqual(['items']);
     expect(JSON.parse(current.deps)).toEqual(['source']);
     expect(await probe.pTTL(key)).toBeGreaterThan(0);

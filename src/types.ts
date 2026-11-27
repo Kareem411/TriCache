@@ -575,7 +575,7 @@ export interface CacheOptions {
 
   // ── Serialization & Codec (msgpackr) ────────────────────────────────────
   /**
-   * Whether to call `.toJSON()` when serializing objects into binary cache buffers.
+   * Whether to call `.toJSON()` when serializing objects for packed buffers and Redis.
    * - `true` (default): Honors `.toJSON()`, matching standard JSON serialization conventions.
    * - `false`: Preserves the object's own internal properties (msgpackr 2.1.0+ durable state feature),
    *   avoiding accidental API response projections on cached domain entities.
@@ -919,12 +919,11 @@ export interface CacheOptions {
 
   // ── Worker-thread serialization offload ────────────────────────────────────
   /**
-   * When `true`, tricache spawns a pool of worker threads and offloads AES-GCM
-   * encryption and decryption for large payloads to those threads, keeping the
-   * V8 main event loop free for concurrent HTTP requests.
+   * When `true`, tricache spawns a pool of worker threads and offloads
+   * compression and encryption/decryption of large Redis payloads.
    *
-   * Only takes effect when `encryptionKey` is set — plaintext payloads are never
-   * serialized off-thread because `JSON.stringify/parse` is already fast.
+   * MessagePack encode/decode remains on the calling thread. Compression can
+   * run in workers even without encryption; custom compressors run locally.
    *
    * Default: `false`. Enable in long-running servers that write multi-megabyte
    * encrypted payloads and observe event-loop latency spikes.

@@ -178,6 +178,8 @@ const DEFAULT_SNAPSHOT_MAX_AGE = 2 * 60 * 60 * 1000; // 2 hours
 const INDEFINITE_TTL_SECONDS   = 31_536_000;
 /** Keep discovery metadata beyond the latest known hard entry deadline. */
 const TAG_REGISTRY_GRACE_MS    = 3_600_000;
+/** Versioned Redis plaintext envelope, inside optional compression/encryption. */
+const PREFIX_MSGPACK = 'mpk:v1:';
 const SNAPSHOT_MAX_FILE_BYTES  = 220 * 1024 * 1024;   // 220 MB guard
 
 // ─── Default category limits ──────────────────────────────────────────────────
@@ -2526,7 +2528,7 @@ export class CacheService {
   ): Promise<void> {
     if (this._redisDisabled || this.opts.l2WriteMode !== 'read-write' || !canCommit() || this._destroyed) return;
     const client = await this.getRedis();
-    const stored = await this._serializeAndEncrypt(JSON.stringify(data) ?? 'undefined');
+    const stored = await this._serializeAndEncrypt(PREFIX_MSGPACK + this.codec.encode(data).toString('base64'));
     if (!canCommit() || this._destroyed) return;
     if (this.opts.tagStrategy === 'set' && tags?.length) {
       await this._registerTags(key, tags, expiresAt);
@@ -2617,6 +2619,7 @@ export class CacheService {
     } else {
       plain = raw;
     }
+    if (plain.startsWith(PREFIX_MSGPACK)) return this.codec.decode<T>(Buffer.from(plain.slice(PREFIX_MSGPACK.length), 'base64'));
     return plain === 'undefined' ? undefined as T : JSON.parse(plain) as T;
   }
 
@@ -4973,8 +4976,7 @@ export class CacheService {
     if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
       try {
         const client     = await this.getRedis();
-        const serialized = JSON.stringify(value);
-        const toStore    = this.enc.isEnabled ? this.enc.encrypt(serialized) : serialized;
+        const toStore    = await this._serializeAndEncrypt(PREFIX_MSGPACK + this.codec.encode(value).toString('base64'));
         // SET key value EX ttl NX — atomic; returns 'OK' on success, null if key exists
         const result     = await client.set(k, toStore, 'EX', ttlSeconds, 'NX');
         this.cb.onSuccess();

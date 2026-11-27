@@ -52,6 +52,21 @@ destroy(): Promise<void>
 
 ## 2. Ergonomics & Fetching
 
+### Node value types
+
+Node uses the same MessagePack codec for packed RAM entries, disk spill, snapshots, and new Redis values. Redis stores `mpk:v1:` plus base64 MessagePack inside optional compression/encryption. `set`, origin fills, refreshes, draining, and `setIfAbsent` share this representation. Existing JSON Redis entries remain readable; types already lost through JSON cannot be reconstructed.
+
+| Value | Warm RAM | Packed RAM, Redis, disk, snapshots |
+| --- | --- | --- |
+| Plain objects, arrays, strings, booleans, numbers, null, undefined | Preserved | Preserved; undefined still denotes a missing result in APIs such as `mget` |
+| Date, BigInt, Buffer, typed arrays, Map, Set, RegExp | Preserved | Preserved by the Node codec, including nested values |
+| Custom classes / `toJSON()` | Small resident values can retain their original references | Prototypes are not restored. `serializeToJSON: true` stores the projection; `false` stores own properties |
+| Functions, symbols, weak collections, cyclic graphs, custom host objects | Outside the portable value contract | Project to supported data before caching |
+
+This is a value-type contract, not an ownership guarantee: producers and direct-reference readers must treat cached objects as immutable. Workers process the serialized text for compression/encryption; packing and unpacking remain on the calling thread. Edge uses its separate JSON envelope and does not share this Node value contract.
+
+`CacheCodec` now defaults to `mapsAsObjects: false`: Maps stay Maps, while its record-encoded plain objects stay objects. Standalone consumers of externally packed generic MessagePack maps can opt into `mapsAsObjects: true`; generic maps do not encode whether they originated as a JavaScript object.
+
 ### `cache.wrap<T>(key, fetchFn, options?)`
 Ergonomic read-through wrapper combining singleflight thundering-herd deduplication, SWR, probabilistic early expiration, and proactive background refresh.
 
