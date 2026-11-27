@@ -459,6 +459,35 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
     expect(await svc.get('secure:key', async () => 'fallback', 60)).toBe('safe_value');
   });
 
+  it('applies the same tagVersion validation to Pub/Sub and Streams', async () => {
+    const cache = new CacheService({ namespace: `bp-parity-${Date.now()}`, disableRedis: true, disableDisk: true,
+      tagStrategy: 'generational', invalidationBackplane: false, oomProtection: false, compression: 'none' });
+    try {
+      const pubsub = (cache as unknown as { _handleBackplaneMessage(m: string): void });
+      const stream = (cache as unknown as { _processStreamEntry(f: string[]): void });
+
+      // Fractional, negative, and unsafe values are rejected by both transports.
+      for (const tagVersion of [1.5, -1, Number.MAX_SAFE_INTEGER + 1]) {
+        pubsub._handleBackplaneMessage(JSON.stringify({ op: 'tag_incr', key: 'catalog', tagVersion, src: PEER_ID }));
+        stream._processStreamEntry(['op', 'tag_incr', 'key', 'catalog', 'src', PEER_ID, 'tagVersion', String(tagVersion)]);
+        expect(await cache.getTagVersion('catalog'), `tagVersion=${tagVersion}`).toBe(0);
+      }
+
+      // A safe integer is accepted by both and remains monotonic.
+      pubsub._handleBackplaneMessage(JSON.stringify({ op: 'tag_incr', key: 'catalog', tagVersion: 4, src: PEER_ID }));
+      expect(await cache.getTagVersion('catalog')).toBe(4);
+      stream._processStreamEntry(['op', 'tag_incr', 'key', 'catalog', 'src', PEER_ID, 'tagVersion', '9']);
+      expect(await cache.getTagVersion('catalog')).toBe(9);
+
+      // A non-numeric string is rejected identically.
+      stream._processStreamEntry(['op', 'tag_incr', 'key', 'catalog', 'src', PEER_ID, 'tagVersion', '9abc']);
+      pubsub._handleBackplaneMessage(JSON.stringify({ op: 'tag_incr', key: 'catalog', tagVersion: '9abc', src: PEER_ID }));
+      expect(await cache.getTagVersion('catalog')).toBe(9);
+    } finally {
+      await cache.destroy();
+    }
+  });
+
   it('disk.delete is deferred via setImmediate (does not block the event loop)', async () => {
     await svc.set('k', 42, 60);
     const diskSpy = vi.spyOn(

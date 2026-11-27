@@ -181,6 +181,8 @@ const TAG_REGISTRY_GRACE_MS    = 3_600_000;
 /** Versioned Redis plaintext envelope, inside optional compression/encryption. */
 const PREFIX_MSGPACK = 'mpk:v1:';
 const SNAPSHOT_MAX_FILE_BYTES  = 220 * 1024 * 1024;   // 220 MB guard
+/** Sentinel for an invalid tag-version payload shared by Pub/Sub and Streams. */
+const INVALID_TAG_VERSION = Symbol('invalid-tag-version');
 
 // ─── Default category limits ──────────────────────────────────────────────────
 
@@ -1950,15 +1952,8 @@ export class CacheService {
     }
 
     // Reject partial numeric strings rather than truncating them with parseInt().
-    let tagVersion: number | undefined;
-    if (tagVersionRaw !== undefined) {
-      const parsed = Number(tagVersionRaw);
-      if (!Number.isSafeInteger(parsed) || parsed < 0) {
-        this.logger.warn('Backplane: rejected stream entry with non-numeric tagVersion', { key });
-        return;
-      }
-      tagVersion = parsed;
-    }
+    const tagVersion = this._parseTagVersion(tagVersionRaw, key, 'stream entry');
+    if (tagVersion === INVALID_TAG_VERSION) return;
 
     if (src === this.instanceId) {
       this.counters.invSkipped++;
@@ -2053,6 +2048,31 @@ export class CacheService {
     this.logger.debug('Backplane: invalidation applied', { op, key: key.slice(0, 60) });
   }
 
+  /**
+   * Parse an optional tag version from either transport.
+   *
+   * Pub/Sub previously forwarded any numeric value (including `1.5`) while
+   * Streams rejected non-integers, so the two transports disagreed on the same
+   * logical payload. Both now share this validation: absent means "no version",
+   * and anything present must be a non-negative safe integer.
+   */
+  private _parseTagVersion(value: unknown, key: string, source: string): number | undefined | typeof INVALID_TAG_VERSION {
+    if (value === undefined) return undefined;
+    if (typeof value === 'string') {
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        this.logger.warn(`Backplane: rejected ${source} with non-numeric tagVersion`, { key });
+        return INVALID_TAG_VERSION;
+      }
+      return parsed;
+    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      this.logger.warn(`Backplane: rejected ${source} with non-numeric tagVersion`, { key });
+      return INVALID_TAG_VERSION;
+    }
+    return value;
+  }
+
   /** @internal Exposed for testing. Applies a raw backplane JSON message to local state. */
   _handleBackplaneMessage(message: string): void {
     try {
@@ -2071,12 +2091,14 @@ export class CacheService {
         });
         return;
       }
+      const tagVersion = this._parseTagVersion(msg.tagVersion, msg.key, 'pubsub message');
+      if (tagVersion === INVALID_TAG_VERSION) return;
       if (msg.src === this.instanceId) {
         this.counters.invSkipped++;
         return; // own message — our L1 is already current
       }
       this.counters.invReceived++;
-      this._completeBackplaneCascade(this._applyInvalidationEvent(msg.op, msg.key, typeof msg.tagVersion === 'number' ? msg.tagVersion : undefined));
+      this._completeBackplaneCascade(this._applyInvalidationEvent(msg.op, msg.key, tagVersion));
     } catch {
       this.logger.warn('Backplane: malformed message JSON parse failed');
     }
