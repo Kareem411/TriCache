@@ -74,6 +74,7 @@ describe('ProcessTerminationBus (Phase 1 & Guardrail 1)', () => {
     let snapshotWritten = false;
     cache.writeSnapshot = () => {
       snapshotWritten = true;
+      return true;
     };
 
     // Trigger internal shutdown directly
