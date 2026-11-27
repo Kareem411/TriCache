@@ -2888,11 +2888,15 @@ export class CacheService {
    * NOTE: fs.writeFileSync is INTENTIONAL here: this method is invoked during SIGTERM/SIGINT
    * process termination hooks where asynchronous I/O would risk the Node.js event loop dying or
    * process.exit() being called before the snapshot is physically written to disk.
+   *
+   * @returns `true` when a snapshot was written (or when there was nothing to write),
+   *          `false` when the write failed. Callers that report shutdown success must
+   *          check this value.
    */
-  writeSnapshot(altPath?: string): void {
+  writeSnapshot(altPath?: string): boolean {
     try {
       const entries = this.l1.exportEntries(this.opts.forbiddenSnapshotPrefixes);
-      if (entries.length === 0) return;
+      if (entries.length === 0) return true;
 
       const payload = { version: SNAPSHOT_VERSION, namespace: this._namespacePrefix, writtenAt: Date.now(), entries,
         streamId: this.opts.backplaneMode === 'stream' && this._lastStreamId !== '$' ? this._lastStreamId : undefined };
@@ -2905,8 +2909,10 @@ export class CacheService {
         path: dest, entries: entries.length,
         sizeKB: Math.round(final.length / 1024), encrypted: this.enc.isEnabled,
       });
+      return true;
     } catch (err) {
       this.logger.warn('Cache snapshot write failed', { error: (err as Error).message });
+      return false;
     }
   }
 
@@ -3464,12 +3470,11 @@ export class CacheService {
         localOk = await this._drainPendingDiskWork(timeoutMs);
         if (!localOk) this.logger.warn('flushSnapshotOnShutdown: disk writes did not drain before snapshot deadline');
         if (!localOk || timedOut || this._destroyed || performance.now() >= deadline) return false;
-        try {
-          this.writeSnapshot();
-        } catch (err) {
-          localOk = false;
-          this.logger.warn('flushSnapshotOnShutdown: disk snapshot write failed', { error: (err as Error).message });
-        }
+        // writeSnapshot() swallows its own error and returns a boolean; the
+        // previous try/catch could never observe a failure and always reported
+        // success even when the destination was unwritable.
+        localOk = this.writeSnapshot();
+        if (!localOk) this.logger.warn('flushSnapshotOnShutdown: disk snapshot write failed');
       }
 
       if (this.opts.remoteSnapshot && this.opts.remoteSnapshot.saveOnShutdown !== false) {

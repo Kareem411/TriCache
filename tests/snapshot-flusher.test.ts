@@ -1,4 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { mkdirSync, mkdtempSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { CacheService, ProcessTerminationBus } from '../src/cache-service.js';
 import { createMemorySnapshotAdapter } from '../src/remote-snapshot.js';
 
@@ -34,6 +37,23 @@ describe('Pre-Baked Snapshot Flushers & Graceful Shutdown', () => {
     expect(ok).toBe(true);
     expect(memoryAdapter.getBuffer()).not.toBeNull();
     expect(memoryAdapter.getBuffer()!.length).toBeGreaterThan(0);
+  });
+
+  it('reports false when the local snapshot destination is unwritable', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'tricache-flush-fail-'));
+    const cache = track(new CacheService({
+      disableRedis: true,
+      diskCacheDir: dir,
+      // A directory path: mkdirSync succeeds, writeFileSync fails with EISDIR.
+      snapshotPath: path.join(dir, 'snapshot-is-a-dir'),
+    }));
+    mkdirSync(path.join(dir, 'snapshot-is-a-dir'), { recursive: true });
+
+    await cache.set('app:state', 'v', 3600);
+    expect(cache.writeSnapshot()).toBe(false);
+
+    const ok = await cache.flushSnapshotOnShutdown(1000);
+    expect(ok).toBe(false);
   });
 
   it('flushSnapshotOnShutdown aborts cleanly within timeout if remote adapter hangs', async () => {
