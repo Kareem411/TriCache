@@ -12,6 +12,8 @@ The [tag-refresh comparison](bench/results-examples/2026-11-19-tag-refresh-coale
 
 `pnpm bench:public-trace:admission` reproduces the switch between byte-pressure eviction and entry-based W-TinyLFU admission. [Admission diagnostics and comparison](bench/results-examples/2026-11-19-wtinylfu-admission.md)
 
+The [origin-admission feasibility study](bench/results-examples/2026-11-21-origin-admission.md) compares an optional miss-callback gate with bounded p-limit and unchanged TriCache. The frozen 45-trial run was inconclusive because six captures missed timing gates. The custom prototype did not justify native integration; all observations, rejections and failed captures are retained. This is a synthetic overload study, not customer or production performance evidence.
+
 The [spill filesystem fast-path experiment](bench/results-examples/2026-11-16-spill-fastpath.md) records all unprofiled before/after trials, safety checks, and limitations. Lower medians support a small syscall-reduction change, not a universal speed/ROI claim; diagnostic CPU-profile timings are excluded from comparisons.
 
 > **Environment:** Windows 11 · Node.js ≥ 22 · single-threaded (no worker threads) · `pnpm bench`  
