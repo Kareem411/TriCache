@@ -543,7 +543,7 @@ describe('Systemic Invariant & Crack Hardening Audit Tests', () => {
       // After TTL expires, it MUST query Redis again because time elapsed properly!
       redisTagVer = 5; // simulated remote bump
       const v3 = await (cache as any)._getTagVersion('users');
-      expect(mockRedisClient.get).toHaveBeenCalledWith(expect.stringContaining('tag_ver:users'));
+      expect(mockRedisClient.get).toHaveBeenCalledWith(expect.stringContaining(':tag-version:users'));
       expect(v3).toBe(5);
 
       await cache.destroy();

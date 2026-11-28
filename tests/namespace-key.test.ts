@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   encodeNamespaceSegment,
   namespaceBackplaneChannel,
+  namespaceDomainKey,
+  namespaceDomainPrefix,
   namespaceKey,
   namespaceKeyPrefix,
   namespaceSingletonKey,
@@ -53,6 +55,23 @@ describe('collision-free namespace key format', () => {
     expect(namespaceStreamKey('a')).not.toBe(namespaceStreamKey('a', 'default'));
     expect(namespaceStreamKey('a', '')).not.toBe(namespaceStreamKey('a'));
     expect(namespaceSingletonKey('')).not.toBe(namespaceSingletonKey('instance'));
-    expect(namespaceStreamKey('{a}*', '{other}')).toMatch(/^tricache:v2:stream:\{ns-[0-9a-f]+\}:custom-[0-9a-f]+$/);
+    expect(namespaceStreamKey('{a}*', '{other}')).toMatch(/^tricache:v3:stream:\{ns-[0-9a-f]+\}:custom-[0-9a-f]+$/);
+  });
+
+  it('keeps arbitrary user identifiers inside disjoint typed domains', () => {
+    const domains = ['data', 'tag-set', 'tag-version', 'lock'] as const;
+    const identifiers = ['', 'catalog', 'tag_ver:catalog', '_tag_:catalog', 'lock:catalog',
+      'data:catalog', 'tag-set:catalog', 'tag-version:catalog', 'x\u0000y', '\ud800', '{a}:*?'];
+    for (const namespace of ['', 'a:b', '\ud800']) {
+      const keys = domains.flatMap(domain => identifiers.map(id => namespaceDomainKey(namespace, domain, id)));
+      expect(new Set(keys).size).toBe(domains.length * identifiers.length);
+      for (const domain of domains) {
+        for (const other of domains) {
+          if (domain !== other) expect(namespaceDomainPrefix(namespace, domain).startsWith(namespaceDomainPrefix(namespace, other))).toBe(false);
+        }
+      }
+      expect(namespaceKey(namespace, 'catalog')).toBe(namespaceDomainKey(namespace, 'data', 'catalog'));
+      expect(keys).not.toContain(namespaceStreamKey(namespace));
+    }
   });
 });

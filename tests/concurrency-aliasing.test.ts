@@ -122,34 +122,25 @@ describe('CacheService.get(): generational tag reads under concurrency', () => {
     }
   });
 
-  it('generational-stale deletion uses the entry own setAt, not a clobbered one', async () => {
+  it('generational-stale deletion uses the entry own revision, not another hit\'s identity', async () => {
     const svc = makeGenerationalSvc();
     const l1 = (svc as unknown as { l1: SmartMemoryCache }).l1;
-    // Seed FRESH first (earlier setAt), then the STALE entry ≥2ms later (strictly
-    // later setAt). Tag t bumps stale only the "old" entry.
-    // Race: while get("x:old") awaits its tag-version check, get("x:fresh")
-    // repopulates any SHARED hit object — if get("x:old") then reads setAt from
-    // the shared object it receives fresh's EARLIER setAt as the compare-and-delete
-    // cutoff, old.setAt > cutoff → deletion silently skipped → stale entry survives.
-    // A per-call hit object cuts off at old's OWN setAt → entry evicted.
+    // A shared hit object could replace the stale entry's revision with the
+    // fresh entry's revision while its tag-version check is suspended.
     seedTagged(l1, 'fresh', { who: 'FRESH' }, { u: 1 });
-    await new Promise(r => setTimeout(r, 2));
     seedTagged(l1, 'old', { who: 'OLD' }, { t: 1 });
     tagVersionFor = (tag: string) => (tag === 't' ? 2 : 1);
 
-    // The refetch overwrites the L1 entry either way, so the clobbered cutoff is
-    // observable only at the compare-and-delete boundary itself: spy on it and
-    // require the STALE entry's OWN setAt as the cutoff (a shared hit object would
-    // deliver fresh's earlier setAt instead).
-    const oldSetAt = l1.getEntry(namespaceKey(ns, 'x:old'))!.setAt!;
+    // Refetch overwrites L1 either way; observe which identity cleanup receives.
+    const oldRevision = l1.getEntry(namespaceKey(ns, 'x:old'))!.revision!;
     const l1Any = l1 as unknown as {
-      deleteIfSetBefore: (k: string, cutoff: number) => boolean;
+      deleteIfRevision: (k: string, revision: string) => boolean;
     };
-    const origDelete = l1Any.deleteIfSetBefore.bind(l1);
-    const cutoffCalls: Array<{ k: string; cutoff: number }> = [];
-    l1Any.deleteIfSetBefore = (k, cutoff) => {
-      cutoffCalls.push({ k, cutoff });
-      return origDelete(k, cutoff);
+    const origDelete = l1Any.deleteIfRevision.bind(l1);
+    const cleanupCalls: Array<{ k: string; revision: string }> = [];
+    l1Any.deleteIfRevision = (k, revision) => {
+      cleanupCalls.push({ k, revision });
+      return origDelete(k, revision);
     };
 
     const [rOld, rFresh] = await Promise.all([
@@ -160,11 +151,10 @@ describe('CacheService.get(): generational tag reads under concurrency', () => {
     // Responses must be key-faithful…
     expect((rOld as { who: string }).who).toBe('REVALIDATED-OLD');
     expect((rFresh as { who: string }).who).toBe('FRESH');
-    // …and the stale-key compare-and-delete must have cut off at the stale
-    // entry's own write time — never at another key's earlier setAt.
-    const oldCall = cutoffCalls.find(c => c.k === namespaceKey(ns, 'x:old'));
+    // …and cleanup must use the stale entry's own write identity.
+    const oldCall = cleanupCalls.find(c => c.k === namespaceKey(ns, 'x:old'));
     expect(oldCall).toBeDefined();
-    expect(oldCall!.cutoff).toBeGreaterThanOrEqual(oldSetAt);
+    expect(oldCall!.revision).toBe(oldRevision);
     expect(l1.getEntry(namespaceKey(ns, 'x:fresh'))).toBeDefined();
   });
 });

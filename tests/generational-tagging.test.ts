@@ -46,6 +46,53 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
     expect(fetchCount).toBe(2);
   });
 
+  it('preserves tags and dependencies when mget refills a stale generational L1 entry', async () => {
+    svc = new CacheService({
+      tagStrategy: 'generational',
+      disableRedis: true,
+      disableDisk: true,
+      invalidationBackplane: false,
+    });
+
+    await svc.set('source', 'source-v1', 60);
+    await svc.set('derived', 'derived-v1', 60, undefined, { tags: ['items'], dependsOn: ['source'] });
+    (svc as any).l1.getEntry(namespaceKey('', 'derived')).dependsOn = undefined;
+    let fetchCount = 0;
+    const fetchFn = vi.fn(async (missKeys: string[]) => {
+      fetchCount++;
+      return Object.fromEntries(missKeys.map(key => [key, `derived-v${fetchCount + 1}`]));
+    });
+
+    await svc.invalidateTag('items');
+    expect(await svc.mget(['derived'], fetchFn)).toEqual(['derived-v2']);
+    await svc.invalidateTag('items');
+    expect(await svc.mget(['derived'], fetchFn)).toEqual(['derived-v3']);
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+
+    await svc.delete('source');
+    expect(svc.has('derived')).toBe(false);
+    expect(await svc.peek('derived')).toBeNull();
+  });
+
+  it.each(['source deletion', 'replacement'] as const)('fences pending mget refill metadata after %s', async mutation => {
+    svc = new CacheService({ tagStrategy: 'generational', disableRedis: true, disableDisk: true,
+      invalidationBackplane: false });
+    await svc.set('derived', 'old', 60, undefined, { tags: ['items'], dependsOn: ['source'] });
+    await svc.invalidateTag('items');
+    let release!: (value: Record<string, string>) => void;
+    let started!: () => void;
+    const origin = new Promise<Record<string, string>>(resolve => { release = resolve; });
+    const beginning = new Promise<void>(resolve => { started = resolve; });
+    const refill = svc.mget(['derived'], () => { started(); return origin; });
+    try {
+      await beginning;
+      if (mutation === 'replacement') await svc.set('derived', 'replacement', 60, undefined, { tags: [], dependsOn: [] });
+      await svc.delete('source');
+    } finally { release({ derived: 'obsolete' }); await refill; }
+    expect(await svc.peek('derived')).toBe(mutation === 'replacement' ? 'replacement' : null);
+    expect((svc as any)._pendingDependencies.size).toBe(0);
+  });
+
   it('invalidates multiple keys tagged with the same tag in O(1)', async () => {
     svc = new CacheService({
       tagStrategy: 'generational',
@@ -96,7 +143,7 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
 
     const mockRedis = {
       get: vi.fn(async (key: string) => {
-        if (key.includes('tag_ver:')) return String(redisCounter);
+        if (key.includes(':tag-version:')) return String(redisCounter);
         return redisStore.get(key) ?? null;
       }),
       set: vi.fn(async () => 'OK'),
@@ -221,7 +268,7 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
 
     const mockRedis = {
       get: vi.fn(async (key: string) => {
-        if (key.includes('tag_ver:')) return String(redisVer);
+        if (key.includes(':tag-version:')) return String(redisVer);
         const val = redisStore.get(key);
         if (val && typeof val === 'object') throw new Error('WRONGTYPE Operation against a key holding the wrong kind of value');
         return val ?? null;
@@ -308,13 +355,13 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
     expect(mgetAfterInv).toEqual(['v2', 'plain-v1']);
   });
 
-  it('passes matching setAt timestamp to LUA_COMPARE_AND_DELETE even when async serialization takes >= 5ms', async () => {
+  it('passes the observed write revision to cleanup after asynchronous serialization', async () => {
     let redisVer = 0;
     const redisStore = new Map<string, any>();
-    const evalCalls: Array<{ key: string; tsArg: string; storedTs: string | undefined }> = [];
+    const evalCalls: Array<{ key: string; revision: string; storedRevision: string | undefined }> = [];
 
     const mockRedis = {
-      get: vi.fn(async (key: string) => (key.includes('tag_ver:') ? String(redisVer) : (redisStore.get(key) ?? null))),
+      get: vi.fn(async (key: string) => (key.includes(':tag-version:') ? String(redisVer) : (redisStore.get(key) ?? null))),
       setex: vi.fn(async (k: string, _ttl: number, val: string) => { redisStore.set(k, val); return 'OK'; }),
       hgetall: vi.fn(async (k: string) => redisStore.get(k) ?? {}),
       multi: () => {
@@ -327,10 +374,10 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
         };
       },
       incr: vi.fn(async () => ++redisVer),
-      eval: vi.fn(async (_script: string, _numKeys: number, key: string, tsArg: string) => {
-        const storedTs = redisStore.get(key)?.t;
-        evalCalls.push({ key, tsArg, storedTs });
-        if (storedTs === tsArg) {
+      eval: vi.fn(async (_script: string, _numKeys: number, key: string, revision: string) => {
+        const storedRevision = redisStore.get(key)?.r;
+        evalCalls.push({ key, revision, storedRevision });
+        if (storedRevision === revision) {
           redisStore.delete(key);
           return 1;
         }
@@ -361,7 +408,8 @@ describe('Generational Tag Invalidation (tagStrategy: generational)', () => {
     await svc.get('ts:key', async () => 'new', 60, { tags: ['ts-tag'] });
 
     expect(evalCalls.length).toBe(1);
-    expect(evalCalls[0].tsArg).toBe(evalCalls[0].storedTs);
+    expect(evalCalls[0].revision).toEqual(expect.any(String));
+    expect(evalCalls[0].revision).toBe(evalCalls[0].storedRevision);
   });
 
   it('does not resurrect deleted key into L1 when delete() races with an in-flight L2 Redis read', async () => {

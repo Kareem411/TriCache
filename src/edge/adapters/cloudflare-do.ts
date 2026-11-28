@@ -95,7 +95,7 @@ export class CloudflareDOStorageAdapter implements IEdgeRemoteStorage {
   }
 
   async incrementTagVersion(tag: string): Promise<number> {
-    const key = `tag_ver:${tag}`;
+    const key = tag;
     const raw = await this.storage.get<DOEntry>(key);
     const prev = (raw && typeof raw === 'object' && 'val' in raw)
       ? parseInt(raw.val, 10) || 0
@@ -106,7 +106,7 @@ export class CloudflareDOStorageAdapter implements IEdgeRemoteStorage {
   }
 
   async getTagVersion(tag: string): Promise<number> {
-    const raw = await this.storage.get<DOEntry>(`tag_ver:${tag}`);
+    const raw = await this.storage.get<DOEntry>(tag);
     if (raw && typeof raw === 'object' && 'val' in raw) {
       return parseInt(raw.val, 10) || 1;
     }
@@ -114,11 +114,11 @@ export class CloudflareDOStorageAdapter implements IEdgeRemoteStorage {
   }
 
   async batchGetTagVersions(tags: string[]): Promise<Record<string, number>> {
-    const keys = tags.map(t => `tag_ver:${t}`);
+    const keys = tags;
     const map = await this.storage.get<DOEntry>(keys);
     const result: Record<string, number> = {};
     for (const tag of tags) {
-      const entry = map.get(`tag_ver:${tag}`);
+      const entry = map.get(tag);
       if (entry && typeof entry === 'object' && 'val' in entry) {
         result[tag] = parseInt(entry.val, 10) || 1;
       } else {

@@ -7,7 +7,7 @@ import { CacheCodec } from '../src/codec.js';
 import { DiskTier, resolveDefaultDiskDir } from '../src/disk-tier.js';
 import { createMemorySnapshotAdapter } from '../src/remote-snapshot.js';
 import type { CacheOptions } from '../src/types.js';
-import { namespaceKey, namespaceKeyPrefix, namespaceStreamKey } from '../src/utils/namespace-key.js';
+import { namespaceDomainKey, namespaceKey, namespaceKeyPrefix, namespaceStreamKey } from '../src/utils/namespace-key.js';
 import { MemoryRedis } from './helpers/memory-redis.js';
 import { makeTestTempDir } from './helpers/temp-dir.js';
 
@@ -54,7 +54,9 @@ describe('Node namespace isolation', () => {
   it.each(['', 'a', 'a:b'])('never falls back to legacy Redis keys in namespace %j', async namespace => {
     const redis = new MemoryRedis();
     const legacyKey = namespace ? `${namespace}:item` : 'item';
+    const v2Key = `${namespaceKeyPrefix(namespace).replace('tricache:v3:', 'tricache:v2:')}item`;
     await redis.set(legacyKey, JSON.stringify('legacy-secret'));
+    await redis.set(v2Key, JSON.stringify('v2-secret'));
     const instance = cache(namespace, { disableRedis: false, redisClient: redis, invalidationBackplane: false });
     expect(await instance.peek('item')).toBeNull();
     expect(await instance.mget(['item'])).toEqual([undefined]);
@@ -62,6 +64,7 @@ describe('Node namespace isolation', () => {
     expect(await instance.get('item', async () => 'fresh')).toBe('fresh');
     await instance.clear();
     expect(await redis.get(legacyKey)).toBe(JSON.stringify('legacy-secret'));
+    expect(await redis.get(v2Key)).toBe(JSON.stringify('v2-secret'));
   });
 
   it('keeps logical iteration, scan offsets, hot keys, and category quotas after encoding', async () => {
@@ -76,7 +79,7 @@ describe('Node namespace isolation', () => {
     expect([...instance.values()]).toHaveLength(2);
     const scanned: string[] = [];
     instance.scan((key, _value, offset) => {
-      expect(offset).toBe(namespaceKeyPrefix('auth:*').length);
+      expect(offset).toBe(namespaceKey('auth:*', '').length);
       scanned.push(key.slice(offset));
     });
     expect(scanned).toEqual(keys);
@@ -165,6 +168,7 @@ describe('Node namespace isolation', () => {
     await disk.save(namespaceKey('a:b', 'item'), entry('nested'));
     await disk.save(namespaceKey('', 'a:b:item'), entry('root'));
     await disk.save('a:legacy', entry('legacy-secret'));
+    await disk.save(`${namespaceKeyPrefix('a').replace('tricache:v3:', 'tricache:v2:')}legacy`, entry('v2-secret'));
     expect(await a.peek('b:item')).toBe('a');
     expect(await ab.peek('item')).toBe('nested');
     expect(await root.peek('a:b:item')).toBe('root');
@@ -183,7 +187,7 @@ describe('Node namespace isolation', () => {
 });
 
 describe.each(['local', 'remote'] as const)('%s snapshot namespace ownership', storage => {
-  it.each(['same', 'foreign', 'legacy', 'unbound', 'foreign-entry'] as const)('handles %s snapshots without importing another keyspace', async variant => {
+  it.each(['same', 'foreign', 'legacy', 'v2', 'unbound', 'foreign-entry', 'control-entry'] as const)('handles %s snapshots without importing another keyspace', async variant => {
     const dir = directory();
     const snapshotPath = path.join(dir, 'snapshot');
     const adapter = createMemorySnapshotAdapter();
@@ -196,11 +200,17 @@ describe.each(['local', 'remote'] as const)('%s snapshot namespace ownership', s
     else writer.writeSnapshot();
     const bytes = storage === 'remote' ? Buffer.from((await adapter.get())!) : fs.readFileSync(snapshotPath);
     const payload = codec.decode(bytes) as { version: number; namespace?: string; entries: Array<{ key: string }> };
-    expect(payload.version).toBe(2);
+    expect(payload.version).toBe(3);
     expect(payload.namespace).toBe(namespaceKeyPrefix('a'));
     if (variant === 'legacy') { payload.version = 1; delete payload.namespace; }
+    if (variant === 'v2') {
+      payload.version = 2;
+      payload.namespace = namespaceKeyPrefix('a').replace('tricache:v3:', 'tricache:v2:');
+      payload.entries[0].key = `${payload.namespace}b:item`;
+    }
     if (variant === 'unbound') delete payload.namespace;
     if (variant === 'foreign-entry') payload.entries[0].key = namespaceKey('a:b', 'item');
+    if (variant === 'control-entry') payload.entries[0].key = namespaceDomainKey('a', 'tag-version', 'catalog');
     const changed = codec.encode(payload);
     if (storage === 'remote') await adapter.put(changed);
     else fs.writeFileSync(snapshotPath, changed);

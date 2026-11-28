@@ -1,4 +1,7 @@
-const NAMESPACE_KEY_VERSION = 'tricache:v2:';
+const NAMESPACE_KEY_VERSION = 'tricache:v3:';
+
+/** Domains are fixed protocol tokens; caller-provided identifiers follow them. */
+export type CacheKeyDomain = 'data' | 'tag-set' | 'tag-version' | 'lock';
 
 /** Fixed-width UTF-16 hex preserves every JS string, including lone surrogates.
  * Hex contains no glob, path, delimiter, or Redis hash-tag metacharacters.
@@ -17,7 +20,15 @@ export function namespaceKeyPrefix(namespace: string): string {
 }
 
 export function namespaceKey(namespace: string, key: string): string {
-  return `${namespaceKeyPrefix(namespace)}${key}`;
+  return namespaceDomainKey(namespace, 'data', key);
+}
+
+export function namespaceDomainPrefix(namespace: string, domain: CacheKeyDomain): string {
+  return `${namespaceKeyPrefix(namespace)}${domain}:`;
+}
+
+export function namespaceDomainKey(namespace: string, domain: CacheKeyDomain, identifier: string): string {
+  return `${namespaceDomainPrefix(namespace, domain)}${identifier}`;
 }
 
 export function namespaceStreamKey(namespace: string, customBase?: string): string {
@@ -33,5 +44,5 @@ export function namespaceBackplaneChannel(namespace: string): string {
 }
 
 export function namespaceSingletonKey(namespace: string): string {
-  return `__tricache_v2_ns_${encodeNamespaceSegment(namespace)}__`;
+  return `__tricache_v3_ns_${encodeNamespaceSegment(namespace)}__`;
 }

@@ -125,15 +125,45 @@ export class MemoryRedis extends EventEmitter implements IRedisDriver {
   async eval(script: string, _numkeys: number, ...args: (string | number)[]): Promise<unknown> {
     this.commands.push('eval');
     const key = String(args[0]);
+    if (script.includes("redis.call('INCR',")) {
+      this.purge(key);
+      if (this.state.hashes.has(key) || this.state.sets.has(key)) throw new Error('WRONGTYPE');
+      const raw = this.state.strings.get(key) ?? '0';
+      if (!/^-?\d+$/.test(raw)) throw new Error('ERR value is not an integer or out of range');
+      const count = BigInt(raw) + 1n;
+      if (count > 9223372036854775807n || count < -9223372036854775808n) throw new Error('ERR increment or decrement would overflow');
+      this.state.strings.set(key, String(count));
+      const ttlMs = Number(args[1]);
+      if (ttlMs > 0 && !this.state.expires.has(key)) this.state.expires.set(key, Date.now() + ttlMs);
+      return Number(count);
+    }
+    if (script.includes("redis.call('SADD'")) {
+      const existed = this.exists(key);
+      // Model one atomic Redis operation; do not yield between add and max expiry.
+      const members = this.state.sets.get(key) ?? new Set<string>();
+      members.add(String(args[1]));
+      this.state.sets.set(key, members);
+      const currentDeadline = this.state.expires.get(key);
+      const deadline = Number(args[2]);
+      if (!existed || (currentDeadline !== undefined && currentDeadline < deadline)) {
+        this.state.expires.set(key, deadline);
+      }
+      return 1;
+    }
     if (script.includes("redis.call('PEXPIRE'")) {
       this.purge(key);
       const hash = this.state.hashes.get(key);
       if (hash) {
-        if (hash.t !== String(args[1])) return 0;
+        if (hash.r !== String(args[1])) return 0;
         hash.e = String(args[2]);
       } else if (!this.state.strings.has(key)) return 0;
       this.state.expires.set(key, Date.now() + Number(args[3]));
       return 1;
+    }
+    if (script.includes("redis.call('HGET',")) {
+      this.purge(key);
+      const hash = this.state.hashes.get(key);
+      return hash?.r && hash.r === String(args[1]) ? this.del(key) : 0;
     }
     if (script.includes("redis.call('TYPE'")) {
       this.purge(key);
@@ -145,15 +175,6 @@ export class MemoryRedis extends EventEmitter implements IRedisDriver {
       const current = Number(await this.get(key) ?? '0');
       const value = Math.max(current + (script.includes('current + 1') ? 1 : 0), Number(args[1]));
       await this.set(key, String(value));
-      return value;
-    }
-    if (script.includes('HGET')) {
-      const hash = await this.hgetall(key);
-      return hash.t === String(args[1]) ? this.del(key) : 0;
-    }
-    if (script.includes('INCR')) {
-      const value = await this.incr(key);
-      if (value === 1 && args[1] !== undefined) await this.expire(key, Number(args[1]));
       return value;
     }
     if (script.includes('redis.call("get"') || script.includes("redis.call('GET'")) {

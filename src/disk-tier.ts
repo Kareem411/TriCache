@@ -22,6 +22,7 @@ import { CacheCodec, defaultCodec } from './codec.js';
 import type { DiskCacheEntry, ILogger, DiskBackpressureStats } from './types.js';
 import type { CacheEncryption }        from './encryption.js';
 import { encodeNamespaceSegment } from './utils/namespace-key.js';
+import { isWriteRevision } from './utils/write-revision.js';
 import {
   compressWithHeader,
   decompressWithHeader,
@@ -266,7 +267,7 @@ const DISK_TIER_VERSION = 1;
  */
 export function resolveDefaultDiskDir(namespace?: string, logger?: ILogger): { dir: string; isShm: boolean } {
   const ns = namespace?.trim() ?? '';
-  const nsDir = `tricache-disk-v2-${encodeNamespaceSegment(ns)}`;
+  const nsDir = `tricache-disk-v3-${encodeNamespaceSegment(ns)}`;
 
   if (process.platform === 'linux') {
     const shmPath = '/dev/shm';
@@ -336,7 +337,7 @@ export class DiskTier {
   private reservedFiles = 0;
   private saveSequence = 0;
   private epoch = 0;
-  private readonly pendingSaves = new Map<string, { token: symbol; setAt: number }>();
+  private readonly pendingSaves = new Map<string, { token: symbol; setAt: number; revision?: string }>();
   private closed = false;
   private readonly invalidatedKeys = new Set<string>();
   /** Hash buckets are bounded to 256; successful creation can be reused between spills. */
@@ -518,12 +519,18 @@ export class DiskTier {
    *
    * 12 hex digits ≈ 6 bytes ≈ year 10889 max.  Padded so length is always 77 chars.
    */
-  private hashToWritePath(hash: string, expiresAt: number, setAt?: number): string {
+  private hashToWritePath(hash: string, expiresAt: number, setAt?: number, revision?: string): string {
     const expiry = Math.floor(expiresAt).toString(16).padStart(12, '0');
     if (setAt === undefined) return path.join(this.opts.dir, hash.slice(0, 2), `${hash}_${expiry}`);
     const written = Math.floor(setAt).toString(16).padStart(12, '0');
     const sequence = (++this.saveSequence).toString(16).padStart(12, '0');
-    return path.join(this.opts.dir, hash.slice(0, 2), `${hash}_${expiry}_${written}_${sequence}_${crypto.randomBytes(6).toString('hex')}`);
+    const identity = revision ? this.revisionSuffix(revision) : '';
+    return path.join(this.opts.dir, hash.slice(0, 2), `${hash}_${expiry}_${written}_${sequence}_${crypto.randomBytes(6).toString('hex')}${identity}`);
+  }
+
+  /** Fixed, path-safe suffix lets cleanup select a revision without decoding its payload. */
+  private revisionSuffix(revision: string): string {
+    return `_r${crypto.createHash('sha256').update(revision).digest('hex')}`;
   }
 
   private findFilePaths(hash: string): string[] {
@@ -649,6 +656,7 @@ export class DiskTier {
    */
   async save(key: string, entry: DiskCacheEntry): Promise<void> {
     if (this.closed || this.diskQueue.isSaturated) return;
+    if (entry.revision !== undefined && !isWriteRevision(entry.revision)) return;
     if (this.isForbidden(key)) return;
     if (entry.expiresAt <= Date.now()) return;
 
@@ -710,11 +718,11 @@ export class DiskTier {
     const hash     = this.keyToHash(key);
     const setAt = entry.setAt ?? Date.now();
     if ((this.pendingSaves.get(key)?.setAt ?? 0) > setAt) return;
-    const filePath = this.hashToWritePath(hash, entry.expiresAt, setAt);
+    const filePath = this.hashToWritePath(hash, entry.expiresAt, setAt, entry.revision);
     const tmpPath  = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     const token = Symbol(key);
     const epoch = this.epoch;
-    this.pendingSaves.set(key, { token, setAt });
+    this.pendingSaves.set(key, { token, setAt, revision: entry.revision });
     const current = () => !this.closed && this.epoch === epoch && this.pendingSaves.get(key)?.token === token;
     let started = false;
     let released = false;
@@ -888,6 +896,7 @@ export class DiskTier {
       const uncompressed = decompressWithHeader(decrypted, this.opts.compression ?? 'brotli');
       const payload = this.codec.decode(uncompressed) as DiskPayload;
       if (!payload || payload.version !== DISK_TIER_VERSION || payload.key !== key) return null;
+      if (payload.entry.revision !== undefined && !isWriteRevision(payload.entry.revision)) return null;
       if (payload.entry.expiresAt <= Date.now()) return null;
 
       const entry = payload.entry;
@@ -906,6 +915,23 @@ export class DiskTier {
   invalidate(key: string): void {
     this.pendingSaves.delete(key);
     this.invalidatedKeys.add(key);
+  }
+
+  /** Cancel and remove only the observed write; newer pending or stored spills survive. */
+  deleteIfRevision(key: string, revision: string): void {
+    if (this.closed || !isWriteRevision(revision)) return;
+    if (this.pendingSaves.get(key)?.revision === revision) this.pendingSaves.delete(key);
+    const hash = this.keyToHash(key);
+    const suffix = this.revisionSuffix(revision);
+    const files = new Set(this.findFilePaths(hash));
+    if (this._db) {
+      const row = this._stmtSelect!.get(hash) as { file_path: string } | undefined;
+      if (row?.file_path.endsWith(suffix)) {
+        files.add(row.file_path);
+        this._stmtDelete!.run(hash);
+      }
+    }
+    for (const file of files) if (file.endsWith(suffix)) this.removeFile(file);
   }
 
   /** Delete all versions; deferred cleanup must not cancel a newer save. */

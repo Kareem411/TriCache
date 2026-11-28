@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { makeSvc, NS, probe, redisUp, waitFor } from './redis-fixture.js';
-import { namespaceKey, namespaceStreamKey } from '../../src/utils/namespace-key.js';
+import { namespaceDomainKey, namespaceKey, namespaceStreamKey } from '../../src/utils/namespace-key.js';
 
 const d = redisUp ? describe : describe.skip;
 const ownedDefaultKey = namespaceKey('', `${NS}:a:b:item`);
@@ -9,6 +9,57 @@ afterEach(async () => {
 });
 
 d('LIVE Redis - collision-free namespace isolation', () => {
+  it.each(['set', 'generational'] as const)('isolates user keys from real Redis %s tag metadata', async tagStrategy => {
+    const namespace = `${NS}:domains:${tagStrategy}`;
+    const writer = makeSvc({ namespace, tagStrategy });
+    const keys = ['_tag_:catalog', 'tag_ver:catalog', 'lock:catalog', 'tag-set:catalog', 'tag-version:catalog'];
+    for (const key of keys) await writer.set(key, { user: key }, 60);
+    await writer.set('tagged', 'old', 60, undefined, { tags: ['catalog:child'] });
+    const metadataKey = namespaceDomainKey(namespace, tagStrategy === 'set' ? 'tag-set' : 'tag-version', 'catalog:child');
+    expect(await probe.type(metadataKey)).toBe(tagStrategy === 'set' ? 'set' : 'string');
+    const reader = makeSvc({ namespace, tagStrategy });
+    expect(await reader.mget(keys)).toEqual(keys.map(key => ({ user: key })));
+    expect(await makeSvc({ namespace, tagStrategy }).warmFromL2('*')).toBe(keys.length + 1);
+    await writer.clear('_tag_:');
+    expect(await probe.exists(metadataKey)).toBe(1);
+    await makeSvc({ namespace, tagStrategy }).invalidateTag('catalog:*');
+    const cold = makeSvc({ namespace, tagStrategy });
+    expect(await cold.peek('tagged')).toBeNull();
+    for (const key of keys.slice(1)) expect(await cold.peek(key)).toEqual({ user: key });
+  });
+
+  it('preserves a real distributed lock and tag generation through data clears', async () => {
+    const namespace = `${NS}:domains:lock`;
+    const owner = makeSvc({ namespace });
+    const peer = makeSvc({ namespace, tagStrategy: 'generational' });
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const work = owner.lock('catalog', async () => { entered(); await gate; });
+    await started;
+    const lockKey = namespaceDomainKey(namespace, 'lock', 'catalog');
+    const versionKey = namespaceDomainKey(namespace, 'tag-version', 'catalog');
+    const token = await probe.get(lockKey);
+    expect(token).toBeTruthy();
+    try {
+      await peer.set('lock:catalog', 'user', 60);
+      expect(await makeSvc({ namespace, tagStrategy: 'generational' }).peek('lock:catalog')).toBe('user');
+      await peer.invalidateTag('catalog');
+      await peer.clear('lock:');
+      await peer.clear();
+      expect(await probe.get(lockKey)).toBe(token);
+      expect(await probe.get(versionKey)).toBe('1');
+      await expect(peer.lock('catalog', async () => { throw new Error('unexpected entry'); },
+        { acquireTimeout: 30, retryInterval: 10 })).rejects.toThrow('Failed to acquire lock');
+    } finally {
+      release();
+      await work;
+    }
+    expect(await probe.exists(lockKey)).toBe(0);
+    expect(await peer.lock('catalog', async () => 'next')).toBe('next');
+  });
+
   it('keeps colliding legacy namespace/key tuples and the default namespace independent', async () => {
     const namespaceA = `${NS}:a`;
     const namespaceB = `${NS}:a:b`;

@@ -27,29 +27,39 @@ const cache = CacheService.create({
 ### Topology Discovery & Slot Routing
 * **Auto-Discovery**: You only need to supply an initial subset of cluster nodes. TriCache queries `CLUSTER SLOTS` on startup and dynamically maps the complete cluster topology.
 * **Automatic Redirect Handling**: Handles `MOVED` and `ASK` redirects transparently during live slot migrations and cluster rebalancing with zero dropped commands.
-* **Hash Tag Scoping**: The default stream key uses an encoded namespace hash tag (`tricache:v2:stream:{ns-<namespace-hex>}:default`). Ordinary data/tag keys can span slots; batch operations group commands by owning master and avoid cross-slot transactions.
+* **Hash Tag Scoping**: The default stream key uses an encoded namespace hash tag (`tricache:v3:stream:{ns-<namespace-hex>}:default`). Ordinary data/tag keys can span slots; batch operations group commands by owning master and avoid cross-slot transactions.
 
 ### Namespace keyspace upgrades
 
-The v2 **keyspace format** replaces the ambiguous raw/colon-prefixed format used through TriCache 1.0.3. It applies to Node and Edge, including the empty/default namespace. Logical API keys stay the same. Stored data keys use `tricache:v2:<namespace-hex>:<logical-key>`, where the trimmed namespace is encoded as four lowercase hex digits per UTF-16 code unit. For example, namespace `a` with key `b:item` is distinct from namespace `a:b` with key `item`. Namespace delimiters, glob characters, path separators, and lone surrogates cannot escape their segment.
+The v3 **keyspace format** replaces the ambiguous raw/colon-prefixed format used through TriCache 1.0.3 and the unreleased untyped v2 format. It applies to Node and Edge, including the empty/default namespace. Logical API keys stay the same. Stored data keys use `tricache:v3:<namespace-hex>:data:<logical-key>`, where the trimmed namespace is encoded as four lowercase hex digits per UTF-16 code unit. For example, namespace `a` with key `b:item` is distinct from namespace `a:b` with key `item`. Namespace delimiters, glob characters, path separators, and lone surrogates cannot escape their segment.
 
 These tuples all produced the legacy key `a:b:item`, but now have distinct identities:
 
 | Namespace | Logical key | Stored data key |
 |:---|:---|:---|
-| `a` | `b:item` | `tricache:v2:0061:b:item` |
-| `a:b` | `item` | `tricache:v2:0061003a0062:item` |
-| `''` (default) | `a:b:item` | `tricache:v2::a:b:item` |
+| `a` | `b:item` | `tricache:v3:0061:data:b:item` |
+| `a:b` | `item` | `tricache:v3:0061003a0062:data:item` |
+| `''` (default) | `a:b:item` | `tricache:v3::data:a:b:item` |
+
+Internal domains follow the same namespace segment: `tag-set:<tag>`, `tag-version:<tag>`, and `lock:<resource>`. Arbitrary user keys always follow `data:`, so even a user key containing a complete internal address cannot address metadata. Counters retain their public key identity in the data domain. Data scans, wildcard deletes, and full clears affect data only; they preserve active locks, tag discovery sets, and monotonic tag generations. Snapshot entries must also belong to the data domain.
+
+Node writes use an opaque per-write revision. Generational Redis hashes carry it in `r`, alongside the wall-clock timestamp `t`; L1, disk spills, and snapshots preserve the same identity. Stale cleanup compares the captured revision, including cancellation of queued spills, so a newer write made in the same millisecond survives. Conditional hash TTL updates also compare revisions. Revisions identify writes; they are not ordered fencing tokens or replay protection.
+
+This revision protocol is part of the unreleased v3 format. Drain **all earlier v3 writers and cleanup work** before sharing their storage with revision-based writers, or use separate storage for the new fleet. Adding `r` does not make an older script that compares only `t` safe. If testing earlier v3 builds, start with a fresh deployment-owned namespace or reset its data after draining those processes. New cleanup never falls back to timestamps: stale hashes without a usable revision are rejected on reads and left for expiry or replacement.
+
+Set-tagged values also use the Node hash envelope on built-in and hash-capable custom Redis drivers, preserving tags and hard expiry through cold reads and touches. Untagged set-strategy values remain strings. Earlier v3 strings do not contain recoverable tag metadata; rebuild tagged entries from the origin or start with a fresh namespace after draining earlier processes. A set-tag registry now receives an atomic maximum expiry based on members' hard deadlines plus one hour of cleanup grace, including extended retention. Existing persistent registries remain persistent; their unknown member lifetimes cannot safely be inferred from a new short-lived write.
+
+Node and Edge use different value envelopes and Redis types. Configure disjoint namespaces for the two runtimes even though they share the addressing utility. Custom Edge adapters receive the complete `tag-version:` storage address in tag methods; use that key unchanged and return batch versions under the exact supplied keys.
 
 Redis data, tag metadata, counters, locks, invalidation channels/streams, Edge remote keys, singleton identity, and default disk/snapshot paths all move together. A custom `backplaneStreamKey` is now a logical base encoded into a namespace-specific stream name rather than a literal Redis key. Update external stream readers, publishers, monitoring, and cleanup scripts accordingly.
 
-There is **no fallback or automatic migration** for legacy keys or snapshots: an ambiguous entry cannot safely be attributed to a namespace. All tiers start cold after upgrade. Counters reset and distributed locks use new identities. Old cache data is not automatically purged; allow it to expire or remove it using deployment-owned cleanup.
+There is **no fallback or automatic migration** for earlier keys or snapshots, including v2. All tiers start cold after upgrade. Counters reset and distributed locks use new identities. Old cache data is not automatically purged; allow it to expire or remove it using deployment-owned cleanup.
 
 For rollout:
 
-1. Drain legacy processes and upgrade all Node/Edge writers, invalidators, and relay consumers together before resuming traffic. For a rolling deployment, use separate storage (a different Redis database/deployment and separate Edge storage bindings) for the new fleet. Legacy default-namespace keys can contain arbitrary text, including the v2 marker, so the marker alone does not make a mixed deployment safe. Old and new lock holders also cannot coordinate with each other.
+1. Drain earlier processes and upgrade all Node/Edge writers, invalidators, and relay consumers together before resuming traffic. For a rolling deployment, use separate storage (a different Redis database/deployment and separate Edge storage bindings) for the new fleet. Legacy default-namespace keys can contain arbitrary text, including the v3 marker, so the marker alone does not make a mixed deployment safe. Old and new lock holders also cannot coordinate with each other.
 2. Budget for increased origin traffic during the cold start; repopulate from authoritative data. Do not bulk-copy or rekey ambiguous legacy entries.
-3. Keep explicit disk directories, snapshot paths, and remote snapshot objects separate per namespace and deployment. Default local paths are versioned automatically. New snapshots carry version `2` and the encoded identity of the trimmed namespace; Node also validates stored entry prefixes. Foreign, unbound, and legacy snapshots are rejected, so shared snapshot objects cannot warm another namespace.
+3. Keep explicit disk directories, snapshot paths, and remote snapshot objects separate per namespace and deployment. Default local paths are versioned automatically. New snapshots carry version `3` and the encoded identity of the trimmed namespace; Node also validates the data domain of every stored entry. Foreign, unbound, and earlier snapshots are rejected, so shared snapshot objects cannot warm another namespace.
 
 ---
 

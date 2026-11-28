@@ -125,6 +125,8 @@ export interface SmartCacheEntry {
    * Optional for backward compatibility with snapshots written by older versions.
    */
   setAt?: number;
+  /** Opaque identity of this write, preserved across tiers and snapshots. */
+  revision?: string;
   /** Active tag versions at write time (used when tagStrategy === 'generational') */
   tagVersions?: Record<string, number>;
   /** Set-based tags and dependency patterns preserved through disk/snapshot promotion. */
@@ -151,6 +153,7 @@ export interface CacheHit {
   tagVersions?: Record<string, number>;
   /** Timestamp (ms) when this entry was written into memory */
   setAt?: number;
+  revision?: string;
   tags?: string[];
   dependsOn?: string[];
 }
@@ -172,6 +175,7 @@ export interface DiskCacheEntry {
   tagVersions?: Record<string, number>;
   /** Original write time and TTL, preserved on spill and promotion. */
   setAt?: number;
+  revision?: string;
   ttlMs?: number;
   delta?: number;
   tags?: string[];
@@ -606,7 +610,7 @@ export interface CacheOptions {
   // ── Snapshot ────────────────────────────────────────────────────────────
   /**
    * Path where the cold-start snapshot is written on SIGTERM/SIGINT and loaded
-   * on startup. Default: os.tmpdir()/tricache-snapshot-v2-<namespace-hex>.msgpack
+   * on startup. Default: os.tmpdir()/tricache-snapshot-v3-<namespace-hex>.msgpack
    */
   snapshotPath?: string;
   /**
@@ -624,11 +628,12 @@ export interface CacheOptions {
    * across L1, disk, Redis, invalidation, and snapshots. The identifier is trimmed.
    * Consumers continue to use logical keys such as `get('user:1')`.
    *
-   * The v2 key format is not compatible with legacy raw/colon-prefixed keys and
-   * does not read them as a fallback. Upgrades start cold; coordinate all writers
-   * onto v2 or isolate the Redis keyspace during rollout.
+   * The v3 format separates data, tag sets, tag versions, and locks. It does not
+   * read earlier raw/colon-prefixed or v2 entries as a fallback. Upgrades start
+   * cold; coordinate all writers onto v3 or isolate storage during rollout.
    *
-   * Default: `''` (the default namespace, also stored under the v2 format).
+   * Use separate Node and Edge namespaces: their value formats are not interoperable.
+   * Default: `''` (the default namespace, also stored under the v3 format).
    */
   namespace?: string;
 
@@ -1131,7 +1136,11 @@ export interface WrapOptions {
   priority?: CachePriority;
   /** Semantic tags for invalidation. */
   tags?: string[];
-  /** Dependency cascade patterns (e.g. `['user:*']`). */
+  /**
+   * Logical source-key patterns (e.g. `['user:*']`) for transitive exact-key
+   * invalidation. Discovery uses process-local entry metadata and active writers;
+   * it is not a shared fleet-wide dependency index.
+   */
   dependsOn?: string[];
   /** 0–1 fraction of TTL elapsed at which a proactive background refresh is scheduled. */
   refreshAhead?: number;
@@ -1238,6 +1247,7 @@ export interface IRedisDriver {
   scan?(cursor: string, ...args: (string | number)[]): Promise<[string, string[]]>;
   scanStream?(options?: { match?: string; count?: number }): any;
   hset?(key: string, value: Record<string, string>): Promise<unknown>;
+  /** Enables tagged hash envelopes, preserving tags/deadlines on cold reads and touch(). */
   hgetall?(key: string): Promise<Record<string, string>>;
   publish?(channel: string, message: string): Promise<number>;
   subscribe?(...channels: string[]): Promise<unknown>;
