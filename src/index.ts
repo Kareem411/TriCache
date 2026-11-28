@@ -50,6 +50,8 @@ export {
   type RemoteSnapshotOptions,
   type HttpSnapshotAdapterOptions,
   type SigV4SnapshotAdapterOptions,
+  type SnapshotTransferOptions,
+  type SnapshotRequestOptions,
 } from './remote-snapshot';
 export {
   createHttpMeshRelay,
@@ -155,3 +157,4 @@ export {
   type IIpcCacheProvider,
 } from './ipc-telemetry';
 
+export { CacheCapacityError } from './utils/work-limits.js';

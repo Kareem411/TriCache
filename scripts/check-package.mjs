@@ -51,9 +51,13 @@ try {
       const warm = new CacheService(options), cold = new CacheService(options);
       try {
         assert.ok(warm._workerPool?.isAvailable, 'Compiled encryption worker unavailable');
-        await warm.set('worker:smoke', { payload: 'x'.repeat(140000) }, 60);
-        assert.ok(data.get('worker:smoke').startsWith('enc:v1:'));
-        assert.equal((await cold.get('worker:smoke', async () => { throw new Error('Unexpected origin fetch'); })).payload.length, 140000);
+        await warm.set('worker:smoke', { payload: 'x'.repeat(140000), id: 1n << 100n, created: new Date(0), values: new Map([[7n, 'value']]) }, 60);
+        assert.ok(data.get(warm.nk('worker:smoke')).startsWith('enc:v2:'));
+        const restored = await cold.get('worker:smoke', async () => { throw new Error('Unexpected origin fetch'); });
+        assert.equal(restored.payload.length, 140000);
+        assert.equal(restored.id, 1n << 100n);
+        assert.ok(restored.created instanceof Date);
+        assert.deepEqual(restored.values, new Map([[7n, 'value']]));
       } finally { await warm.destroy(); await cold.destroy(); }
     }
   `;

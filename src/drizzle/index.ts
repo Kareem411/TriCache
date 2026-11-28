@@ -13,6 +13,7 @@
 import type { CacheService } from '../cache-service.js';
 import type { WrapOptions } from '../types.js';
 import crypto from 'crypto';
+import { deterministicStringify } from '../utils/query-key.js';
 
 export interface DrizzleCacheOptions extends WrapOptions {
   /** TriCache instance to use. If omitted, uses process-level singleton `CacheService.create()`. */
@@ -31,7 +32,7 @@ export interface DrizzleExecutableQuery<T> {
  * Generate a deterministic SHA-256 hash key for a Drizzle query based on its compiled SQL and parameters.
  */
 export function generateDrizzleCacheKey(sqlInfo: { sql: string; params: unknown[] }): string {
-  const normalized = JSON.stringify(sqlInfo);
+  const normalized = deterministicStringify({ sql: sqlInfo.sql, params: sqlInfo.params });
   const hash = crypto.createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 32);
   return `drizzle:${hash}`;
 }

@@ -5,6 +5,7 @@ import { rmSync } from 'node:fs';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { Cluster as RedisCluster, Redis as RedisClient } from 'ioredis';
 import { CacheService } from '../src/cache-service';
+import { namespaceDomainKey, namespaceKey } from '../src/utils/namespace-key';
 import { EdgeCacheService } from '../src/edge/cache';
 
 function tempDir() {
@@ -55,8 +56,8 @@ describe('Memory Leak, OOM, and Connection Hardening', () => {
 
     // Exact delete removes key from both tagIndex and dependencyIndex (and prunes empty sets)
     await cache.delete('a:1');
-    expect(internals.tagIndex.get('_tag_:tag-a')?.has('a:1')).toBe(false);
-    expect(internals.dependencyIndex.get('src:*')?.has('a:1')).toBe(false);
+    expect(internals.tagIndex.get(namespaceDomainKey('', 'tag-set', 'tag-a'))?.has(namespaceKey('', 'a:1'))).toBe(false);
+    expect(internals.dependencyIndex.get(namespaceKey('', 'src:*'))?.has(namespaceKey('', 'a:1'))).toBe(false);
 
     // Wildcard delete removes matching keys and prunes empty tag sets
     await cache.delete('a:*');
@@ -104,13 +105,13 @@ describe('Memory Leak, OOM, and Connection Hardening', () => {
     await new Promise(r => setTimeout(r, 30));
 
     // Before TTL sweep, short-tag stays indexed for disk-spill invalidation
-    expect(internals.tagIndex.has('_tag_:keep-tag')).toBe(true);
+    expect(internals.tagIndex.has(namespaceDomainKey('', 'tag-set', 'keep-tag'))).toBe(true);
 
     // After TTL elapses, metadata sweep cleans expired spilled tags
     await new Promise(r => setTimeout(r, 25));
     internals._sweepExpiredMetadata();
-    expect(internals.keyTags.has('disk:short')).toBe(false);
-    expect(internals.tagIndex.has('_tag_:short-tag')).toBe(false);
+    expect(internals.keyTags.has(namespaceKey('', 'disk:short'))).toBe(false);
+    expect(internals.tagIndex.has(namespaceDomainKey('', 'tag-set', 'short-tag'))).toBe(false);
   });
 
   it('sweeps expired _l1Counters and resets matching prefixes on clear(prefix)', async () => {
@@ -131,12 +132,12 @@ describe('Memory Leak, OOM, and Connection Hardening', () => {
 
     await new Promise(r => setTimeout(r, 35));
     internals._sweepExpiredMetadata();
-    expect(internals._l1Counters.has('rl:exp')).toBe(false);
+    expect(internals._l1Counters.has(namespaceKey('', 'rl:exp'))).toBe(false);
     expect(internals._l1Counters.size).toBe(2);
 
     await cache.clear('rl:');
-    expect(internals._l1Counters.has('rl:keep')).toBe(false);
-    expect(internals._l1Counters.has('other:keep')).toBe(true);
+    expect(internals._l1Counters.has(namespaceKey('', 'rl:keep'))).toBe(false);
+    expect(internals._l1Counters.has(namespaceKey('', 'other:keep'))).toBe(true);
   });
 
   it('bounds EdgeCacheService.tagVersionCache to 10,000 entries', async () => {

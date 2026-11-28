@@ -7,9 +7,16 @@ export interface CacheableOptions {
    * Example: (id: string) => `user:${id}`
    */
   key?: string | ((...args: any[]) => string);
-  /** TTL in seconds (or milliseconds if specified / detected). Default: 300 s. */
+  /**
+   * TTL value. Unit is controlled by `ttlUnit` and defaults to seconds.
+   * Default: 300 s.
+   */
   ttl?: number;
-  /** Explicit time unit for the ttl option. Default: 'seconds'. */
+  /**
+   * Explicit time unit for `ttl`. Default: `'seconds'`.
+   * There is no implicit unit detection: `ttl: 5000` is 5,000 seconds unless
+   * `ttlUnit: 'milliseconds'` is set.
+   */
   ttlUnit?: 'seconds' | 'milliseconds';
   /** Stale-While-Revalidate grace period in seconds. */
   swr?: number;
@@ -79,10 +86,8 @@ export function Cacheable(options: CacheableOptions = {}): MethodDecorator {
 
       let ttlSeconds = options.ttl ?? 300;
       const rawTtl = options.ttl;
-      if (typeof rawTtl === 'number') {
-        if (options.ttlUnit === 'milliseconds' || (rawTtl >= 1000 && rawTtl % 1000 === 0 && options.ttlUnit !== 'seconds')) {
-          ttlSeconds = rawTtl / 1000;
-        }
+      if (typeof rawTtl === 'number' && options.ttlUnit === 'milliseconds') {
+        ttlSeconds = rawTtl / 1000;
       }
 
       const tags = typeof options.tags === 'function' ? options.tags(...args) : options.tags;

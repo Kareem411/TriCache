@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CacheService } from '../src/cache-service';
+import { namespaceKey } from '../src/utils/namespace-key';
 import { DiskTier } from '../src/disk-tier';
 import { CacheCodec } from '../src/codec';
 import { makeTestTempDir } from './helpers/temp-dir';
@@ -57,7 +58,7 @@ it('snapshot flush includes a deferred L1 eviction before reporting completion',
   expect(await cache.flushSnapshotOnShutdown()).toBe(true);
   const disk = (cache as unknown as { disk: DiskTier }).disk;
   expect(disk.backpressure.getStats()).toMatchObject({ activeWrites: 0, pendingWrites: 0 });
-  expect(disk.load('first')).not.toBeNull();
+  expect(disk.load(namespaceKey('', 'first'))).not.toBeNull();
   expect(fs.existsSync(path.join(dir, 'snapshot'))).toBe(true);
 });
 

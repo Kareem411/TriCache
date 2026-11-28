@@ -120,19 +120,18 @@ export class UpstashRedisAdapter implements IEdgeRemoteStorage {
   }
 
   async incrementTagVersion(tag: string): Promise<number> {
-    const res = await this._executeCommand<number>(['INCR', `tag_ver:${tag}`]);
+    const res = await this._executeCommand<number>(['INCR', tag]);
     return typeof res === 'number' ? res : 1;
   }
 
   async getTagVersion(tag: string): Promise<number> {
-    const res = await this._executeCommand<string | null>(['GET', `tag_ver:${tag}`]);
+    const res = await this._executeCommand<string | null>(['GET', tag]);
     return res ? parseInt(res, 10) || 1 : 1;
   }
 
   async batchGetTagVersions(tags: string[]): Promise<Record<string, number>> {
     if (tags.length === 0) return {};
-    const keys = tags.map(t => `tag_ver:${t}`);
-    const res = await this.mget(keys);
+    const res = await this.mget(tags);
     const result: Record<string, number> = {};
     for (let i = 0; i < tags.length; i++) {
       const raw = res[i];

@@ -93,6 +93,10 @@ const decryptedBuffer = await EnvelopeEncryption.decrypt(encryptedBuffer, {
 
 ## Cache privacy and diagnostics
 
+New Node Redis values encrypted with AES-256-GCM or AES-128-GCM authenticate their complete storage key and record type as additional authenticated data. Hash records also bind their write timestamp, revision, tag generations, hard/soft deadlines, tags, and dependencies. Moving a new ciphertext to another key or namespace, or altering those fields, causes a cache miss. Touching an encrypted hash re-encrypts its payload and updates the bound deadline atomically after comparing the write revision. Compression and worker paths use the same context.
+
+Context-bound strings use `enc:v2:`/`a128:v2:`; compressed encrypted payloads contain `TRIC2ENC`/`TRIC2128`. Previous-key reads retain this binding. Legacy v1 entries remain readable and do not gain context authentication retroactively. Drain or isolate earlier writers before using the new format. CTR and XOR remain unauthenticated; key binding does not add integrity to those modes. This does not prevent replay of a complete valid record at its original key, authenticate every snapshot envelope field, or provide a distributed freshness guarantee.
+
 HTTP response caching is shared unless an identity-aware key explicitly partitions it. Credentials bypass caching by default; `Set-Cookie`, private directives, partial responses, and unkeyed `Vary` fields prohibit storage. Do not place plaintext secrets in custom keys, tags, or log fields.
 
 `cache.options` is a sanitized diagnostic view, not reusable live configuration. Credential fields and opaque adapters are not exposed. Retain original configuration when constructing another instance.

@@ -125,6 +125,8 @@ export interface SmartCacheEntry {
    * Optional for backward compatibility with snapshots written by older versions.
    */
   setAt?: number;
+  /** Opaque identity of this write, preserved across tiers and snapshots. */
+  revision?: string;
   /** Active tag versions at write time (used when tagStrategy === 'generational') */
   tagVersions?: Record<string, number>;
   /** Set-based tags and dependency patterns preserved through disk/snapshot promotion. */
@@ -151,6 +153,7 @@ export interface CacheHit {
   tagVersions?: Record<string, number>;
   /** Timestamp (ms) when this entry was written into memory */
   setAt?: number;
+  revision?: string;
   tags?: string[];
   dependsOn?: string[];
 }
@@ -172,6 +175,7 @@ export interface DiskCacheEntry {
   tagVersions?: Record<string, number>;
   /** Original write time and TTL, preserved on spill and promotion. */
   setAt?: number;
+  revision?: string;
   ttlMs?: number;
   delta?: number;
   tags?: string[];
@@ -371,6 +375,14 @@ export type CachePresetType = 'nextjs' | 'microservice' | 'serverless' | 'enterp
  * All fields are optional — sensible defaults are used when omitted.
  */
 export interface CacheOptions {
+  /** Maximum concurrent origin invocations (batch calls reserve one slot per owned key). Default: 1024. Saturated misses reject; no queue. */
+  maxConcurrentFetches?: number;
+  /** Maximum concurrent background refreshes, also subject to maxConcurrentFetches. Default: 64. */
+  maxBackgroundRefreshes?: number;
+  /** Maximum unique stored/pending dependency edges per instance. Default: 100000. */
+  maxDependencyEdges?: number;
+  /** Maximum outstanding serialization tasks, including pools draining during rotation. Default: 256. */
+  workerMaxPendingTasks?: number;
   /**
    * Plug in your own logger (pino, winston, bunyan, …).
    * Defaults to a minimal console logger that only prints warn/error.
@@ -571,7 +583,7 @@ export interface CacheOptions {
 
   // ── Serialization & Codec (msgpackr) ────────────────────────────────────
   /**
-   * Whether to call `.toJSON()` when serializing objects into binary cache buffers.
+   * Whether to call `.toJSON()` when serializing objects for packed buffers and Redis.
    * - `true` (default): Honors `.toJSON()`, matching standard JSON serialization conventions.
    * - `false`: Preserves the object's own internal properties (msgpackr 2.1.0+ durable state feature),
    *   avoiding accidental API response projections on cached domain entities.
@@ -606,7 +618,7 @@ export interface CacheOptions {
   // ── Snapshot ────────────────────────────────────────────────────────────
   /**
    * Path where the cold-start snapshot is written on SIGTERM/SIGINT and loaded
-   * on startup. Default: os.tmpdir()/tricache-snapshot.msgpack
+   * on startup. Default: os.tmpdir()/tricache-snapshot-v3-<namespace-hex>.msgpack
    */
   snapshotPath?: string;
   /**
@@ -620,24 +632,16 @@ export interface CacheOptions {
   remoteSnapshot?: RemoteSnapshotOptions;
 
   /**
-   * Optional namespace prefix for all cache keys.
+   * Namespace identifier used to derive collision-free, versioned storage keys
+   * across L1, disk, Redis, invalidation, and snapshots. The identifier is trimmed.
+   * Consumers continue to use logical keys such as `get('user:1')`.
    *
-   * When set, every key is transparently stored as `${namespace}:${key}` in
-   * L1, L1.5 (disk), and L2 (Redis). This enables:
-   *  - **Multi-tenant isolation**: `CacheService.create({ namespace: 'org_abc' })`
-   *    — tenants sharing the same Redis instance or disk dir are fully isolated.
-   *  - **Environment separation**: `CacheService.create({ namespace: 'staging' })`
-   *  - **Service-level scoping**: microservices sharing one Redis without key collisions.
+   * The v3 format separates data, tag sets, tag versions, and locks. It does not
+   * read earlier raw/colon-prefixed or v2 entries as a fallback. Upgrades start
+   * cold; coordinate all writers onto v3 or isolate storage during rollout.
    *
-   * Consumers never see the prefix — `get('user:1')` behaves identically
-   * whether namespaced or not. Glob deletes (`delete('user:*')`) automatically
-   * scope to the namespace.
-   *
-   * The process-level singleton, disk cache directory, and cold-start snapshot
-   * path are all scoped per namespace, so two `CacheService.create()` calls
-   * with different namespaces return completely independent instances.
-   *
-   * Default: `''` (no prefix)
+   * Use separate Node and Edge namespaces: their value formats are not interoperable.
+   * Default: `''` (the default namespace, also stored under the v3 format).
    */
   namespace?: string;
 
@@ -923,12 +927,11 @@ export interface CacheOptions {
 
   // ── Worker-thread serialization offload ────────────────────────────────────
   /**
-   * When `true`, tricache spawns a pool of worker threads and offloads AES-GCM
-   * encryption and decryption for large payloads to those threads, keeping the
-   * V8 main event loop free for concurrent HTTP requests.
+   * When `true`, tricache spawns a pool of worker threads and offloads
+   * compression and encryption/decryption of large Redis payloads.
    *
-   * Only takes effect when `encryptionKey` is set — plaintext payloads are never
-   * serialized off-thread because `JSON.stringify/parse` is already fast.
+   * MessagePack encode/decode remains on the calling thread. Compression can
+   * run in workers even without encryption; custom compressors run locally.
    *
    * Default: `false`. Enable in long-running servers that write multi-megabyte
    * encrypted payloads and observe event-loop latency spikes.
@@ -1104,8 +1107,8 @@ export interface CacheOptions {
   backplaneStreamBlockMs?: number;
 
   /**
-   * Custom Redis Stream key name.
-   * Default: `tricache:stream:{<namespace>}` (hash-tagged for Redis Cluster single-slot routing).
+   * Custom Redis Stream key base. TriCache adds a namespace-specific suffix so
+   * streams remain isolated. The default is hash-tagged for Redis Cluster routing.
    */
   backplaneStreamKey?: string;
 
@@ -1140,7 +1143,11 @@ export interface WrapOptions {
   priority?: CachePriority;
   /** Semantic tags for invalidation. */
   tags?: string[];
-  /** Dependency cascade patterns (e.g. `['user:*']`). */
+  /**
+   * Logical source-key patterns (e.g. `['user:*']`) for transitive exact-key
+   * invalidation. Discovery uses process-local entry metadata and active writers;
+   * it is not a shared fleet-wide dependency index.
+   */
   dependsOn?: string[];
   /** 0–1 fraction of TTL elapsed at which a proactive background refresh is scheduled. */
   refreshAhead?: number;
@@ -1247,6 +1254,7 @@ export interface IRedisDriver {
   scan?(cursor: string, ...args: (string | number)[]): Promise<[string, string[]]>;
   scanStream?(options?: { match?: string; count?: number }): any;
   hset?(key: string, value: Record<string, string>): Promise<unknown>;
+  /** Enables tagged hash envelopes, preserving tags/deadlines on cold reads and touch(). */
   hgetall?(key: string): Promise<Record<string, string>>;
   publish?(channel: string, message: string): Promise<number>;
   subscribe?(...channels: string[]): Promise<unknown>;

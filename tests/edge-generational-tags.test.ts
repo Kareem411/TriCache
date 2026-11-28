@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { namespaceDomainKey } from '../src/utils/namespace-key';
 import { EdgeCacheService, CloudflareKVAdapter, CloudflareDOStorageAdapter } from '../src/edge';
 import type { IEdgeRemoteStorage, CloudflareKVNamespace, CloudflareDOStorage } from '../src/edge';
 
@@ -12,18 +13,20 @@ describe('Edge Generational Tag Synchronization (Phase 3 & Guardrail 3)', () => 
     };
 
     const adapter = new CloudflareKVAdapter(mockKv);
-
-    const v1 = await adapter.incrementTagVersion('users');
+    const key = namespaceDomainKey('edge', 'tag-version', 'users');
+    const v1 = await adapter.incrementTagVersion(key);
     expect(v1).toBeGreaterThanOrEqual(1);
 
-    const v2 = await adapter.incrementTagVersion('users');
+    const v2 = await adapter.incrementTagVersion(key);
     expect(v2).toBeGreaterThan(v1);
 
-    const storedVer = await adapter.getTagVersion('users');
+    const storedVer = await adapter.getTagVersion(key);
     expect(storedVer).toBe(v2);
+    expect([...store.keys()]).toEqual([key]);
+    expect(await adapter.batchGetTagVersions([key])).toEqual({ [key]: v2 });
   });
 
-  it('CloudflareDOStorageAdapter performs transactional tag increments', async () => {
+  it('CloudflareDOStorageAdapter preserves supplied tag addresses for increment and reads', async () => {
     const map = new Map<string, unknown>();
     const mockDo = {
       get: vi.fn(async (keys: string | string[]) => {
@@ -51,14 +54,17 @@ describe('Edge Generational Tag Synchronization (Phase 3 & Guardrail 3)', () => 
     } as unknown as CloudflareDOStorage;
 
     const adapter = new CloudflareDOStorageAdapter(mockDo);
-    const ver1 = await adapter.incrementTagVersion('catalog');
+    const key = namespaceDomainKey('edge', 'tag-version', 'catalog');
+    const ver1 = await adapter.incrementTagVersion(key);
     expect(ver1).toBe(1);
 
-    const ver2 = await adapter.incrementTagVersion('catalog');
+    const ver2 = await adapter.incrementTagVersion(key);
     expect(ver2).toBe(2);
 
-    const current = await adapter.getTagVersion('catalog');
+    const current = await adapter.getTagVersion(key);
     expect(current).toBe(2);
+    expect([...map.keys()]).toEqual([key]);
+    expect(await adapter.batchGetTagVersions([key])).toEqual({ [key]: 2 });
   });
 
   it('synchronizes generational tag invalidation across edge isolates without cross-isolate desync', async () => {
@@ -119,7 +125,7 @@ describe('Edge Generational Tag Synchronization (Phase 3 & Guardrail 3)', () => 
     await isolateSanJose.invalidateTag('finance');
 
     // Remote tag version is now incremented
-    expect(tagVersions.get('finance')).toBe(2);
+    expect(tagVersions.get(namespaceDomainKey('', 'tag-version', 'finance'))).toBe(2);
 
     // 5. Wait for the 800ms in-isolate micro-TTL to elapse
     await new Promise(r => setTimeout(r, 850));

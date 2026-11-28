@@ -14,6 +14,7 @@ import { WebCryptoEncryption } from './crypto';
 import { WasmBloomFilter } from '../wasm/bloom-filter-wasm';
 import { Murmur3BloomFilter } from './utils/murmur3';
 import { isWildcardTag, matchesTagPattern, isChildTag } from '../utils/tag-matcher';
+import { namespaceDomainPrefix, namespaceKeyPrefix } from '../utils/namespace-key';
 
 interface EdgeL1Entry<T = unknown> {
   value: T;
@@ -44,6 +45,9 @@ export class EdgeCacheService {
   private readonly maxBytes: number;
   private readonly defaultTtl: number;
   private readonly namespace: string;
+  private readonly namespacePrefix: string;
+  private readonly dataPrefix: string;
+  private readonly tagVersionPrefix: string;
   private readonly remoteStorage: IEdgeRemoteStorage | null;
   private readonly enc: WebCryptoEncryption;
   private readonly tracer: ICacheTracer | null;
@@ -73,6 +77,9 @@ export class EdgeCacheService {
     this.maxBytes = options?.maxBytes ?? 32 * 1024 * 1024; // 32 MB
     this.defaultTtl = options?.defaultTtlSeconds ?? 300;
     this.namespace = options?.namespace?.trim() ?? '';
+    this.namespacePrefix = namespaceKeyPrefix(this.namespace);
+    this.dataPrefix = namespaceDomainPrefix(this.namespace, 'data');
+    this.tagVersionPrefix = namespaceDomainPrefix(this.namespace, 'tag-version');
     this.remoteStorage = options?.remoteStorage ?? null;
     this.tracer = options?.tracer ?? null;
     this.enc = new WebCryptoEncryption(options?.encryption);
@@ -101,7 +108,11 @@ export class EdgeCacheService {
   }
 
   private nk(key: string): string {
-    return this.namespace ? `${this.namespace}:${key}` : key;
+    return `${this.dataPrefix}${key}`;
+  }
+
+  private tagVersionKey(tag: string): string {
+    return `${this.tagVersionPrefix}${tag}`;
   }
 
   private _estimateBytes(key: string, serialized: string): number {
@@ -231,9 +242,9 @@ export class EdgeCacheService {
     if (this.remoteStorage) {
       try {
         if (typeof this.remoteStorage.getTagVersion === 'function') {
-          version = await this.remoteStorage.getTagVersion(this.nk(tag));
+          version = await this.remoteStorage.getTagVersion(this.tagVersionKey(tag));
         } else {
-          const raw = await this.remoteStorage.get(this.nk(`tag_ver:${tag}`));
+          const raw = await this.remoteStorage.get(this.tagVersionKey(tag));
           version = raw ? parseInt(raw, 10) || 1 : 1;
         }
       } catch {
@@ -263,11 +274,11 @@ export class EdgeCacheService {
     if (missingTags.length > 0 && this.remoteStorage) {
       try {
         if (typeof this.remoteStorage.batchGetTagVersions === 'function') {
-          const nsTags = missingTags.map(t => this.nk(t));
+          const nsTags = missingTags.map(t => this.tagVersionKey(t));
           const remoteVersions = await this.remoteStorage.batchGetTagVersions(nsTags);
           for (let i = 0; i < missingTags.length; i++) {
             const t = missingTags[i];
-            const v = remoteVersions[this.nk(t)] ?? remoteVersions[t] ?? 1;
+            const v = remoteVersions[this.tagVersionKey(t)] ?? 1;
             result[t] = Math.max(this.tagVersionCache.get(t)?.version ?? 0, v);
             this._setTagVersionCache(t, v, now + this.tagVersionTtlMs);
           }
@@ -555,11 +566,11 @@ export class EdgeCacheService {
     if (this.remoteStorage) {
       try {
         if (typeof this.remoteStorage.incrementTagVersion === 'function') {
-          newVer = await this.remoteStorage.incrementTagVersion(this.nk(tag));
-          if (newVer <= previous) newVer = await this.remoteStorage.incrementTagVersion(this.nk(tag));
+          newVer = await this.remoteStorage.incrementTagVersion(this.tagVersionKey(tag));
+          if (newVer <= previous) newVer = await this.remoteStorage.incrementTagVersion(this.tagVersionKey(tag));
           newVer = Math.max(previous + 1, newVer);
         } else {
-          const key = this.nk(`tag_ver:${tag}`);
+          const key = this.tagVersionKey(tag);
           const current = await this._getTagVersion(tag);
           newVer = Math.max(current + 1, Date.now());
           await this.remoteStorage.set(key, String(newVer));
@@ -644,7 +655,7 @@ export class EdgeCacheService {
         this.bloomFilter.reset();
       }
       if (this.remoteStorage) {
-        await this.remoteStorage.clear?.(this.namespace ? this.namespace + ':' : undefined);
+        await this.remoteStorage.clear?.(this.dataPrefix);
       }
       this._setTagVersionCache(NAMESPACE_TAG, previousNamespace, Date.now() + this.tagVersionTtlMs);
       await this._invalidateConcreteTag(NAMESPACE_TAG);
@@ -720,9 +731,8 @@ export class EdgeCacheService {
 
     for (const [nsKey, entry] of this.l1.entries()) {
       if (entry.expiresAt > now || entry.staleUntil > now) {
-        const cleanKey = this.namespace && nsKey.startsWith(this.namespace + ':')
-          ? nsKey.slice(this.namespace.length + 1)
-          : nsKey;
+        if (!nsKey.startsWith(this.dataPrefix)) continue;
+        const cleanKey = nsKey.slice(this.dataPrefix.length);
 
         entries.push({
           key: cleanKey,
@@ -736,7 +746,8 @@ export class EdgeCacheService {
     }
 
     const payload: EdgeSnapshotPayload = {
-      version: 1,
+      version: 3,
+      namespace: this.namespacePrefix,
       writtenAt: now,
       entries,
     };
@@ -812,7 +823,8 @@ export class EdgeCacheService {
       return 0; // Malformed JSON -> fallback cold
     }
 
-    if (!payload || payload.version !== 1 || !Array.isArray(payload.entries) || this.globalEpoch !== epoch) {
+    if (!payload || payload.version !== 3 || payload.namespace !== this.namespacePrefix ||
+        !Array.isArray(payload.entries) || this.globalEpoch !== epoch) {
       return 0;
     }
 
@@ -835,13 +847,29 @@ export class EdgeCacheService {
 
     let imported = 0;
     for (const item of payload.entries) {
+      // Malformed entries are skipped individually and never mutate resident
+      // state. Validation happens before the size estimate, which previously
+      // threw on a missing value after earlier entries had already imported.
       if (!item || typeof item.key !== 'string') continue;
-      // Skip if completely expired
+      if (!Number.isFinite(item.expiresAt) || !Number.isFinite(item.staleUntil)) continue;
       if (item.expiresAt <= now && item.staleUntil <= now) continue;
+      if (item.value === undefined) continue;
+      if (item.tags !== undefined && (!Array.isArray(item.tags) || item.tags.some(tag => typeof tag !== 'string'))) continue;
+      if (item.tagVersions !== undefined &&
+          (typeof item.tagVersions !== 'object' || item.tagVersions === null || Array.isArray(item.tagVersions) ||
+           Object.values(item.tagVersions).some(version => !Number.isFinite(version)))) continue;
+
+      let serialized: string;
+      try {
+        const encoded = JSON.stringify(item.value);
+        if (typeof encoded !== 'string') continue;
+        serialized = encoded;
+      } catch {
+        continue; // Unencodable values (cycles, BigInt) are skipped, not fatal.
+      }
 
       const nsKey = this.nk(item.key);
-      if (this.l1.has(nsKey) || this.keyEpochs.has(nsKey) || !Number.isFinite(item.expiresAt) || !Number.isFinite(item.staleUntil)) continue;
-      const serialized = JSON.stringify(item.value);
+      if (this.l1.has(nsKey) || this.keyEpochs.has(nsKey)) continue;
       const bytes = this._estimateBytes(nsKey, serialized);
       if (bytes > this.maxBytes || this.maxKeys === 0) continue;
 

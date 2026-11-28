@@ -65,6 +65,36 @@ export interface EvictionResult<K, V> {
   rejected?: { key: K; value: V; segment: 'window' };
 }
 
+interface SegmentCapacities {
+  total: number;
+  window: number;
+  probation: number;
+  protected: number;
+}
+
+/**
+ * Normalize W-TinyLFU's integer segment budgets without allowing minimum
+ * segment sizes to exceed the configured total. Small caches cannot always
+ * have a non-empty window, probation, and protected segment simultaneously.
+ */
+function segmentCapacities(capacity: number, windowPercent = 0.01, protectedPercent = 0.80): SegmentCapacities {
+  const total = Number.isFinite(capacity) && capacity > 0 ? Math.floor(capacity) : 0;
+  if (total === 0) return { total: 0, window: 0, probation: 0, protected: 0 };
+
+  const windowRatio = Number.isFinite(windowPercent) ? Math.min(1, Math.max(0, windowPercent)) : 0.01;
+  const protectedRatio = Number.isFinite(protectedPercent) ? Math.min(1, Math.max(0, protectedPercent)) : 0.80;
+  const window = Math.min(total, Math.max(1, Math.floor(total * windowRatio)));
+  const main = total - window;
+  if (main === 0) return { total, window, probation: 0, protected: 0 };
+
+  // Keep both main segments alive when there is room, while reserving the
+  // sole main slot for protected entries when main capacity is one.
+  const protectedCapacity = main === 1
+    ? 1
+    : Math.min(main - 1, Math.max(1, Math.floor(main * protectedRatio)));
+  return { total, window, probation: main - protectedCapacity, protected: protectedCapacity };
+}
+
 /**
  * 4-row Count-Min Sketch for TinyLFU frequency estimation.
  * Uses Murmur3-style bit-mixes of FNV-1a digests with periodic halving decay.
@@ -178,15 +208,11 @@ export class WTinyLfuCache<K = string, V = unknown> {
   private demotionCount = 0;
 
   constructor(options: WTinyLfuOptions) {
-    this.maxTotal = Math.max(2, options.capacity);
-
-    const winPercent = options.windowPercent ?? 0.01;
-    this.maxWindow = Math.max(1, Math.floor(this.maxTotal * winPercent));
-
-    const mainCapacity = Math.max(1, this.maxTotal - this.maxWindow);
-    const protPercent = options.protectedPercent ?? 0.80;
-    this.maxProtected = Math.max(1, Math.floor(mainCapacity * protPercent));
-    this.maxProbation = Math.max(1, mainCapacity - this.maxProtected);
+    const segments = segmentCapacities(options.capacity, options.windowPercent, options.protectedPercent);
+    this.maxTotal = segments.total;
+    this.maxWindow = segments.window;
+    this.maxProtected = segments.protected;
+    this.maxProbation = segments.probation;
 
     this.sketch = new TinyLfuSketch(options.sketchWidth ?? 1024);
   }
@@ -272,6 +298,12 @@ export class WTinyLfuCache<K = string, V = unknown> {
 
     const result: EvictionResult<K, V> = {};
 
+    if (this.maxTotal === 0) {
+      result.rejected = { key, value, segment: 'window' };
+      this.rejectionCount++;
+      return result;
+    }
+
     // ── 1. Update existing key if present in any segment ────────────────────
     if (this.window.has(key)) {
       this.window.delete(key);
@@ -304,6 +336,12 @@ export class WTinyLfuCache<K = string, V = unknown> {
     const candKey = this.window.keys().next().value!;
     const candVal = this.window.get(candKey)!;
     this.window.delete(candKey);
+
+    if (this.maxProbation + this.maxProtected === 0) {
+      this.rejectionCount++;
+      result.rejected = { key: candKey, value: candVal, segment: 'window' };
+      return result;
+    }
 
     // If Main cache has headroom, admit candidate directly to Probation
     if (this.probation.size + this.protected_.size < this.maxProbation + this.maxProtected) {
@@ -462,11 +500,11 @@ export class WTinyLfuPolicy {
     protectedPercent = 0.80,
     private readonly canEvict?: (key: string) => boolean,
   ) {
-    this.maxTotal = Math.max(2, capacity);
-    this.maxWindow = Math.max(1, Math.floor(this.maxTotal * windowPercent));
-    const mainCapacity = Math.max(1, this.maxTotal - this.maxWindow);
-    this.maxProtected = Math.max(1, Math.floor(mainCapacity * protectedPercent));
-    this.maxProbation = Math.max(1, mainCapacity - this.maxProtected);
+    const segments = segmentCapacities(capacity, windowPercent, protectedPercent);
+    this.maxTotal = segments.total;
+    this.maxWindow = segments.window;
+    this.maxProtected = segments.protected;
+    this.maxProbation = segments.probation;
   }
 
   get windowSize(): number {
@@ -516,6 +554,11 @@ export class WTinyLfuPolicy {
   }
 
   onSet(key: string, isUpdate: boolean): WTinyLfuAdmissionDecision {
+    if (this.maxTotal === 0) {
+      this.rejectionCount++;
+      return { admit: false, candidateKey: key };
+    }
+
     if (isUpdate) {
       if (this.window.has(key)) {
         this.window.delete(key);
@@ -541,6 +584,11 @@ export class WTinyLfuPolicy {
     // Window overflow: pop candidate from Window
     const candKey = this.window.values().next().value!;
     this.window.delete(candKey);
+
+    if (this.maxProbation + this.maxProtected === 0) {
+      this.rejectionCount++;
+      return { admit: false, candidateKey: candKey };
+    }
 
     // If main cache has headroom, admit to Probation
     if (this.probation.size + this.protected_.size < this.maxProbation + this.maxProtected) {

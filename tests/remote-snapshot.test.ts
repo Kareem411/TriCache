@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { CacheService } from '../src/cache-service.js';
+import { defaultCodec } from '../src/codec.js';
 import {
   createMemorySnapshotAdapter,
   createHttpSnapshotAdapter,
@@ -90,6 +91,24 @@ describe('Remote Blob Storage Cold-Start Hydration (Gap 3)', () => {
     expect(counter).toBe(12345);
   });
 
+  it('rejects a remote snapshot whose namespace does not match the reader', async () => {
+    const memoryAdapter = createMemorySnapshotAdapter();
+    const writer = track(new CacheService({
+      namespace: 'tenant-a', disableRedis: true, disableDisk: true,
+      remoteSnapshot: { adapter: memoryAdapter },
+    }));
+    await writer.set('b:item', 'tenant-a-secret', 3600);
+    expect(await writer.writeRemoteSnapshot()).toBe(true);
+
+    const reader = track(new CacheService({
+      namespace: 'tenant-a:b', disableRedis: true, disableDisk: true,
+      remoteSnapshot: { adapter: memoryAdapter },
+    }));
+    await reader.ready();
+    expect(await reader.get('item', async () => 'tenant-b-value')).toBe('tenant-b-value');
+    expect(reader.metrics().remoteSnapshot?.errors).toBeGreaterThan(0);
+  });
+
   it('rejects stale remote snapshots beyond maxAgeMs', async () => {
     const memoryAdapter = createMemorySnapshotAdapter();
 
@@ -124,6 +143,50 @@ describe('Remote Blob Storage Cold-Start Hydration (Gap 3)', () => {
     });
     expect(fetchCalled).toBe(true);
     expect(val).toBe('fresh');
+  });
+
+  it('rejects malformed snapshot write timestamps before age arithmetic', async () => {
+    const memoryAdapter = createMemorySnapshotAdapter();
+    const writer = track(new CacheService({
+      disableRedis: true,
+      disableDisk: true,
+      remoteSnapshot: { adapter: memoryAdapter },
+    }));
+    await writer.set('app:version', '1.0.0', 3600);
+    expect(await writer.writeRemoteSnapshot()).toBe(true);
+    const original = defaultCodec.decode(memoryAdapter.getBuffer()!) as Record<string, unknown>;
+
+    const cases: Array<[string, unknown]> = [
+      ['string', 'not-a-timestamp'],
+      ['NaN', Number.NaN],
+      ['infinity', Number.POSITIVE_INFINITY],
+      ['negative', -1],
+      ['missing', undefined],
+    ];
+
+    for (const [label, value] of cases) {
+      // A generous max age proves rejection comes from the timestamp type,
+      // not from the age gate (which NaN previously bypassed entirely).
+      await memoryAdapter.put(defaultCodec.encode({ ...original, writtenAt: value }));
+      const reader = track(new CacheService({
+        disableRedis: true,
+        disableDisk: true,
+        remoteSnapshot: { adapter: memoryAdapter, maxAgeMs: 60_000 },
+      }));
+      await reader.ready();
+      expect(reader.metrics().remoteSnapshot?.errors, label).toBeGreaterThan(0);
+      expect(reader.getIfFresh('app:version'), label).toBeNull();
+    }
+
+    // A valid timestamp still imports and remains readable.
+    await memoryAdapter.put(defaultCodec.encode({ ...original, writtenAt: Date.now() }));
+    const reader = track(new CacheService({
+      disableRedis: true,
+      disableDisk: true,
+      remoteSnapshot: { adapter: memoryAdapter, maxAgeMs: 60_000 },
+    }));
+    await reader.ready();
+    expect(reader.getIfFresh('app:version')).toBe('1.0.0');
   });
 
   it('gracefully handles empty/missing remote storage (first deployment)', async () => {

@@ -127,6 +127,12 @@ If object storage returns HTTP 404 (first deployment), 500, or if data is trunca
 2. **Timestamp**: Unix epoch timestamp in milliseconds for `maxAgeMs` verification.
 3. **Payload**: `msgpackr` 2.1.0 packed record entries preserving TTL, staleAt, category, and access count.
 
+### Snapshot namespace ownership
+
+The decoded Node snapshot payload now requires `version: 3` and a `namespace` field containing the encoded v3 namespace identity, such as `tricache:v3:0061:` for namespace `a`. The binding uses the encoded identity so MessagePack cannot replace lone surrogate characters in a raw namespace string. Node validates every stored entry against the namespace's `data:` domain before importing the snapshot; metadata and lock addresses are rejected. Edge JSON snapshots use the same version and namespace binding, while keeping logical keys in their entries. Earlier snapshots, including v2, start cold without fallback. Node and Edge snapshot value formats remain distinct.
+
+Legacy snapshots, missing namespace bindings, and snapshots owned by another namespace start cold. Choose a separate remote object and explicit local snapshot path for each namespace and deployment. Do not copy or rewrite an ambiguous legacy snapshot into the new format; repopulate it from authoritative data. See the [namespace upgrade guide](./clustering-high-availability.md#namespace-keyspace-upgrades) for coordinated rollout and storage isolation.
+
 ---
 
 ## 5. Implementation Recipes
@@ -186,3 +192,9 @@ export const cache = CacheService.create({
   remoteSnapshot: { adapter: s3Adapter },
 });
 ```
+
+## Transfer limits and cancellation
+
+The HTTP and SigV4 snapshot adapters accept `maxBytes` (default 220 MiB) and `timeoutMs` (default 30 seconds). The deadline covers signing, the request, and reading the response body. Downloads check `Content-Length` when present and count actual streamed bytes, rejecting oversized bodies even when the header is missing or misleading. Error and 404 response bodies are cancelled rather than buffered. The bound covers downloaded payload bytes, not total process memory; decoding, decompression, and chunk assembly can allocate additional memory.
+
+`IRemoteSnapshotAdapter.get(options?)` and `put(data, options?)` accept an optional `{ signal: AbortSignal }`. Cache destruction aborts that signal; the built-in HTTP/SigV4 adapters cancel active transport work. Custom adapters should honor it. A custom adapter that finishes late cannot hydrate a destroyed cache or record a successful post-destroy upload.

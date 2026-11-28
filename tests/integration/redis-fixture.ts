@@ -4,6 +4,7 @@ import { Redis } from 'ioredis';
 import { createClient } from 'redis';
 import { CacheService } from '../../src/cache-service.js';
 import type { CacheOptions } from '../../src/types.js';
+import { namespaceKeyPrefix, namespaceStreamKey } from '../../src/utils/namespace-key.js';
 import { closeRedisProbe, connectRedisProbe } from '../helpers/redis-probe.js';
 
 export const REDIS_URL = process.env.TEST_REDIS_URL ?? 'redis://127.0.0.1:6379';
@@ -17,7 +18,13 @@ export const redisUp = await connectRedisProbe(probe,
 
 const instances: CacheService[] = [];
 const drivers: Redis[] = [];
+const namespaces = new Set<string>([NS]);
+const streamKeys = new Set<string>();
 export function makeSvc(extra: CacheOptions = {}): CacheService {
+  const namespace = extra.namespace ?? NS;
+  // Default-namespace tests own their exact keys; never sweep a shared default keyspace.
+  if (namespace) namespaces.add(namespace);
+  streamKeys.add(namespaceStreamKey(namespace, extra.backplaneStreamKey));
   const driver = new Redis(REDIS_URL, { lazyConnect: true, commandTimeout: 2500, maxRetriesPerRequest: 1 });
   driver.on('error', () => {});
   drivers.push(driver);
@@ -34,10 +41,12 @@ afterEach(async () => {
 afterAll(async () => {
   if (!probe.isOpen) return;
   try {
-    for await (const keys of probe.scanIterator({ MATCH: `${NS}:*`, COUNT: 100 })) {
-      if (keys.length) await probe.del(keys);
+    for (const namespace of namespaces) {
+      for await (const keys of probe.scanIterator({ MATCH: `${namespaceKeyPrefix(namespace)}*`, COUNT: 100 })) {
+        if (keys.length) await probe.del(keys);
+      }
     }
-    await probe.del(`tricache:stream:{${NS}}`);
+    if (streamKeys.size) await probe.del([...streamKeys]);
   } finally { closeRedisProbe(probe); }
 });
 

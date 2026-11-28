@@ -11,6 +11,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { CacheService } from '../src/cache-service.js';
 import TriCacheHandler from '../src/next/cache-handler.js';
+import { namespaceKey } from '../src/utils/namespace-key.js';
 
 const silentLogger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
 
@@ -40,7 +41,7 @@ describe('stream backplane entry validation', () => {
 
     // Flat ioredis XREAD field shape: [name, value, name, value, …]
     (svc2 as unknown as { _processStreamEntry(fields: string[]): void })
-      ._processStreamEntry(['op', 'DROP TABLE', 'key', `${svcNamespace(svc2)}:victim:key`, 'src', 'peer']);
+      ._processStreamEntry(['op', 'DROP TABLE', 'key', namespaceKey(svcNamespace(svc2), 'victim:key'), 'src', 'peer']);
 
     // Invalid op must be dropped with a warning — never dispatched.
     expect(applySpy.count).toBe(0);
@@ -64,7 +65,7 @@ describe('stream backplane entry validation', () => {
     await svc2.set('good:key', { v: 42 }, 60);
 
     (svc2 as unknown as { _processStreamEntry(fields: string[]): void })
-      ._processStreamEntry(['op', 'del', 'key', `${svcNamespace(svc2)}:good:key`, 'src', 'peer-1']);
+      ._processStreamEntry(['op', 'del', 'key', namespaceKey(svcNamespace(svc2), 'good:key'), 'src', 'peer-1']);
 
     expect(svc2.getIfFresh('good:key')).toBeNull();
   });
