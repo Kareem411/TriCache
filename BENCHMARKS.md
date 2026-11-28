@@ -2,6 +2,8 @@
 
 For fresh, resource-controlled comparisons, see [`bench/compare/README.md`](bench/compare/README.md) and run `pnpm build` followed by `pnpm bench:compare`. That suite uses real Linux HTTP/Redis/filesystem operations, individual request timings, cgroup accounting and freshness checks; its synthetic origin and single-replica limitations are explicit. The archive below remains historical and is not a replacement for those measurements.
 
+The [tag-refresh comparison](bench/results-examples/2026-11-19-tag-refresh-coalescing.md) measures duplicate metadata work before and after coalescing on the real cache API and Redis. It records all request, CPU and memory results, including the distinct-tag regressions.
+
 The [spill filesystem fast-path experiment](bench/results-examples/2026-11-16-spill-fastpath.md) records all unprofiled before/after trials, safety checks, and limitations. Lower medians support a small syscall-reduction change, not a universal speed/ROI claim; diagnostic CPU-profile timings are excluded from comparisons.
 
 > **Environment:** Windows 11 · Node.js ≥ 22 · single-threaded (no worker threads) · `pnpm bench`  
@@ -684,4 +686,3 @@ TriCache defaults to WebAssembly Zstandard (`zstd`) for payloads exceeding 1 KB 
 | `lz4` | 10,906 B | -89.6% | 4,247 ops/s | 235.5 µs | 2,704 ops/s |
 | `brotli` | 4,471 B | -95.7% | 2,180 ops/s | 458.8 µs | 6,522 ops/s |
 | `gzip` | 5,272 B | -95.0% | 1,365 ops/s | 732.8 µs | 6,749 ops/s |
-

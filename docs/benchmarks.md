@@ -22,6 +22,8 @@ The previous competitor throughput table has been withdrawn; its numbers are not
 
 ## Reproducible Linux Comparisons
 
+`bench/tag-refresh/PROTOCOL.md` defines a separate comparison of concurrent tagged L1 reads through the public cache API. It checks actual Redis metadata commands, request latency and Node CPU/RSS before and after tag-refresh coalescing. Results are in `bench/results-examples/2026-11-19-tag-refresh-coalescing.md`. The script is `pnpm bench:tag-refresh --control <baseline/dist/index.js> --candidate <candidate/dist/index.js>`. Its synthetic bursts characterize a specific metadata path; competitor performance and fleet behavior require separate comparisons.
+
 ```sh
 pnpm install --frozen-lockfile
 pnpm build
