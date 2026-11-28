@@ -65,6 +65,21 @@ Node uses the same MessagePack codec for packed RAM entries, disk spill, snapsho
 
 This is a value-type contract, not an ownership guarantee: producers and direct-reference readers must treat cached objects as immutable. Workers process the serialized text for compression/encryption; packing and unpacking remain on the calling thread. Edge uses its separate JSON envelope and does not share this Node value contract.
 
+With `cloneStrategy: 'structuredClone'`, Node clones producer values on `set`, origin fills, refreshes, and `setIfAbsent`, and clones values returned by reads, batches, `values()`, and `entries()`. This isolates supported object graphs from producer and consumer mutation. The default `'none'` retains direct references for small resident values; treat them as immutable. Structured cloning follows JavaScript's type rules and can change custom prototypes or binary view types.
+
+### Work limits
+
+| Option | Default | Behavior at capacity |
+| --- | --- | --- |
+| `maxConcurrentFetches` | 1024 | Reject a new origin call with `CacheCapacityError`; identical-key callers still coalesce. A batch reserves one slot per unique owned missing key. |
+| `maxBackgroundRefreshes` | 64 | Skip excess refresh work and serve the permitted resident value. Refreshes also consume origin capacity. |
+| `maxDependencyEdges` | 100000 | Reject a write/fill needing excess dependency edges; stored and pending registrations share unique key/pattern edges. An untrackable cold promotion is discarded. |
+| `workerMaxPendingTasks` | 256 | Reject excess worker tasks; the shared bound includes tasks on workers draining during rotation. |
+
+Limits must be positive safe integers. There is no implicit waiting queue or retry. A running origin retains its slot until its underlying promise settles, including after cache destruction; these limits do not cancel application work. Dependency edges release on deletion/expiry or metadata reset. `CacheCapacityError` is exported from `tricache`.
+
+`staleIfError` adds at most one configured grace period beyond an entry's original hard deadline; repeated failed background refreshes cannot extend it indefinitely. Capacity rejection does not extend stale lifetime. Adaptive TTL never exceeds the TTL requested by the caller. Hit, miss, eviction, and metrics observer exceptions/rejections are isolated from cache operations.
+
 `CacheCodec` now defaults to `mapsAsObjects: false`: Maps stay Maps, while its record-encoded plain objects stay objects. Standalone consumers of externally packed generic MessagePack maps can opt into `mapsAsObjects: true`; generic maps do not encode whether they originated as a JavaScript object.
 
 ### `cache.wrap<T>(key, fetchFn, options?)`

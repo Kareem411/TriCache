@@ -375,7 +375,7 @@ export class SmartMemoryCache {
     this._bloomDirtyCount++;
     const deleted = this.cache.delete(key);
     if (deleted && this.opts.onEviction) {
-      try { this.opts.onEviction(key, reason); } catch { /* never crash cache */ }
+      try { void Promise.resolve(this.opts.onEviction(key, reason)).catch(() => {}); } catch { /* never crash cache */ }
     }
     return deleted;
   }
@@ -553,11 +553,7 @@ export class SmartMemoryCache {
     if (!entry) { this.bloomFalsePos++; return null; }
     const now = Date.now();
     if (entry.expiresAt < now) { this._delete(key, 'ttl'); return null; }
-    entry.hits++;
-    entry.lastAccess = now;
-    // Sample sketch at 25 % — eviction scoring only needs relative frequency, not exact counts.
-    if ((entry.hits & 3) === 0) this.sketch.increment(key);
-    this.wtinyPolicy?.onAccess(key);
+    this.recordAccess(key, entry, now);
     // value is cached at write time — hot reads return the live object directly,
     // skipping unpack. Falls back to decode for entries restored from disk/snapshot.
     const value = entry.value !== undefined ? entry.value : this.codec.decode(entry.data as Buffer);
@@ -579,6 +575,15 @@ export class SmartMemoryCache {
       dependsOn: entry.dependsOn,
     };
     return hit;
+  }
+
+  /** Shared policy accounting for scalar and batch reads. */
+  recordAccess(key: string, entry: SmartCacheEntry, now = Date.now()): void {
+    if (this.cache.get(key) !== entry) return;
+    entry.hits++;
+    entry.lastAccess = now;
+    if ((entry.hits & 3) === 0) this.sketch.increment(key);
+    this.wtinyPolicy?.onAccess(key);
   }
 
   set(
@@ -1120,11 +1125,13 @@ export class SmartMemoryCache {
    * Add additional milliseconds to a key's existing expiry (for stale-if-error).
    * Returns `false` if the key is absent or already expired.
    */
-  bumpExpiry(key: string, additionalMs: number): boolean {
+  bumpExpiry(key: string, additionalMs: number, maximumExpiry = Infinity): boolean {
     const entry = this.cache.get(key);
     if (!entry) return false;
     if (entry.expiresAt <= Date.now()) return false;
-    entry.expiresAt += additionalMs;
+    const next = Math.min(entry.expiresAt + additionalMs, maximumExpiry);
+    if (next <= entry.expiresAt) return false;
+    entry.expiresAt = next;
     return true;
   }
 

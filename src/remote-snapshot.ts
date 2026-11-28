@@ -5,17 +5,20 @@
  * to persist and hydrate L1 cache snapshots from remote object storage (S3, GCS, R2, Azure, MinIO, or HTTP).
  */
 
+import { discardSnapshotResponse, readSnapshotResponse, snapshotRequest, type SnapshotRequestOptions, type SnapshotTransferOptions } from './utils/snapshot-transfer.js';
+export type { SnapshotRequestOptions, SnapshotTransferOptions } from './utils/snapshot-transfer.js';
+
 export interface IRemoteSnapshotAdapter {
   /**
    * Read the latest snapshot blob from remote storage.
    * Returns null if no snapshot exists yet (e.g. 404 Not Found / first deploy).
    */
-  get(): Promise<Buffer | Uint8Array | null>;
+  get(options?: SnapshotRequestOptions): Promise<Buffer | Uint8Array | null>;
 
   /**
    * Write the snapshot blob to remote storage.
    */
-  put(data: Buffer): Promise<void>;
+  put(data: Buffer, options?: SnapshotRequestOptions): Promise<void>;
 }
 
 import type { EnvelopeEncryptionOptions } from './encryption';
@@ -53,7 +56,7 @@ export interface RemoteSnapshotOptions {
   envelope?: EnvelopeEncryptionOptions;
 }
 
-export interface HttpSnapshotAdapterOptions {
+export interface HttpSnapshotAdapterOptions extends SnapshotTransferOptions {
   /**
    * URL to fetch the snapshot from (e.g. S3 presigned GET URL or internal blob service).
    */
@@ -80,34 +83,41 @@ export function createHttpSnapshotAdapter(options: HttpSnapshotAdapterOptions): 
   const headers = options.headers ?? {};
 
   return {
-    async get(): Promise<Buffer | null> {
-      const res = await fetch(getUrl, {
-        method: 'GET',
-        headers,
+    async get(request): Promise<Buffer | null> {
+      return snapshotRequest(options, request, async (signal, maxBytes) => {
+        const res = await fetch(getUrl, {
+          method: 'GET',
+          headers,
+          signal,
+        });
+
+        if (res.status === 404) { discardSnapshotResponse(res); return null; }
+        if (!res.ok) {
+          discardSnapshotResponse(res);
+          throw new Error(`HttpSnapshotAdapter: GET failed with status ${res.status} ${res.statusText}`);
+        }
+
+        return readSnapshotResponse(res, signal, maxBytes);
       });
-
-      if (res.status === 404) return null;
-      if (!res.ok) {
-        throw new Error(`HttpSnapshotAdapter: GET failed with status ${res.status} ${res.statusText}`);
-      }
-
-      const ab = await res.arrayBuffer();
-      return Buffer.from(ab);
     },
 
-    async put(data: Buffer): Promise<void> {
-      const res = await fetch(putUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          ...headers,
-        },
-        body: data as unknown as BodyInit,
-      });
+    async put(data: Buffer, request): Promise<void> {
+      return snapshotRequest(options, request, async (signal) => {
+        const res = await fetch(putUrl, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            ...headers,
+          },
+          body: data as unknown as BodyInit,
+          signal,
+        });
 
-      if (!res.ok) {
-        throw new Error(`HttpSnapshotAdapter: PUT failed with status ${res.status} ${res.statusText}`);
-      }
+        discardSnapshotResponse(res);
+        if (!res.ok) {
+          throw new Error(`HttpSnapshotAdapter: PUT failed with status ${res.status} ${res.statusText}`);
+        }
+      });
     },
   };
 }

@@ -156,6 +156,7 @@ export class MemoryRedis extends EventEmitter implements IRedisDriver {
       if (hash) {
         if (hash.r !== String(args[1])) return 0;
         hash.e = String(args[2]);
+        if (args[4]) hash.d = String(args[4]);
       } else if (!this.state.strings.has(key)) return 0;
       this.state.expires.set(key, Date.now() + Number(args[3]));
       return 1;

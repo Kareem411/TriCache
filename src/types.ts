@@ -375,6 +375,14 @@ export type CachePresetType = 'nextjs' | 'microservice' | 'serverless' | 'enterp
  * All fields are optional — sensible defaults are used when omitted.
  */
 export interface CacheOptions {
+  /** Maximum concurrent origin invocations (batch calls reserve one slot per owned key). Default: 1024. Saturated misses reject; no queue. */
+  maxConcurrentFetches?: number;
+  /** Maximum concurrent background refreshes, also subject to maxConcurrentFetches. Default: 64. */
+  maxBackgroundRefreshes?: number;
+  /** Maximum unique stored/pending dependency edges per instance. Default: 100000. */
+  maxDependencyEdges?: number;
+  /** Maximum outstanding serialization tasks, including pools draining during rotation. Default: 256. */
+  workerMaxPendingTasks?: number;
   /**
    * Plug in your own logger (pino, winston, bunyan, …).
    * Defaults to a minimal console logger that only prints warn/error.

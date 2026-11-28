@@ -192,3 +192,9 @@ export const cache = CacheService.create({
   remoteSnapshot: { adapter: s3Adapter },
 });
 ```
+
+## Transfer limits and cancellation
+
+The HTTP and SigV4 snapshot adapters accept `maxBytes` (default 220 MiB) and `timeoutMs` (default 30 seconds). The deadline covers signing, the request, and reading the response body. Downloads check `Content-Length` when present and count actual streamed bytes, rejecting oversized bodies even when the header is missing or misleading. Error and 404 response bodies are cancelled rather than buffered. The bound covers downloaded payload bytes, not total process memory; decoding, decompression, and chunk assembly can allocate additional memory.
+
+`IRemoteSnapshotAdapter.get(options?)` and `put(data, options?)` accept an optional `{ signal: AbortSignal }`. Cache destruction aborts that signal; the built-in HTTP/SigV4 adapters cancel active transport work. Custom adapters should honor it. A custom adapter that finishes late cannot hydrate a destroyed cache or record a successful post-destroy upload.

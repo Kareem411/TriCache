@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Bound concurrent origin calls, background refreshes, outstanding worker tasks (including rotation), and dependency edges with configurable limits and no implicit queue. Saturated origin/dependency work rejects with exported `CacheCapacityError`; excess refreshes retain normal freshness limits.
+- Cap repeated stale-if-error retention at one grace period beyond the original hard deadline; adaptive TTL cannot exceed a caller's requested TTL. Batch L1 hits update normal recency/frequency policy accounting.
+- Isolate synchronous and asynchronous hit/miss/eviction/metrics observer failures. Structured cloning now isolates producer writes and iterator values as well as ordinary read results.
+- Stream HTTP/SigV4 snapshot downloads with byte limits, end-to-end deadlines, and cancellation; destroyed services cannot hydrate from late custom-adapter results.
+- Authenticate new GCM-encrypted Redis values against storage key, namespace, record type, and hash metadata, including compressed/worker/conditional-write paths. Revision-checked touches update encrypted payloads and their authenticated deadlines together; legacy v1 remains readable without retroactive context binding.
 - Runtime key rotation preserves worker count, compression algorithm, and compression threshold while draining old tasks; it no longer silently switches resource budgets or wire formats.
 - Nest `TriCacheStore.wrap()` now follows the same TTL contract as `set()`/`mset()`: an omitted TTL keeps the engine default, `0` means indefinite, positive milliseconds convert to seconds, and invalid TTLs throw. Previously an omitted or zero TTL produced an instantly-dead fill. `@Cacheable` no longer infers milliseconds from round values; only an explicit `ttlUnit: 'milliseconds'` converts.
 - Next.js `CacheHandler` reads the effective `clockSkewToleranceMs` from the sanitized options view instead of falling back to 250 ms, so a configured tolerance is honored when accepting entry timestamps. Non-finite or negative values normalize to the default.

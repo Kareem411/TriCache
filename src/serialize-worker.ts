@@ -59,7 +59,7 @@ const cmpThreshold = compressionThresholdBytes ?? 1024;
 
 parentPort!.on(
   'message',
-  async ({ id, type, payload }: { id: number; type: 'encrypt' | 'decrypt'; payload: string | Uint8Array }) => {
+  async ({ id, type, payload, context }: { id: number; type: 'encrypt' | 'decrypt'; payload: string | Uint8Array; context?: string }) => {
     try {
       if (cmpAlgo === 'zstd') {
         await initZstd();
@@ -74,13 +74,13 @@ parentPort!.on(
         if (cmpAlgo !== 'none' && textPayload.length > cmpThreshold) {
           const compressed = compressBuffer(Buffer.from(textPayload, 'utf8'), cmpAlgo);
           if (enc.isEnabled) {
-            const encrypted = enc.encryptBuffer(compressed);
+            const encrypted = enc.encryptBuffer(compressed, context);
             result = PREFIX_ENC_COMPRESSED + encrypted.toString('base64');
           } else {
             result = PREFIX_COMPRESSED + compressed.toString('base64');
           }
         } else {
-          result = enc.encrypt(textPayload);
+          result = enc.encrypt(textPayload, context);
         }
 
         if (result.length >= 131_072) {
@@ -96,7 +96,7 @@ parentPort!.on(
         let result: string;
         if (textPayload.startsWith(PREFIX_ENC_COMPRESSED)) {
           const rawBuf = Buffer.from(textPayload.slice(PREFIX_ENC_COMPRESSED.length), 'base64');
-          const decryptedBuf = enc.decryptBuffer(rawBuf);
+          const decryptedBuf = enc.decryptBuffer(rawBuf, context);
           const decompressed = decompressBuffer(decryptedBuf, cmpAlgo !== 'none' ? cmpAlgo : 'brotli');
           result = decompressed.toString('utf8');
         } else if (textPayload.startsWith(PREFIX_COMPRESSED)) {
@@ -104,7 +104,7 @@ parentPort!.on(
           const decompressed = decompressBuffer(rawBuf, cmpAlgo !== 'none' ? cmpAlgo : 'brotli');
           result = decompressed.toString('utf8');
         } else {
-          result = enc.decrypt(textPayload);
+          result = enc.decrypt(textPayload, context);
         }
 
         if (result.length >= 131_072) {
