@@ -79,6 +79,15 @@ describe('P0b — create() singleton divergence detection', () => {
     CacheService.create({ namespace: 'shop', logger, diskCacheDir: diskDir });
     expect(warn).not.toHaveBeenCalled();
   });
+
+  it('treats an explicit disableDisk conflict as a strict singleton divergence', () => {
+    const diskDir = tempDir();
+    const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+    CacheService.reset({ namespace: 'shop', disableDisk: true, strictSingleton: true, logger, diskCacheDir: diskDir });
+    expect(() => CacheService.create({
+      namespace: 'shop', disableDisk: false, logger, diskCacheDir: diskDir,
+    })).toThrow(/disableDisk/);
+  });
 });
 
 describe('P0a — increment() fail-open is observable; failClosed re-throws', () => {

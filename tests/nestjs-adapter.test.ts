@@ -59,6 +59,46 @@ describe('NestJS Adapter (tricache/nestjs)', () => {
       expect(remainingMs!).toBeLessThanOrEqual(60_000);
     });
 
+    it('preserves sub-second TTLs and keeps the documented zero/omitted contract for set and wrap', async () => {
+      cache = CacheService.create({
+        namespace: `nest-wrap-ttl-${Date.now()}`,
+        disableRedis: true,
+        disableDisk: true,
+      });
+      const store = new TriCacheStore(cache);
+
+      // Omitted TTL: engine default (300 s), and the value is retained.
+      let runs = 0;
+      const next = async () => ({ run: ++runs });
+      expect(await store.wrap('wrapped:default', next)).toEqual({ run: 1 });
+      expect(await store.wrap('wrapped:default', next)).toEqual({ run: 1 });
+      expect(runs).toBe(1);
+      expect(await store.ttl('wrapped:default')).toBeGreaterThan(290_000);
+
+      // Explicit 0 ms: indefinite, so the first result is retained too.
+      let zeroRuns = 0;
+      const zeroNext = async () => ({ run: ++zeroRuns });
+      expect(await store.wrap('wrapped:zero', zeroNext, 0)).toEqual({ run: 1 });
+      expect(await store.wrap('wrapped:zero', zeroNext, 0)).toEqual({ run: 1 });
+      expect(zeroRuns).toBe(1);
+      expect(await store.ttl('wrapped:zero')).toBeGreaterThan(290_000);
+
+      // Explicit positive TTL converts milliseconds to seconds exactly.
+      await store.set('wrapped:ms', 'v', 30_000);
+      const remaining = await store.ttl('wrapped:ms');
+      expect(remaining).toBeGreaterThan(29_000);
+      expect(remaining).toBeLessThanOrEqual(30_000);
+
+      // set() keeps the same zero-means-indefinite contract.
+      await store.set('wrapped:set-zero', 'forever', 0);
+      expect(await store.get('wrapped:set-zero')).toBe('forever');
+      expect(await store.ttl('wrapped:set-zero')).toBeGreaterThan(290_000);
+
+      // Invalid TTLs are rejected instead of silently creating a dead entry.
+      await expect(store.set('wrapped:bad', 'v', Number.NaN)).rejects.toThrow(/finite non-negative/);
+      await expect(store.wrap('wrapped:bad', next, -1)).rejects.toThrow(/finite non-negative/);
+    });
+
     it('supports batch operations mget, mset, and mdel', async () => {
       cache = CacheService.create({
         namespace: `nest-batch-${Date.now()}`,

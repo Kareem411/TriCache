@@ -847,13 +847,29 @@ export class EdgeCacheService {
 
     let imported = 0;
     for (const item of payload.entries) {
+      // Malformed entries are skipped individually and never mutate resident
+      // state. Validation happens before the size estimate, which previously
+      // threw on a missing value after earlier entries had already imported.
       if (!item || typeof item.key !== 'string') continue;
-      // Skip if completely expired
+      if (!Number.isFinite(item.expiresAt) || !Number.isFinite(item.staleUntil)) continue;
       if (item.expiresAt <= now && item.staleUntil <= now) continue;
+      if (item.value === undefined) continue;
+      if (item.tags !== undefined && (!Array.isArray(item.tags) || item.tags.some(tag => typeof tag !== 'string'))) continue;
+      if (item.tagVersions !== undefined &&
+          (typeof item.tagVersions !== 'object' || item.tagVersions === null || Array.isArray(item.tagVersions) ||
+           Object.values(item.tagVersions).some(version => !Number.isFinite(version)))) continue;
+
+      let serialized: string;
+      try {
+        const encoded = JSON.stringify(item.value);
+        if (typeof encoded !== 'string') continue;
+        serialized = encoded;
+      } catch {
+        continue; // Unencodable values (cycles, BigInt) are skipped, not fatal.
+      }
 
       const nsKey = this.nk(item.key);
-      if (this.l1.has(nsKey) || this.keyEpochs.has(nsKey) || !Number.isFinite(item.expiresAt) || !Number.isFinite(item.staleUntil)) continue;
-      const serialized = JSON.stringify(item.value);
+      if (this.l1.has(nsKey) || this.keyEpochs.has(nsKey)) continue;
       const bytes = this._estimateBytes(nsKey, serialized);
       if (bytes > this.maxBytes || this.maxKeys === 0) continue;
 

@@ -175,10 +175,14 @@ interface DependencyCascade {
 const SNAPSHOT_VERSION         = 3;
 const DEFAULT_SNAPSHOT_MAX_AGE = 2 * 60 * 60 * 1000; // 2 hours
 /** ttl 0 ("indefinite", per the NestJS store contract) maps to a 1-year expiry. */
-const INDEFINITE_TTL_SECONDS   = 31_536_000;
+export const INDEFINITE_TTL_SECONDS = 31_536_000;
 /** Keep discovery metadata beyond the latest known hard entry deadline. */
 const TAG_REGISTRY_GRACE_MS    = 3_600_000;
+/** Versioned Redis plaintext envelope, inside optional compression/encryption. */
+const PREFIX_MSGPACK = 'mpk:v1:';
 const SNAPSHOT_MAX_FILE_BYTES  = 220 * 1024 * 1024;   // 220 MB guard
+/** Sentinel for an invalid tag-version payload shared by Pub/Sub and Streams. */
+const INVALID_TAG_VERSION = Symbol('invalid-tag-version');
 
 // ─── Default category limits ──────────────────────────────────────────────────
 
@@ -215,10 +219,6 @@ function getGlobRegex(pattern: string): RegExp {
   }
   globRegexCache.set(pattern, re);
   return re;
-}
-
-function isGlobLineTerminator(value: string): boolean {
-  return value === '\n' || value === '\r' || value === '\u2028' || value === '\u2029';
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -433,6 +433,19 @@ class LatencyTracker {
     }
     return out.sort((a, b) => b.p95Ms - a.p95Ms).slice(0, 20);
   }
+}
+
+/**
+ * Escape a Prometheus label value per the text exposition format:
+ * backslash, double quote, and newline are escaped; other characters pass through.
+ * @see https://prometheus.io/docs/instrumenting/exposition_formats/
+ */
+function isGlobLineTerminator(value: string): boolean {
+  return value === '\n' || value === '\r' || value === '\u2028' || value === '\u2029';
+}
+
+function escapePrometheusLabel(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
 }
 
 function inferPriority(cacheKey: string): CachePriority {
@@ -1128,7 +1141,9 @@ export class CacheService {
       diskCircuitBreakerThreshold: options.diskCircuitBreakerThreshold,
       diskCircuitBreakerCooldownMs: options.diskCircuitBreakerCooldownMs,
       redisCommandTimeoutMs:    options.redisCommandTimeoutMs,
-      clockSkewToleranceMs:     options.clockSkewToleranceMs ?? 250,
+      clockSkewToleranceMs:     Number.isFinite(options.clockSkewToleranceMs)
+        ? Math.max(0, options.clockSkewToleranceMs as number)
+        : 250,
       l1AdmissionPolicy:        options.l1AdmissionPolicy,
       diskLatencyWatchdog:      options.diskLatencyWatchdog ?? true,
       diskLatencyBypassRatio:   options.diskLatencyBypassRatio ?? 1.5,
@@ -1491,7 +1506,7 @@ export class CacheService {
    */
   private static readonly DIVERGENT_KEYS: Array<keyof CacheOptions> = [
     'redisHost', 'redisPort', 'redisTls', 'disableRedis',
-    'redisClusterNodes', 'redisSentinel', 'encryptionKey', 'encryptionMode',
+    'redisClusterNodes', 'redisSentinel', 'disableDisk', 'encryptionKey', 'encryptionMode',
     'l1MaxBytes', 'l1MaxEntries', 'namespace', 'frozen', 'adaptiveTtl',
     'l2WriteMode', 'instanceName', 'invalidationBackplane', 'awaitInvalidationBackplane', 'lockFailClosed',
     'tagStrategy', 'cloneStrategy', 'compression', 'backplaneMode', 'redisProtocol', 'failClosed',
@@ -1544,6 +1559,9 @@ export class CacheService {
       awaitInvalidationBackplane: o.awaitInvalidationBackplane,
       lockFailClosed:      o.lockFailClosed,
       strictSingleton:     o.strictSingleton,
+      // Nonsecret timing configuration. Framework adapters read the effective
+      // value here instead of re-deriving defaults from their own inputs.
+      clockSkewToleranceMs: o.clockSkewToleranceMs,
       remoteSnapshot:      redactDiagnostics(o.remoteSnapshot),
       crossRegion:         redactDiagnostics(o.crossRegion),
     } as CacheOptions;
@@ -1610,6 +1628,23 @@ export class CacheService {
 
   private undk(key: string): string {
     return key.startsWith(this._dataPrefix) ? key.slice(this._dataPrefix.length) : key;
+  }
+
+  /**
+   * Validate a snapshot write timestamp before age/skew arithmetic.
+   *
+   * NaN and non-numeric values previously made every comparison false, so a
+   * malformed timestamp skipped both the future-skew and maximum-age gates.
+   * Missing or invalid values are rejected outright rather than treated as 0.
+   */
+  private _snapshotWrittenAt(value: unknown, label: string): number | null {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      this.logger.warn(`${label} rejected: writtenAt is not a finite non-negative number`, {
+        writtenAtType: typeof value,
+      });
+      return null;
+    }
+    return value;
   }
 
   /** Apply TTL jitter: multiply ttlMs by (1 ± jitterFactor). */
@@ -1930,15 +1965,8 @@ export class CacheService {
     }
 
     // Reject partial numeric strings rather than truncating them with parseInt().
-    let tagVersion: number | undefined;
-    if (tagVersionRaw !== undefined) {
-      const parsed = Number(tagVersionRaw);
-      if (!Number.isSafeInteger(parsed) || parsed < 0) {
-        this.logger.warn('Backplane: rejected stream entry with non-numeric tagVersion', { key });
-        return;
-      }
-      tagVersion = parsed;
-    }
+    const tagVersion = this._parseTagVersion(tagVersionRaw, key, 'stream entry');
+    if (tagVersion === INVALID_TAG_VERSION) return;
 
     if (src === this.instanceId) {
       this.counters.invSkipped++;
@@ -2035,6 +2063,31 @@ export class CacheService {
     this.logger.debug('Backplane: invalidation applied', { op, key: key.slice(0, 60) });
   }
 
+  /**
+   * Parse an optional tag version from either transport.
+   *
+   * Pub/Sub previously forwarded any numeric value (including `1.5`) while
+   * Streams rejected non-integers, so the two transports disagreed on the same
+   * logical payload. Both now share this validation: absent means "no version",
+   * and anything present must be a non-negative safe integer.
+   */
+  private _parseTagVersion(value: unknown, key: string, source: string): number | undefined | typeof INVALID_TAG_VERSION {
+    if (value === undefined) return undefined;
+    if (typeof value === 'string') {
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        this.logger.warn(`Backplane: rejected ${source} with non-numeric tagVersion`, { key });
+        return INVALID_TAG_VERSION;
+      }
+      return parsed;
+    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      this.logger.warn(`Backplane: rejected ${source} with non-numeric tagVersion`, { key });
+      return INVALID_TAG_VERSION;
+    }
+    return value;
+  }
+
   /** @internal Exposed for testing. Applies a raw backplane JSON message to local state. */
   _handleBackplaneMessage(message: string): void {
     try {
@@ -2053,12 +2106,14 @@ export class CacheService {
         });
         return;
       }
+      const tagVersion = this._parseTagVersion(msg.tagVersion, msg.key, 'pubsub message');
+      if (tagVersion === INVALID_TAG_VERSION) return;
       if (msg.src === this.instanceId) {
         this.counters.invSkipped++;
         return; // own message — our L1 is already current
       }
       this.counters.invReceived++;
-      this._completeBackplaneCascade(this._applyInvalidationEvent(msg.op, msg.key, typeof msg.tagVersion === 'number' ? msg.tagVersion : undefined));
+      this._completeBackplaneCascade(this._applyInvalidationEvent(msg.op, msg.key, tagVersion));
     } catch {
       this.logger.warn('Backplane: malformed message JSON parse failed');
     }
@@ -2532,7 +2587,7 @@ export class CacheService {
   ): Promise<void> {
     if (this._redisDisabled || this.opts.l2WriteMode !== 'read-write' || !canCommit() || this._destroyed) return;
     const client = await this.getRedis();
-    const stored = await this._serializeAndEncrypt(JSON.stringify(data) ?? 'undefined');
+    const stored = await this._serializeAndEncrypt(PREFIX_MSGPACK + this.codec.encode(data).toString('base64'));
     if (!canCommit() || this._destroyed) return;
     if (this.opts.tagStrategy === 'set' && tags?.length) {
       await this._registerTags(key, tags, expiresAt);
@@ -2623,6 +2678,7 @@ export class CacheService {
     } else {
       plain = raw;
     }
+    if (plain.startsWith(PREFIX_MSGPACK)) return this.codec.decode<T>(Buffer.from(plain.slice(PREFIX_MSGPACK.length), 'base64'));
     return plain === 'undefined' ? undefined as T : JSON.parse(plain) as T;
   }
 
@@ -2838,11 +2894,15 @@ export class CacheService {
    * NOTE: fs.writeFileSync is INTENTIONAL here: this method is invoked during SIGTERM/SIGINT
    * process termination hooks where asynchronous I/O would risk the Node.js event loop dying or
    * process.exit() being called before the snapshot is physically written to disk.
+   *
+   * @returns `true` when a snapshot was written (or when there was nothing to write),
+   *          `false` when the write failed. Callers that report shutdown success must
+   *          check this value.
    */
-  writeSnapshot(altPath?: string): void {
+  writeSnapshot(altPath?: string): boolean {
     try {
       const entries = this.l1.exportEntries(this.opts.forbiddenSnapshotPrefixes);
-      if (entries.length === 0) return;
+      if (entries.length === 0) return true;
 
       const payload = { version: SNAPSHOT_VERSION, namespace: this._namespacePrefix, writtenAt: Date.now(), entries,
         streamId: this.opts.backplaneMode === 'stream' && this._lastStreamId !== '$' ? this._lastStreamId : undefined };
@@ -2855,8 +2915,10 @@ export class CacheService {
         path: dest, entries: entries.length,
         sizeKB: Math.round(final.length / 1024), encrypted: this.enc.isEnabled,
       });
+      return true;
     } catch (err) {
       this.logger.warn('Cache snapshot write failed', { error: (err as Error).message });
+      return false;
     }
   }
 
@@ -2901,7 +2963,8 @@ export class CacheService {
       }
 
       const now = Date.now();
-      const writtenAt = snapshot.writtenAt ?? 0;
+      const writtenAt = this._snapshotWrittenAt(snapshot.writtenAt, 'Snapshot');
+      if (writtenAt === null) return;
       const tolerance = this.opts.clockSkewToleranceMs ?? 250;
       if (writtenAt - now > tolerance) {
         this.logger.warn('Snapshot rejected: timestamp too far in future (exceeds clock skew tolerance)', {
@@ -3030,7 +3093,11 @@ export class CacheService {
       }
 
       const now = Date.now();
-      const writtenAt = snapshot.writtenAt ?? 0;
+      const writtenAt = this._snapshotWrittenAt(snapshot.writtenAt, 'Remote');
+      if (writtenAt === null) {
+        this.counters.remoteSnapshotErrors++;
+        return 0;
+      }
       const tolerance = this.opts.clockSkewToleranceMs ?? 250;
       if (writtenAt - now > tolerance) {
         this.counters.remoteSnapshotErrors++;
@@ -3409,12 +3476,11 @@ export class CacheService {
         localOk = await this._drainPendingDiskWork(timeoutMs);
         if (!localOk) this.logger.warn('flushSnapshotOnShutdown: disk writes did not drain before snapshot deadline');
         if (!localOk || timedOut || this._destroyed || performance.now() >= deadline) return false;
-        try {
-          this.writeSnapshot();
-        } catch (err) {
-          localOk = false;
-          this.logger.warn('flushSnapshotOnShutdown: disk snapshot write failed', { error: (err as Error).message });
-        }
+        // writeSnapshot() swallows its own error and returns a boolean; the
+        // previous try/catch could never observe a failure and always reported
+        // success even when the destination was unwritable.
+        localOk = this.writeSnapshot();
+        if (!localOk) this.logger.warn('flushSnapshotOnShutdown: disk snapshot write failed');
       }
 
       if (this.opts.remoteSnapshot && this.opts.remoteSnapshot.saveOnShutdown !== false) {
@@ -4977,8 +5043,7 @@ export class CacheService {
     if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
       try {
         const client     = await this.getRedis();
-        const serialized = JSON.stringify(value);
-        const toStore    = this.enc.isEnabled ? this.enc.encrypt(serialized) : serialized;
+        const toStore    = await this._serializeAndEncrypt(PREFIX_MSGPACK + this.codec.encode(value).toString('base64'));
         // SET key value EX ttl NX — atomic; returns 'OK' on success, null if key exists
         const result     = await client.set(k, toStore, 'EX', ttlSeconds, 'NX');
         this.cb.onSuccess();
@@ -5211,8 +5276,6 @@ export class CacheService {
     return this._cascadeDependencyClosure(deletedKey, pattern => this._matchesGlob(deletedKey, pattern), deletedKey);
   }
 
-  /** A glob delete may remove any concrete source in its language, so invalidate
-   * dependents whose declared source patterns overlap that deleted-key pattern. */
   private _cascadeDependenciesForPattern(deletedPattern: string): DependencyCascade {
     return this._cascadeDependencyClosure(deletedPattern, pattern => this._globPatternsIntersect(deletedPattern, pattern));
   }
@@ -5269,38 +5332,31 @@ export class CacheService {
       if (seen.has(state)) continue;
       seen.add(state);
       if (i === left.length && j === right.length) return true;
-
-      const leftToken = left[i];
-      const rightToken = right[j];
+      const leftToken = left[i], rightToken = right[j];
       if (leftToken === '*') pending.push([i + 1, j]);
       if (rightToken === '*') pending.push([i, j + 1]);
       const tokensOverlap = leftToken !== undefined && rightToken !== undefined && (
         leftToken === '*' ? rightToken === '*' || !isGlobLineTerminator(rightToken)
-          : rightToken === '*' ? !isGlobLineTerminator(leftToken)
-            : leftToken === rightToken
-      );
-      if (tokensOverlap) {
-        pending.push([leftToken === '*' ? i : i + 1, rightToken === '*' ? j : j + 1]);
-      }
+          : rightToken === '*' ? !isGlobLineTerminator(leftToken) : leftToken === rightToken);
+      if (tokensOverlap) pending.push([leftToken === '*' ? i : i + 1, rightToken === '*' ? j : j + 1]);
     }
     return false;
+  }
+
+  private async _publishPatternAndKeyInvalidations(pattern: string, dependentKeys: string[]): Promise<void> {
+    const results = await Promise.allSettled([
+      this.publishInvalidation('del-glob', pattern, undefined, false, true),
+      ...dependentKeys.filter(key => !this._matchesGlob(key, pattern))
+        .map(key => this.publishInvalidation('del', key, undefined, false, true)),
+    ]);
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed?.status === 'rejected') throw failed.reason;
   }
 
   /** Attempt every publication even when an awaited transport rejects one key. */
   private async _publishKeyInvalidations(keys: string[], isCrossRegionRelay = false): Promise<void> {
     const results = await Promise.allSettled(keys.map(key =>
       this.publishInvalidation('del', key, undefined, isCrossRegionRelay, true)));
-    const failed = results.find(result => result.status === 'rejected');
-    if (failed?.status === 'rejected') throw failed.reason;
-  }
-
-  /** Publish a pattern delete and separately named dependents outside that pattern. */
-  private async _publishPatternAndKeyInvalidations(pattern: string, dependentKeys: string[]): Promise<void> {
-    const keys = dependentKeys.filter(key => !this._matchesGlob(key, pattern));
-    const results = await Promise.allSettled([
-      this.publishInvalidation('del-glob', pattern, undefined, false, true),
-      ...keys.map(key => this.publishInvalidation('del', key, undefined, false, true)),
-    ]);
     const failed = results.find(result => result.status === 'rejected');
     if (failed?.status === 'rejected') throw failed.reason;
   }
@@ -5457,9 +5513,12 @@ export class CacheService {
    * @param prefix - Metric name prefix. Default: `"tricache"`
    */
   static toPrometheusText(m: CacheMetrics, prefix = 'tricache', instanceName?: string): string {
+    if (!/^[a-zA-Z_:][a-zA-Z0-9_:]*$/.test(prefix)) {
+      throw new TypeError(`Invalid Prometheus metric prefix '${prefix}': must match [a-zA-Z_:][a-zA-Z0-9_:]*`);
+    }
     const parts: string[] = [];
-    if (m.namespace) parts.push(`namespace="${m.namespace}"`);
-    if (instanceName) parts.push(`instance="${instanceName}"`);
+    if (m.namespace) parts.push(`namespace="${escapePrometheusLabel(m.namespace)}"`);
+    if (instanceName) parts.push(`instance="${escapePrometheusLabel(instanceName)}"`);
     const lbl  = parts.length ? `{${parts.join(',')}}` : '';
     const lines: string[] = [];
 
@@ -5545,7 +5604,12 @@ export class CacheService {
     this._assertActive('rotateEncryptionKey');
     this.enc.rotateKey(newKeyBase64, newMode);
     if (this._workerPool) {
-      await this._workerPool.drainAndReinit(this.enc.toWorkerInit());
+      await this._workerPool.drainAndReinit({
+        ...this.enc.toWorkerInit(),
+        size: this.opts.workerPoolSize || undefined,
+        compression: this.opts.compression,
+        compressionThresholdBytes: this.opts.compressionThresholdBytes,
+      });
     }
     this.logger.info('tricache: encryption key rotated dynamically', { mode: this.enc.mode });
   }

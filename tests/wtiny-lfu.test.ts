@@ -40,6 +40,28 @@ describe('Window TinyLFU (W-TinyLFU) Admission Policy', () => {
       expect(stats.protectedSize).toBe(0);
     });
 
+    it('keeps segment budgets within nominal capacity for small, extreme, and invalid inputs', () => {
+      for (const capacity of [0, 1, 2, 3]) {
+        const cache = new WTinyLfuCache<string, number>({
+          capacity,
+          windowPercent: 0.9,
+          protectedPercent: 0.9,
+        });
+        for (let i = 0; i < 10; i++) cache.set(`small:${capacity}:${i}`, i);
+        expect(cache.capacity).toBe(capacity);
+        expect(cache.size).toBeLessThanOrEqual(capacity);
+      }
+
+      const invalid = new WTinyLfuCache<string, number>({
+        capacity: Number.NaN,
+        windowPercent: Number.POSITIVE_INFINITY,
+        protectedPercent: Number.NaN,
+      });
+      invalid.set('invalid', 1);
+      expect(invalid.capacity).toBe(0);
+      expect(invalid.size).toBe(0);
+    });
+
     it('admits new items into Window cache first', () => {
       const cache = new WTinyLfuCache({
         capacity: 20,
