@@ -3,7 +3,7 @@ import pkg from '../../package.json' with { type: 'json' };
 
 export default defineConfig({
   title: 'TriCache',
-  description: 'Enterprise Three-Tier Caching Engine for Node.js (RAM → /dev/shm → Redis)',
+  description: 'Node.js caching with bounded local memory, Redis/Valkey sharing, optional spill, and documented failure behavior.',
   base: '/TriCache/',
   cleanUrls: true,
   lastUpdated: true,
@@ -57,9 +57,9 @@ export default defineConfig({
     ['meta', { name: 'theme-color', content: '#0b2241' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:locale', content: 'en' }],
-    ['meta', { property: 'og:title', content: 'TriCache | Enterprise 3-Tier Caching Engine' }],
+    ['meta', { property: 'og:title', content: 'TriCache | Node.js caching with explicit failure behavior' }],
     ['meta', { property: 'og:site_name', content: 'TriCache' }],
-    ['meta', { property: 'og:description', content: 'Enterprise Three-Tier Caching Engine for Node.js: L1 In-Memory RAM → L1.5 Off-Heap /dev/shm & NVMe Spill → L2 Redis/Valkey.' }],
+    ['meta', { property: 'og:description', content: 'Bounded process-local memory, Redis/Valkey sharing, optional local spill, framework adapters, and documented operating limits.' }],
     ['meta', { property: 'og:image', content: '/TriCache/tricache.png' }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:image', content: '/TriCache/tricache.png' }],
@@ -75,6 +75,7 @@ export default defineConfig({
 
     nav: [
       { text: 'Guide', link: '/getting-started' },
+      { text: 'When to choose TriCache', link: '/when-to-choose' },
       { text: 'Architecture', link: '/architecture-internals' },
       { text: 'Kubernetes SRE', link: '/kubernetes/' },
       { text: 'Clustering & HA', link: '/clustering-high-availability' },
@@ -99,6 +100,9 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Introduction & Quickstart', link: '/getting-started' },
+          { text: 'When to choose TriCache', link: '/when-to-choose' },
+          { text: 'Pilot intake sheet (draft)', link: '/pilot-intake' },
+          { text: 'Pilot trace format (draft)', link: '/pilot-trace-format' },
           { text: 'Production Presets', link: '/getting-started#production-presets' },
           { text: 'Core Operations', link: '/getting-started#core-caching-operations' },
         ],

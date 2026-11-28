@@ -21,7 +21,21 @@ pnpm bench:compare --providers tricache-2tier,tricache-3tier,tricache-2tier-expa
 
 The default matrix also measures Bentocache, cache-manager with official Keyv memory/Redis stores, and node-redis client-side caching. Dependencies are pinned in this private workspace, not added to TriCache's runtime package.
 
-### Diagnostic CPU profiles
+## Separate multi-replica outage runner
+
+`bench:compare` measures healthy Redis traffic in one application replica. The separate `bench:outage` runner uses three application containers sharing a Redis and an origin, keeps offered requests flowing through a real Redis stop and empty restart, and compares ordinary spill with fixed-L1 and expanded-L1 two-tier controls:
+
+```sh
+pnpm build
+pnpm bench:outage --quick
+pnpm bench:outage --replicas=3 --repetitions=3 --rate=300 --seed=3735928559
+```
+
+The outage controller requires Node 24. Quick mode checks wiring, not performance. Read the [frozen setup, screening limits, measurement windows, and exclusions](OUTAGE.md) before running measured trials. Records under `bench/results/outage/` retain every request, phase errors/p99, per-replica CPU/cgroup measurements, aggregate origin arrivals and rolling one-second peaks, observed fault times, independent Redis recovery checks, fingerprints, and cleanup state.
+
+This is a synthetic, read-only workload with matched TriCache controls. It does not supply a customer's current stack, a representative trace, or fleet invalidation guarantees. No new admission policy is implemented. The separate `test:recovery-docker` remains a narrowly scoped correctness contract, rather than a workload performance comparison.
+
+## Diagnostic CPU profiles
 
 ```sh
 pnpm bench:compare --cpu-profile --providers tricache-2tier,tricache-3tier --profiles pressure --repetitions 1 --requests 2000 --rate 500

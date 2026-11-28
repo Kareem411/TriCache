@@ -37,15 +37,27 @@ Backends include TriCache RAM+Redis, RAM+tmpfs+Redis, and a two-tier control tha
 
 Freshness and singleflight probes, response checksums, actual Redis command counts, process/cgroup memory, CPU, queued/service latency, and disk-drain time are retained. Smoke runs and configurations failing the selected freshness/resource contract are not eligible speed comparisons. The suite is single-replica, with immutable payloads and no SWR, compression, encryption, or library backplanes: it does not evaluate framework/fleet behavior or production ROI.
 
-Read the [methodology and artifact guide](https://github.com/Kareem411/TriCache/blob/main/bench/compare/README.md) before interpreting results. Each run writes a new UUID directory under `bench/results/`, including exact traces, per-request samples, all trial rows, eligibility reasons, and paired differences. Incomplete trials fail the command rather than silently succeeding.
+The methodology and artifact guide is at `bench/compare/README.md`. Each run writes a new UUID directory under `bench/results/` with exact traces, per-request samples, all trial rows, eligibility reasons, and paired differences. The command reports incomplete trials as failures.
 
-An [exploratory pressure snapshot](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-16-pressure.md) preserves all repetitions, including regressions: spill reduced Redis commands but raised tail latency and CPU, while the expanded-RAM two-tier control made no measured Redis commands. These are historical results for a recorded fingerprint, not a production or universal-performance claim.
+In the exploratory pressure snapshot, spill reduced Redis commands and raised tail latency and CPU. The expanded-RAM two-tier control made no measured Redis commands. The repository report includes all repetitions in `bench/results-examples/2026-11-16-pressure.md`.
 
-The [write-churn regression experiment](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-16-churn.md) records stale-response findings, the resulting per-process invalidation fence, and repeated post-fix checks. The absence of flags in those traces is not an exhaustive correctness proof, and the spill latency/CPU regressions remain visible.
+The write-churn experiment records stale responses, the resulting per-process invalidation fence, post-fix checks, and spill latency and CPU regressions. See `bench/results-examples/2026-11-16-churn.md` in the repository.
 
 For bottleneck diagnosis, add `--cpu-profile`. This captures the warmed measurement/drain phase in `cpu-N.cpuprofile`, with sampled self/inclusive summaries. A local inspector session is used without opening a debug port. Profiled trials are explicitly excluded from speed comparisons because profiling changes CPU/memory overhead; use a separate unprofiled run to evaluate an optimization.
 
-The [spill filesystem fast-path experiment](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-16-spill-fastpath.md) records a small bucket-creation/staging-cleanup optimization and all unprofiled before/after trials. Median CPU and p99 improved in the tested pressure/churn traces, but individual regressions remain visible. This does not establish superiority over expanded RAM, a competitor, physical NVMe, or a production deployment.
+The spill filesystem fast-path experiment improved median CPU and p99 on the tested pressure and churn traces. See all unprofiled before/after trials, including individual regressions, in `bench/results-examples/2026-11-16-spill-fastpath.md`.
+
+## Public production-trace policy screening
+
+`pnpm bench:public-trace` compares LRU, W-TinyLFU, SIEVE, and S3-FIFO at four byte capacities on bounded windows from Twitter clusters 52 and 37. It reports read and byte miss ratios under explicit write and expiry assumptions. The repository includes setup and model details in `bench/public-trace/README.md` and results for all 48 cells in `bench/results-examples/2026-11-19-public-trace-baseline.md`. [Twitter cache-trace](https://github.com/twitter/cache-trace) · [libCacheSim](https://github.com/1a1a11a/libCacheSim)
+
+`pnpm bench:public-trace:l1` runs the projections through TriCache's own `SmartMemoryCache` with disk spill disabled. Its W-TinyLFU window is sized by entry count. The protocol is in `bench/public-trace/L1.md`. The report in `bench/results-examples/2026-11-19-public-trace-l1.md` covers misses, oversize rejections, Node process CPU, and memory.
+
+The benchmark-only S3-FIFO comparison uses the same `SmartMemoryCache` storage, codec, entry ceiling and packed-byte budget for all three Node modes. The protocol is in `bench/public-trace/S3-FIFO.md` and the no-go report is in `bench/results-examples/2026-11-19-public-trace-s3fifo.md`.
+
+`pnpm bench:public-trace:admission` traces the switch between byte-driven eviction and the full-main W-TinyLFU gate. The diagnosis and benchmark-only sketch ablation are in `bench/results-examples/2026-11-19-wtinylfu-admission.md`.
+
+`pnpm bench:public-trace:calibrate-admission` checks, with unchanged W-TinyLFU, whether fresh public traces actually bind at the entry limit and exercise the admission gate while remaining below the byte limit. The predeclared cluster 12/40 calibration selected cluster 12. The subsequent frozen held-out test of conservative sketch updates failed its acceptance screen; see `bench/results-examples/2026-11-19-entry-bound-admission.md`. Both conservative updates and S3-FIFO remain benchmark-only; production cache behavior is unchanged.
 
 ---
 

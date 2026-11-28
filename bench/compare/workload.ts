@@ -30,7 +30,7 @@ function zipf(size: number): (random: () => number) => number {
   };
 }
 
-export function makeTrace(config: CompareConfig, profile: Profile, repetition: number): Trace {
+export function makeTrace(config: CompareConfig, profile: Profile, repetition: number, shiftIndex = Math.floor(config.requests * 0.7)): Trace {
   const seed = (config.seed ^ Math.imul(repetition + 1, 0x9e3779b1) ^ createHash('sha256').update(profile).digest().readUInt32LE(0)) >>> 0;
   const random = random32(seed);
   const resident = entryLimit(config);
@@ -46,7 +46,7 @@ export function makeTrace(config: CompareConfig, profile: Profile, repetition: n
   }
   const operations = Array.from({ length: config.requests }, (_, index): Operation => ({
     index,
-    key: profile === 'shift' && index >= Math.floor(config.requests * 0.7)
+    key: profile === 'shift' && index >= shiftIndex
       ? `item:${workingSet + Math.floor(random() * resident * 2)}`
       : (profile === 'scan' || profile === 'shift') && random() >= 0.5 ? `scan:${index}`
         : `item:${profile === 'scan' || profile === 'shift' ? Math.floor(random() * hotSize) : select(random)}`,
@@ -56,7 +56,7 @@ export function makeTrace(config: CompareConfig, profile: Profile, repetition: n
   const hash = createHash('sha256').update(JSON.stringify({ seed, warmKeys, operations })).digest('hex');
   return { operations, warmKeys, hash, workingSet, seed,
     ...(profile === 'shift' && { phases: [{ startIndex: 0, label: 'mixed hot/unique scan' },
-      { startIndex: Math.floor(config.requests * 0.7), label: 'new-key uniform reuse burst; twice fixed L1 entry target' }] }) };
+       { startIndex: shiftIndex, label: 'new-key uniform reuse burst; twice fixed L1 entry target' }] }) };
 }
 
 export function makePayload(key: string, version: number, bytes: number, validUntil: number): Payload {

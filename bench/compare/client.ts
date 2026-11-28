@@ -6,7 +6,14 @@ import { validatePayload } from './workload.ts';
 import type { ReadReply } from './app.ts';
 import { distribution } from './statistics.ts';
 
-export interface RequestSample { index: number; key: string; write: boolean; arrivalMs: number; dispatchMs: number; responseMs: number; status: number; error: boolean; wrongValue: boolean; staleVersion: boolean; expiredValue: boolean; requiredVersion?: number; observedVersion?: number; readStartedAt?: number; payloadValidUntil?: number }
+export interface RequestSample { index: number; key: string; write: boolean; arrivalMs: number; dispatchMs: number; responseMs: number; status: number; error: boolean; wrongValue: boolean; staleVersion: boolean; expiredValue: boolean; requiredVersion?: number; observedVersion?: number; readStartedAt?: number; payloadValidUntil?: number; replica?: number }
+
+interface FleetTarget {
+  urls: readonly string[];
+  replicaFor(operation: Operation): number;
+  /** Anchor offered arrivals and fault scheduling to the same controller clock. */
+  start: number;
+}
 
 export async function warmApplication(url: string, token: string, keys: string[], config: CompareConfig): Promise<void> {
   const agent = makeAgent(config.concurrency);
@@ -23,26 +30,35 @@ export async function warmApplication(url: string, token: string, keys: string[]
   } finally { agent.destroy(); }
 }
 
-export async function driveTrace(url: string, token: string, trace: Trace, config: CompareConfig) {
+export async function driveTrace(target: string | FleetTarget, token: string, trace: Trace, config: CompareConfig) {
+  const fleet = typeof target === 'string' ? undefined : target;
+  const urls = typeof target === 'string' ? [target] : target.urls;
+  const routes = fleet && trace.operations.map(operation => {
+    const index = fleet.replicaFor(operation);
+    if (!Number.isSafeInteger(index) || index < 0 || index >= urls.length) throw new Error(`Invalid replica for operation ${operation.index}`);
+    return index;
+  });
   const agent = makeAgent(config.concurrency);
   const pending = new Set<Promise<void>>();
   const samples: RequestSample[] = [];
   const versions = new Map<string, { version: number; acknowledgedAt: number }>();
-  const start = performance.now();
+  const start = fleet?.start ?? performance.now();
   const cpu = process.cpuUsage();
-  const run = async (operation: Operation) => {
+  const run = async (operation: Operation, replica: number) => {
     const dispatchMs = performance.now() - start;
     const expected = versions.get(operation.key);
     const requireVersion = expected && dispatchMs - expected.acknowledgedAt >= 100 ? expected.version : 1;
     const sample: RequestSample = { ...operation, dispatchMs, responseMs: 0, status: 0, error: false, wrongValue: false, staleVersion: false, expiredValue: false };
+    if (fleet) sample.replica = replica;
     try {
-      const response = await fetchJson<ReadReply>(`${url}/${operation.write ? 'write' : 'value'}?key=${encodeURIComponent(operation.key)}`, token,
+      const response = await fetchJson<ReadReply>(`${urls[replica]}/${operation.write ? 'write' : 'value'}?key=${encodeURIComponent(operation.key)}`, token,
         { method: operation.write ? 'POST' : 'GET', agent, timeoutMs: config.requestTimeoutMs });
       sample.responseMs = performance.now() - start; // Do not time the benchmark's checksum validation.
       sample.status = response.status;
       sample.error = response.status !== 200;
       if (!sample.error) {
-        sample.wrongValue = !Number.isFinite(response.body.readStartedAt) || !validatePayload(response.body.value, operation.key);
+        sample.wrongValue = !Number.isFinite(response.body.readStartedAt) || !validatePayload(response.body.value, operation.key) ||
+          (fleet !== undefined && response.body.value.version !== 1); // The outage runner uses read-only traces.
         if (!sample.wrongValue) {
           sample.requiredVersion = requireVersion;
           sample.observedVersion = response.body.value.version;
@@ -63,13 +79,13 @@ export async function driveTrace(url: string, token: string, trace: Trace, confi
     finally { if (!sample.responseMs) sample.responseMs = performance.now() - start; samples.push(sample); }
   };
   try {
-    for (const operation of trace.operations) {
+    for (const [index, operation] of trace.operations.entries()) {
       if (config.rate) {
         const wait = operation.arrivalMs - (performance.now() - start);
         if (wait > 0) await sleep(Math.ceil(wait));
       }
       if (pending.size >= config.concurrency) await Promise.race(pending);
-      const promise = run(operation);
+      const promise = run(operation, routes?.[index] ?? 0);
       pending.add(promise);
       void promise.then(() => pending.delete(promise));
     }

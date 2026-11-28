@@ -1,0 +1,23 @@
+diff --git a/libCacheSim/cache/eviction/SLRU.c b/libCacheSim/cache/eviction/SLRU.c
+--- a/libCacheSim/cache/eviction/SLRU.c
++++ b/libCacheSim/cache/eviction/SLRU.c
+@@ -415,3 +415,5 @@ static bool SLRU_remove(cache_t *cache, obj_id_t obj_id) {
+   remove_obj_from_list(&(params->lru_heads[obj->SLRU.lru_id]),
+                        &(params->lru_tails[obj->SLRU.lru_id]), obj);
++  params->lru_n_bytes[obj->SLRU.lru_id] -= obj->obj_size + cache->obj_md_size;
++  params->lru_n_objs[obj->SLRU.lru_id]--;
+   cache_remove_obj_base(cache, obj, true);
+diff --git a/libCacheSim/cache/eviction/WTinyLFU.c b/libCacheSim/cache/eviction/WTinyLFU.c
+--- a/libCacheSim/cache/eviction/WTinyLFU.c
++++ b/libCacheSim/cache/eviction/WTinyLFU.c
+@@ -461,6 +461,10 @@ static bool WTinyLFU_remove(cache_t *cache, obj_id_t obj_id) {
+   if (params->LRU->remove(params->LRU, obj_id)) {
+     return true;
+   }
+   if (params->main_cache->remove(params->main_cache, obj_id)) {
++    // The next window victim needs room to enter an empty main cache.
++    if (params->main_cache->get_n_obj(params->main_cache) == 0) {
++      params->main_full = false;
++    }
+     return true;
+   }

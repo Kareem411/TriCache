@@ -43,7 +43,7 @@ async function command(executable: string, args: string[], timeoutMs = 30000, me
     child.stdout.on('data', data => { stdout = add(stdout, data); });
     child.stderr.on('data', data => { stderr = add(stderr, data); });
     child.on('error', error => { clearTimeout(timer); if (!settled) { settled = true; reject(error); } });
-    child.on('exit', code => {
+    child.on('close', code => {
       clearTimeout(timer);
       if (settled) return;
       settled = true;
@@ -53,16 +53,16 @@ async function command(executable: string, args: string[], timeoutMs = 30000, me
   });
 }
 
-const docker = (args: string[], timeoutMs?: number) => command('docker', args, timeoutMs);
+export const docker = (args: string[], timeoutMs?: number) => command('docker', args, timeoutMs);
 
-async function endpoint(container: string, port: number): Promise<string> {
+export async function endpoint(container: string, port: number): Promise<string> {
   const mapping = await docker(['port', container, `${port}/tcp`]);
   const match = mapping.match(/^127\.0\.0\.1:(\d+)$/m);
   if (!match) throw new Error('Docker did not bind the benchmark endpoint to loopback');
   return `http://127.0.0.1:${match[1]}`;
 }
 
-async function ready<T>(url: string, token: string, container: string): Promise<T> {
+export async function ready<T>(url: string, token: string, container: string): Promise<T> {
   const deadline = performance.now() + 30000;
   while (performance.now() < deadline) {
     try { return await checkedJson<T>(`${url}/health`, token, { timeoutMs: 1000 }); }
@@ -74,24 +74,29 @@ async function ready<T>(url: string, token: string, container: string): Promise<
   throw new Error('Benchmark service never became ready');
 }
 
-async function removeContainer(id: string): Promise<void> {
+export async function removeContainer(id: string): Promise<void> {
   try { await docker(['stop', '--time', '2', id], 10000); } catch { /* Already exited. */ }
   try { await docker(['rm', '--force', id], 10000); }
   catch (error) { if (!(error instanceof Error && error.message.includes('No such container'))) throw error; }
 }
 
-export async function runComparison(args: string[]): Promise<string> {
-  const config = parseConfig(args);
+export async function prepareBenchmarkImage(skipBuild: boolean) {
   if (!existsSync(path.join(root, 'dist', 'index.js'))) throw new Error('Run pnpm build before the comparison; compiled artifacts are measured and hashed');
   const fingerprint = runtimeFingerprint();
   const image = `tricache-benchmark:${fingerprint.slice(0, 16)}`;
   await docker(['version', '--format', '{{.Server.Version}}']);
-  if (!config.skipBuild) {
+  if (!skipBuild) {
     console.log('Building the pinned Linux benchmark image (runtime dependencies only)...');
     await docker(['build', '--file', 'bench/compare/Dockerfile', '--tag', image, '--label', `tricache.benchmark.fingerprint=${fingerprint}`, '.'], 300000);
   }
-  const imageInfo = JSON.parse(await docker(['image', 'inspect', '--format', '{{json .}}', image]));
+  const imageInfo = JSON.parse(await docker(['image', 'inspect', '--format', '{{json .}}', image])) as { Id: string; Config: { Labels?: Record<string, string> } };
   if (imageInfo.Config.Labels?.['tricache.benchmark.fingerprint'] !== fingerprint) throw new Error('Benchmark image does not match the compiled artifacts and adapters');
+  return { image, imageId: imageInfo.Id, fingerprint };
+}
+
+export async function runComparison(args: string[]): Promise<string> {
+  const config = parseConfig(args);
+  const { image, imageId, fingerprint } = await prepareBenchmarkImage(config.skipBuild);
   const runId = randomUUID();
   const name = `tricache-bench-${runId.slice(0, 12)}`;
   const token = randomUUID();
@@ -187,7 +192,7 @@ export async function runComparison(args: string[]): Promise<string> {
       catch (error) { cleanupFailures.push(error instanceof Error ? error.message : String(error)); }
     }
     const metadata = { schemaVersion: 1, runId, createdAt: new Date().toISOString(), config, compiledAndAdapterFingerprint: fingerprint,
-      benchmarkImageId: imageInfo.Id, controller: { node: process.version, platform: process.platform, arch: process.arch, cpuModel: os.cpus()[0]?.model },
+      benchmarkImageId: imageId, controller: { node: process.version, platform: process.platform, arch: process.arch, cpuModel: os.cpus()[0]?.model },
       limitations: ['synthetic HTTP origin, not a database', 'single replica; no library backplanes/SWR/compression/encryption',
         'cache entry/byte targets are not identical heap footprints; Docker quotas and measured cgroups are authoritative',
         'scheduled-arrival latency includes client dispatch backlog; service latency and load-generator CPU are separate',

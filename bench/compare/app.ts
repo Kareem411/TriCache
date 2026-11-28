@@ -17,21 +17,25 @@ import type { Payload } from './workload.ts';
 import { CPU_PROFILE_PATH, startCpuProfile } from './profiling.ts';
 
 export interface ReadReply { value: Payload; readStartedAt: number }
-export interface AppEnvironment { config: CompareConfig; provider: Provider; namespace: string; token: string; redisUrl: string; originUrl: string; directory: string }
+export interface AppEnvironment { config: CompareConfig; provider: Provider; namespace: string; token: string; redisUrl: string; originUrl: string; directory: string;
+  fleet?: { replicas: number; index: number } }
 
 export async function startApp(environment: AppEnvironment, port = 3000) {
-  const { config, provider, namespace, token, redisUrl, originUrl, directory } = environment;
+  const { config, provider, namespace, token, redisUrl, originUrl, directory, fleet } = environment;
   mkdirSync(directory, { recursive: true });
   const filesystemType = Number(statfsSync(directory).type);
   if (provider === 'tricache-3tier' && filesystemType !== 0x01021994) throw new Error('Three-tier benchmark requires a real Linux tmpfs mount');
   const boot = performance.now();
   const originAgent = makeAgent(config.concurrency);
-  const observer = createClient({ url: redisUrl, socket: { connectTimeout: 2500, reconnectStrategy: false } });
-  observer.on('error', () => {});
-  await observer.connect();
-  const probes = await probeBackend(reader => makeBackend(provider, config, `${namespace}-probe`, redisUrl,
-    path.join(directory, reader ? 'probe-reader' : 'probe-writer')), config.payloadBytes);
-  const backend: Backend = await makeBackend(provider, config, namespace, redisUrl, path.join(directory, 'main'));
+  // The healthy runner reads INFO before/after its measurement. An outage trial
+  // stops Redis and resets its counters, so do not open that observer connection.
+  const observer = fleet ? undefined : createClient({ url: redisUrl, socket: { connectTimeout: 2500, reconnectStrategy: false } });
+  observer?.on('error', () => {});
+  await observer?.connect();
+  const probeNamespace = `${namespace}-probe${fleet ? `-${fleet.index}` : ''}`;
+  const probes = await probeBackend(reader => makeBackend(provider, config, probeNamespace, redisUrl,
+    path.join(directory, reader ? 'probe-reader' : 'probe-writer'), fleet?.replicas), config.payloadBytes);
+  const backend: Backend = await makeBackend(provider, config, namespace, redisUrl, path.join(directory, 'main'), fleet?.replicas);
   global.gc?.(); // Same setup-only GC policy; never force GC during measured traffic.
   const setupWithProbesMs = performance.now() - boot;
   let active = 0, errors = 0, originReads = 0;
@@ -53,7 +57,35 @@ export async function startApp(environment: AppEnvironment, port = 3000) {
             cgroupLimitBytes: readCgroup('limit'), filesystemType, forcedSetupGc: typeof global.gc === 'function' } });
         return;
       }
-      if (url.pathname === '/begin' && request.method === 'POST') {
+      if (fleet && url.pathname === '/sample/start' && request.method === 'POST') {
+        if (active || stopSampling) throw new Error('Cannot start overlapping sampling');
+        stopSampling = resourceSampler(config.sampleMs);
+        json(response, 200, { started: true }); return;
+      }
+      if (fleet && url.pathname === '/sample/stop' && request.method === 'POST') {
+        if (!stopSampling) throw new Error('Sampling not started');
+        const resources = stopSampling();
+        stopSampling = url.searchParams.get('continue') === '1' ? resourceSampler(config.sampleMs) : undefined;
+        json(response, 200, resources); return;
+      }
+      if (fleet && url.pathname === '/verify-redis' && request.method === 'POST') {
+        if (active) throw new Error('Verify only after the measured requests settle');
+        // No ping or synthetic key during measurement. Afterwards, verify the
+        // existing writer through a cold peer with a separate Redis connection.
+        const key = `probe:recovery-${fleet.index}`;
+        const peer = await makeBackend(provider, config, namespace, redisUrl, path.join(directory, 'recovery-peer'), fleet.replicas);
+        let independentRedisRead = false;
+        try {
+          const value = await checkedJson<Payload>(`${originUrl}/value?key=${key}`, token, { agent: originAgent, timeoutMs: config.requestTimeoutMs });
+          await backend.put(key, value, config.ttlMs);
+          let missed = false;
+          const found = await peer.get(key, async () => { missed = true; return value; }, config.ttlMs);
+          independentRedisRead = !missed && found.key === key && found.checksum === value.checksum;
+        } finally { await peer.close(); }
+        json(response, 200, { independentRedisRead });
+        return;
+      }
+      if (observer && url.pathname === '/begin' && request.method === 'POST') {
         if (active || stopSampling) throw new Error('Cannot start overlapping measurement');
         await backend.drain();
         before = { redis: measuredRedisInfo(await observer.info('all')), backend: backend.stats(), originReads, errors };
@@ -61,7 +93,7 @@ export async function startApp(environment: AppEnvironment, port = 3000) {
         stopSampling = resourceSampler(config.sampleMs);
         json(response, 200, { started: true }); return;
       }
-      if (url.pathname === '/finish' && request.method === 'POST') {
+      if (observer && url.pathname === '/finish' && request.method === 'POST') {
         if (active || !stopSampling || !before) throw new Error('Measurement is not idle or not started');
         const drainStart = performance.now();
         await backend.drain();
@@ -97,7 +129,7 @@ export async function startApp(environment: AppEnvironment, port = 3000) {
     stopSampling?.(); stopSampling = undefined;
     profiler?.dispose(); profiler = undefined;
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeIdleConnections(); });
-    try { await backend.close(); } finally { originAgent.destroy(); if (observer.isOpen) observer.destroy(); }
+    try { await backend.close(); } finally { originAgent.destroy(); if (observer?.isOpen) observer.destroy(); }
   } };
 }
 
@@ -105,9 +137,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const provider = process.env.BENCH_PROVIDER as Provider;
   const token = process.env.BENCH_TOKEN;
   if (!token || !PROVIDERS.includes(provider) || !process.env.BENCH_CONFIG || !process.env.BENCH_NAMESPACE) throw new Error('Invalid benchmark application environment');
+  const fleet = process.env.BENCH_REPLICAS === undefined ? undefined : { replicas: Number(process.env.BENCH_REPLICAS), index: Number(process.env.BENCH_REPLICA_INDEX) };
+  if (fleet && (!Number.isInteger(fleet.replicas) || fleet.replicas < 2 || fleet.replicas > 8 ||
+    !Number.isInteger(fleet.index) || fleet.index < 0 || fleet.index >= fleet.replicas || !provider.startsWith('tricache-'))) throw new Error('Invalid benchmark replica configuration');
   const application = await startApp({ config: JSON.parse(process.env.BENCH_CONFIG), provider, token,
     namespace: process.env.BENCH_NAMESPACE, redisUrl: process.env.BENCH_REDIS_URL ?? 'redis://redis:6379',
-    originUrl: 'http://origin:3001', directory: '/cache' });
+    originUrl: 'http://origin:3001', directory: '/cache', fleet });
   let stopping = false;
   const stop = async () => { if (stopping) return; stopping = true; await application.close(); process.exit(0); };
   process.once('SIGTERM', stop); process.once('SIGINT', stop);

@@ -1,0 +1,7 @@
+*
+!bench/
+!bench/public-trace/
+!bench/public-trace/adapter/
+!bench/public-trace/adapter/main.c
+!bench/public-trace/adapter/check-removals.c
+!bench/public-trace/adapter/libcachesim-removals.patch

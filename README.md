@@ -12,7 +12,7 @@
 > 🌐 **Documentation Site**: **[https://kareem411.github.io/TriCache/](https://kareem411.github.io/TriCache/)**  
 > 📦 **npm Package**: **[`npm install tricache`](https://www.npmjs.com/package/tricache)**
 
-**TriCache** is a Node.js cache library for applications that need bounded per-process memory, Redis/Valkey sharing, and optional local spill. Reads can use **L1 RAM** $\rightarrow$ **L1.5 disk/tmpfs** $\rightarrow$ **L2 Redis/Valkey**; the disk tier trades additional local CPU/memory and outage behavior for a local fallback. The package combines per-process singleflight, configurable stale-while-revalidate, invalidation, and framework integrations. It is most relevant when these controls are useful in one library; local spill is not automatically faster or cheaper. Compare against a two-tier cache and larger L1 using your workload and resource limits.
+**TriCache** is a Node.js cache library for teams that need bounded process-local memory, Redis/Valkey sharing, and explicit cache behavior during backend outages and shutdown. It combines optional local spill, per-process singleflight, configurable stale-while-revalidate, invalidation, observability, and framework adapters. The strongest case is operational: a controlled Linux probe verified that a retained spill entry can serve during a Redis outage without an origin read, and same-key misses coalesce within one process. This is not a performance or durability guarantee. Spill adds local CPU and memory costs; start with two tiers and [evaluate the tradeoffs against your workload](docs/when-to-choose.md).
 
 ---
 
@@ -27,8 +27,11 @@ npm install tricache # or pnpm add tricache
 ```typescript
 import { CacheService } from 'tricache';
 
-// 1. One-line preset: W-TinyLFU, Redis Streams, /dev/shm off-heap spill, & SWR
-const cache = CacheService.preset('nextjs', { redisHost: process.env.REDIS_HOST });
+// 1. Start with RAM + Redis; evaluate local spill separately
+const cache = CacheService.preset('nextjs', {
+  redisHost: process.env.REDIS_HOST,
+  disableDisk: true,
+});
 await cache.ready();
 
 // 2. Get-or-fetch with thundering-herd coalescing & 60s background SWR
@@ -42,6 +45,8 @@ const user = await cache.get(
 // 3. Bump a concrete tag generation and publish invalidation to peers
 await cache.invalidateTag('users');
 ```
+
+To opt into local spill for an evaluation, set `disableDisk: false` and configure a writable `diskCacheDir` and a suitable `diskMaxBytes` budget. The [multi-replica outage study](bench/results-examples/2026-11-18-multi-replica-outage.md) did not pass its performance screen: expanded RAM matched or beat spill's outage-origin peaks with lower healthy-period CPU in the tested workloads.
 
 ---
 
@@ -117,7 +122,7 @@ const cache = CacheService.preset('microservice', { redisHost: 'redis.internal' 
 // 3. Serverless (AWS Lambda / Cloud Run: memory-only, fast 1s timeouts, pubsub)
 const cache = CacheService.preset('serverless', { redisHost: 'redis.internal' });
 
-// 4. Enterprise Hardened (Generational tags, strict singletons, fail-closed rate limits, 80% OOM guard)
+// 4. Strict singleton/fail-closed defaults with generational tags and OOM protection
 const cache = CacheService.preset('enterprise-hardened', { redisHost: 'redis.internal' });
 ```
 
@@ -150,6 +155,10 @@ const cache = CacheService.preset('enterprise-hardened', { redisHost: 'redis.int
 ## 📚 Documentation & Deep Dives
 
 * 📖 **[Documentation Portal](https://kareem411.github.io/TriCache/)** — Official VitePress guides, architecture, and API reference
+* **[When to choose TriCache](docs/when-to-choose.md)** — Fit, tested failure behavior, tradeoffs, and an evaluation plan
+* **[Pilot intake sheet](docs/pilot-intake.md)** — Proposed intake and decision record for one prospective-user pilot
+* **[Pilot trace format](docs/pilot-trace-format.md)** — Proposed privacy-safe trace schema; importer intentionally deferred
+* **[Entry-bound admission result](bench/results-examples/2026-11-19-entry-bound-admission.md)** — Public-trace calibration and conservative-update no-go
 * 🔬 **[Architecture & Implementation Details](docs/architecture-internals.md)** — L1 admission, bounded tiers, invalidation, serialization and snapshot implementation
 * ☸️ **[Kubernetes SRE & Production Guide](docs/kubernetes-production-guide.md)** — `/dev/shm`, cgroups, eviction defense, readiness probes
 * ☁️ **[Cold-Start Cloud Snapshot Hydration](docs/cold-start-cloud-hydration.md)** — S3, Cloudflare R2, readiness gates
