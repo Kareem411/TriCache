@@ -166,6 +166,19 @@ describe('freshness and ownership hardening', () => {
     await expect(instance.get('item', failing, 1, { swr: 2 })).rejects.toThrow('offline');
   });
 
+  it('retains dependency discovery throughout stale-if-error grace', async () => {
+    vi.useFakeTimers();
+    const instance = cache({ staleIfError: 10, maxDependencyEdges: 1 });
+    await instance.get('derived', async () => 'old', 1, { swr: 2, dependsOn: ['source'] });
+    vi.advanceTimersByTime(1_100);
+    await instance.get('derived', async () => { throw new Error('offline'); }, 1, { swr: 2 });
+    await vi.advanceTimersByTimeAsync(3_000);
+    await expect(instance.set('other', 'blocked', 60, undefined, { dependsOn: ['other-source'] }))
+      .rejects.toBeInstanceOf(CacheCapacityError);
+    await instance.delete('source');
+    expect(instance.has('derived')).toBe(false);
+  });
+
   it('isolates producer and iterator mutations when structured cloning is enabled', async () => {
     const instance = cache({ cloneStrategy: 'structuredClone' });
     const producer = { nested: { value: 1 } };

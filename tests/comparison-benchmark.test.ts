@@ -30,13 +30,15 @@ describe('Reproducible comparison configuration and traces', () => {
     expect(quick.repetitions).toBe(1);
     expect(parseConfig([]).quick).toBe(false);
     quick.providers.pop();
-    expect(DEFAULT_CONFIG.providers).toHaveLength(6);
+    expect(DEFAULT_CONFIG.providers).toHaveLength(7);
   });
 
   it('accepts bounded explicit settings in either CLI spelling', () => {
     const config = parseConfig(['--requests=3000', '--rate', '1000', '--profiles', 'pressure,churn', '--providers=tricache-2tier,tricache-3tier']);
     expect(config.requests).toBe(3000);
     expect(config.profiles).toEqual(['pressure', 'churn']);
+    expect(parseConfig(['--spill-storage=overlay', '--providers=lru-redis']).spillStorage).toBe('overlay');
+    expect(() => parseConfig(['--spill-storage=nvme'])).toThrow();
   });
 
   it('preserves the historical pressure trace', () => {

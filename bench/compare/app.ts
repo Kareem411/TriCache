@@ -24,7 +24,11 @@ export async function startApp(environment: AppEnvironment, port = 3000) {
   const { config, provider, namespace, token, redisUrl, originUrl, directory, fleet } = environment;
   mkdirSync(directory, { recursive: true });
   const filesystemType = Number(statfsSync(directory).type);
-  if (provider === 'tricache-3tier' && filesystemType !== 0x01021994) throw new Error('Three-tier benchmark requires a real Linux tmpfs mount');
+  if (config.spillStorage === 'overlay') {
+    if (filesystemType !== 0x794c7630) throw new Error('Overlay benchmark requires a real Linux overlay filesystem');
+  } else if (provider === 'tricache-3tier' && filesystemType !== 0x01021994) {
+    throw new Error('Three-tier benchmark requires a real Linux tmpfs mount');
+  }
   const boot = performance.now();
   const originAgent = makeAgent(config.concurrency);
   // The healthy runner reads INFO before/after its measurement. An outage trial

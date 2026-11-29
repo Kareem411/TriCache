@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "dateLocal": "2026-11-30",
+  "status": "uncommitted correctness-validated candidate; performance improvement not established",
+  "branch": "1.0.3",
+  "head": "1d2e869f0ad0adb0913fad9ee344c9ff4f2a174b",
+  "compiledAndAdapterFingerprint": "7f338f6f477298cde0e71b3f4be0c7527f56c8143a20ca7d203ca86227a313dc",
+  "sourceSha256": {
+    "src/disk-tier.ts": "cf56e5e45223bc23039d1eaa43f71381eeb7111ee557c5cd2e1d9967a617f119",
+    "src/cache-service.ts": "400897975fa9901efc9e00ce96cfd78dd31d76b754702164009c83427755a1e3",
+    "tests/disk-tier.test.ts": "f8df10ec9b1daac1506abdabec8c755d79f8d86170571ce2d0e880078dc74a62"
+  },
+  "validation": {
+    "unit": { "tests": 1424, "files": 126, "platforms": ["Windows", "Linux"], "passed": true },
+    "liveRedis": { "tests": 72, "files": 11, "version": "7.4.12", "platform": "Linux", "required": true, "skipped": 0, "passed": true },
+    "sourceAndTestTypechecks": { "platforms": ["Windows", "Linux"], "passed": true },
+    "lint": { "sourceTestScripts": "passed", "benchmarkCompare": "passed", "allBenchmarkScopesOnLinux": "passed" },
+    "build": { "formats": ["ESM", "CommonJS", "DTS"], "includesCli": true, "platforms": ["Windows", "Linux"], "passed": true },
+    "packageConsumers": { "entryPoints": 9, "platforms": ["Windows", "Linux"], "typesAndRuntime": "passed", "compiledWorkerRoundTrip": "passed" },
+    "productionStartSmoke": { "platform": "Linux", "mode": "local", "passed": true, "productionReadinessClaim": false },
+    "spillCrashProbe": { "platform": "Linux", "passed": true, "fault": "process exit after rename before SQLite insert", "readOutcome": "cold miss", "durabilityClaim": false },
+    "documentation": {
+      "Windows": { "passed": true },
+      "Linux": { "passed": false, "reason": "spawnSync git ENOENT; slim validation image lacks Git", "precedingCorrectnessChecksPassed": true }
+    },
+    "combinedLinuxCommandExitCode": 1,
+    "combinedLinuxCommandFailureStage": "documentation build only; lifecycle probes subsequently ran separately",
+    "linuxValidationImage": "sha256:364651fe01f0b2d892bbbdc7a04af3abbc13cc2554b8ba474252203c53b54828",
+    "linuxValidationLog": "C:\\Users\\zadka\\.local\\share\\opencode\\shell\\a79a15c4e92d84372805fe39b4e8aa80f40f8dfd\\sh_22963c4d000182vLMNI6G11XX2.out",
+    "shutdown": {
+      "passed": true,
+      "modes": ["normal", "deadline", "redis-down"],
+      "report": "bench/results/shutdown/tricache-shutdown-9229bba4-8fc1-4d45-9b46-87589bf366a6/report.json",
+      "cleanupErrors": []
+    },
+    "storagePermissions": {
+      "passed": true,
+      "modes": ["sqlite", "file-only"],
+      "report": "bench/results/storage-permissions/tricache-storage-eda44b09-f1d0-4636-b9d0-af02935fa3df/report.json",
+      "cleanupErrors": []
+    },
+    "redisRecovery": {
+      "passed": true,
+      "independentRedisReadAfterRecovery": true,
+      "report": "bench/results/redis-recovery/tricache-recovery-80db71ca-6e45-4ad5-b3e7-0695797329e0/report.json",
+      "cleanupErrors": []
+    }
+  },
+  "benchmark": {
+    "runId": "35d4afd7-3bd4-4cf3-8d33-d6fd480ae1f8",
+    "report": "bench/results/async-disk-read-limits-final-retry/35d4afd7-3bd4-4cf3-8d33-d6fd480ae1f8/report.json",
+    "reportSha256": "ec602df40f21d862c236663028ad3e30193e985282f95eb2f67331d8a8e3ebaf",
+    "profile": "pressure",
+    "payloadBytes": 2048,
+    "repetitions": 3,
+    "trials": 6,
+    "eligible": 6,
+    "responseFailures": 0,
+    "cleanupFailures": [],
+    "twoTier": { "p99MedianMs": 25.2455, "p99RangeMs": [17.1246, 199.9099], "cpuMedianMs": 2095.85, "redisCommandsMedian": 1908, "peakCgroupMedianMiB": 60.9609375 },
+    "threeTier": { "p99MedianMs": 48.2623, "p99RangeMs": [45.4295, 66.5005], "cpuMedianMs": 3171.275, "redisCommandsMedian": 609, "peakCgroupMedianMiB": 80.4375 },
+    "threeTierDiskHits": [79, 431, 499],
+    "threeTierL2Hits": [558, 203, 123],
+    "threeTierEndingWatchdogStages": [3, 0, 0],
+    "matchedSyncAsyncBaseline": false,
+    "performanceImprovementEstablished": false,
+    "limitations": ["uncontrolled host variance", "two-tier third trial dispatch-backlog p99 167.97 ms", "three-tier service p99 40.09-58.25 ms", "watchdog diversion and async filesystem queueing not isolated", "tmpfs is not physical SSD/NVMe evidence"]
+  },
+  "interruptedAttempt": {
+    "runId": "f9a30ffd-af05-419d-ad51-24142739430a",
+    "reason": "agent configured a 60000 ms background shell timeout",
+    "shellExitCode": 143,
+    "completeReport": false,
+    "partialArtifactsRetained": true,
+    "ownedResourcesCleaned": true,
+    "performanceEligible": false
+  },
+  "releaseActions": [],
+  "externalCloudPilotOrPhysicalDeviceEvidence": false
+}

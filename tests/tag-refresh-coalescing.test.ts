@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { CacheService } from '../src/cache-service';
 import type { CacheOptions } from '../src/types';
+import { namespaceDomainKey } from '../src/utils/namespace-key.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (error: unknown) => void;
@@ -157,7 +158,7 @@ it('initializes an absent Redis generation once for a concurrent group', async (
   expect(driver.get).toHaveBeenCalledTimes(1);
   gate.resolve(null);
   expect(await Promise.all(calls)).toEqual(Array(32).fill(0));
-  expect(driver.set).toHaveBeenCalledExactlyOnceWith('refresh-test:tag_ver:users', '0', 'NX');
+  expect(driver.set).toHaveBeenCalledExactlyOnceWith(namespaceDomainKey('refresh-test', 'tag-version', 'users'), '0', 'NX');
 });
 
 it('bounds active bookkeeping and still serves tags beyond the tracking cap', async () => {

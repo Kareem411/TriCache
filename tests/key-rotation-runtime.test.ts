@@ -33,6 +33,7 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
 
     svc = new CacheService({
       diskCacheDir: diskDir,
+      disableDisk: false,
       disableRedis: true,
       encryptionKey: key1,
       encryptionMode: 'aes-256-gcm',
@@ -40,7 +41,7 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
 
     // Write value under Key 1 directly to disk tier
     const payload1 = defaultCodec.encode({ name: 'Alice', role: 'admin' });
-    const disk = (svc as unknown as { disk: { save: (k: string, e: unknown) => Promise<void> } }).disk;
+    const disk = (svc as unknown as { disk: { save: (k: string, e: unknown) => Promise<void>; drain: () => Promise<boolean> } }).disk;
     await disk.save(namespaceKey('', 'user:profile:1'), {
       data: payload1,
       size: payload1.length,
@@ -52,6 +53,9 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
     });
 
     // Rotate to Key 2 dynamically
+    // save() can return after its caller deadline while physical work continues.
+    // This test needs the pre-rotation file, so wait for that work explicitly.
+    expect(await disk.drain()).toBe(true);
     await svc.rotateEncryptionKey(key2, 'aes-256-gcm');
 
     // Read pre-rotation entry: should fall back to previous key seamlessly
@@ -70,6 +74,7 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
       isCompressed: true,
     });
 
+    expect(await disk.drain()).toBe(true);
     const val2 = await svc.get('user:profile:2', async () => ({ name: 'Fetched', role: 'guest' }));
     expect(val2).toEqual({ name: 'Bob', role: 'user' });
   });
@@ -84,43 +89,45 @@ describe('Runtime dynamic key rotation (rotateEncryptionKey)', () => {
       disableRedis: true,
       encryptionKey: key1,
       encryptionMode: 'aes-256-gcm',
+      compression: 'none',
       workerThreads: true,
       workerThresholdBytes: 10,
     });
 
-    const pool = (svc as unknown as { _workerPool: { encrypt: (s: string) => Promise<string> } | null })._workerPool;
+    const pool = (svc as unknown as { _workerPool: { encrypt: (s: string, context?: string) => Promise<string> } | null })._workerPool;
     expect(pool).not.toBeNull();
 
     // Start an in-flight encrypt operation
     const largePayload = JSON.stringify({ items: Array.from({ length: 100 }, (_, i) => `item-${i}`) });
-    const inFlightEncrypt = pool!.encrypt(largePayload);
+    const inFlightEncrypt = pool!.encrypt(largePayload, 'rotation-test-context');
 
     // Trigger key rotation concurrently
     const rotatePromise = svc.rotateEncryptionKey(key2, 'aes-256-gcm');
 
     const [encryptedResult] = await Promise.all([inFlightEncrypt, rotatePromise]);
     expect(encryptedResult).toBeDefined();
-    expect(encryptedResult.startsWith('enc:v1:')).toBe(true);
+    expect(encryptedResult.startsWith('enc:v2:')).toBe(true);
   });
 
   it('retains worker count, compression and threshold through repeated key rotations', async () => {
     svc = new CacheService({ disableDisk: true, disableRedis: true, workerThreads: true, workerPoolSize: 1,
       workerThresholdBytes: 1, compression: 'gzip', compressionThresholdBytes: 17, encryptionKey: makeKey(32, 'a') });
     const internals = svc as unknown as { _workerPool: WorkerPool;
-      _serializeAndEncrypt(value: string): Promise<string> };
+      _serializeAndEncrypt(value: string, context?: string): Promise<string> };
     const pool = internals._workerPool;
+    const context = 'worker-rotation-test-context';
     expect(pool.isAvailable).toBe(true);
-    let previous = await internals._serializeAndEncrypt('x'.repeat(100));
+    let previous = await internals._serializeAndEncrypt('x'.repeat(100), context);
     expect(previous).toMatch(/^ecp:v1:/);
     for (const char of ['b', 'c']) {
-      const pending = internals._serializeAndEncrypt('in-flight'.repeat(1000));
+      const pending = internals._serializeAndEncrypt('in-flight'.repeat(1000), context);
       await svc.rotateEncryptionKey(makeKey(32, char));
       expect((pool as unknown as { workers: unknown[] }).workers).toHaveLength(1);
-      expect(await pool.decrypt(await pending)).toBe('in-flight'.repeat(1000));
-      expect(await pool.decrypt(previous)).toBe('x'.repeat(100));
-      previous = await internals._serializeAndEncrypt('x'.repeat(100));
+      expect(await pool.decrypt(await pending, context)).toBe('in-flight'.repeat(1000));
+      expect(await pool.decrypt(previous, context)).toBe('x'.repeat(100));
+      previous = await internals._serializeAndEncrypt('x'.repeat(100), context);
       expect(previous).toMatch(/^ecp:v1:/);
-      expect(await internals._serializeAndEncrypt('small')).toMatch(/^enc:v1:/);
+      expect(await internals._serializeAndEncrypt('small', context)).toMatch(/^enc:v2:/);
     }
   });
 

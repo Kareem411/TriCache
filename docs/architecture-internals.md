@@ -80,6 +80,8 @@ TriCache defends against negative query penetration (e.g. 404 routes, bot crawle
 * **Dynamic JS Fallback**: When $L_1$ entry ceiling exceeds the 10,400-entry capacity of the 100K-bit filter, TriCache automatically provisions an optimally sized pure-JS filter:
   $$m = \left\lceil \frac{-n \cdot \ln(p)}{(\ln 2)^2} \right\rceil, \quad k = \text{round}\left(\frac{m}{n} \cdot \ln 2\right)$$
 * **MurmurHash3 Kirsch-Mitzenmacher**: Edge isolates use a double-hashing filter ($h_i(x) = h_1(x) + i \cdot h_2(x) \pmod m$) eliminating bit clustering.
+* **Complete-key hashing**: Keys beyond the WASM filter's UTF-8 staging limit are hashed in full, so keys with a shared long prefix do not collapse to the same staged prefix. Bloom collisions are still possible.
+* **Measured false-positive rate**: The rate is false positives divided by absent-key checks, not all checks. Frequent hits must not dilute the reported rate. An isolate-local Edge filter gates remote reads only with explicit `bloomFilterAuthoritative: true`; see the [Edge consistency boundary](./integrations/edge.md#_4-cold-miss-penetration-defense-edge-murmur3-bloom-filter).
 
 ---
 
@@ -107,16 +109,19 @@ for (let i = 0; i < words; i++) {
 
 ## 5. Wire Envelopes & Cryptographic Storage
 
-All entries written to Redis ($L_2$) and the disk tier ($L_{1.5}$) use self-describing magic prefixes:
+New Node Redis values use `mpk:v1:` plus base64 MessagePack inside optional compression/encryption. The encrypted formats below distinguish context-bound GCM writes from earlier context-free values. Disk entries use a `DTIERV2\0` outer header containing expiry metadata and an inner payload that may be encrypted.
 
 | Prefix / Magic Header | Mode | Description |
 |---|---|---|
-| `enc:v1:<base64>` | AES-256-GCM | Authenticated 32-byte AEAD envelope with 12-byte IV and 16-byte MAC tag |
-| `a128:v1:<base64>` | AES-128-GCM | Authenticated 16-byte AEAD envelope (~15% faster on non-AES-NI hardware) |
-| `ctr:v1:<base64>` | AES-128-CTR | Unauthenticated stream cipher (fastest, requires transport-level integrity) |
-| `cmp:v1:<data>` | Compressed | Brotli or Gzip compressed payload |
-| `ecp:v1:<data>` | Encrypted + Compressed | Compressed before encryption |
-| `TRIC1ENC\|...` | Disk Tier V2/V3 | Binary disk envelope with CRC validation and owner-only (0o600) permissions |
+| `enc:v2:<base64>` | AES-256-GCM | 32-byte key; 12-byte IV, 16-byte authentication tag, and ciphertext bound to the supplied cache context |
+| `a128:v2:<base64>` | AES-128-GCM | 16-byte key; the same context-binding policy |
+| `ctr:v1:<base64>` | AES-128-CTR | Unauthenticated ciphertext; transport TLS does not authenticate stored values |
+| `cmp:v1:<base64>` | Compressed | Unencrypted payload using the selected supported compression codec |
+| `ecp:v1:<base64>` | Encrypted + compressed | Compression precedes encryption; new GCM writes contain the context-bound binary form |
+| `TRIC2ENC` / `TRIC2128` | Binary AES-GCM | Context-bound inner payload used by new encrypted disk entries and CacheEncryption-backed Node snapshots |
+| `enc:v1:` / `a128:v1:` / `TRIC1ENC` / `TRIC1128` | Legacy AES-GCM | Earlier context-free formats; not accepted by CacheService's default GCM read policy |
+
+CacheService rejects a malformed supplied encryption key by default. With GCM enabled, plaintext and legacy context-free reads require an explicit, temporary `allowLegacyPlaintextRead: true` migration opt-in; this does not authenticate old values retroactively. New Redis context includes storage identity and record metadata, disk context includes the namespaced key, and symmetric Node snapshot context includes the namespace and snapshot-format identifier. Standalone `CacheEncryption` retains its older permissive read default. Context binding does not prevent replay at the same key or authenticate Redis's independent TTL. See [security and migration](./security.md#legacy-and-plaintext-read-migration).
 
 ---
 
@@ -129,7 +134,7 @@ For stateless Kubernetes pods and Edge workers, TriCache implements a native **A
   $$\text{kRegion} = \text{HMAC}(\text{kDate}, \text{Region})$$
   $$\text{kService} = \text{HMAC}(\text{kRegion}, \text{"s3"})$$
   $$\text{kSigning} = \text{HMAC}(\text{kService}, \text{"aws4\_request"})$$
-* **Storage Compatibility**: Fully tested with AWS S3, Cloudflare R2, MinIO, and Google Cloud Storage S3-compatible endpoints.
+* **Storage Compatibility**: Designed for S3-compatible HTTP endpoints, including appropriately configured S3, R2, MinIO, and GCS endpoints. The local remediation checks do not establish live compatibility with every provider; validate credentials, signing, endpoint behavior, and transfer limits in your deployment.
 
 ---
 
@@ -151,8 +156,8 @@ await cache.rotateEncryptionKey(newKeyBase64, 'aes-256-gcm');
 
 ### Supported Cryptographic Modes:
 * **`aes-256-gcm` (Default)**: 32-byte key. Authenticated AEAD encryption with 12-byte IV and 16-byte authentication tag.
-* **`aes-128-gcm`**: 16-byte key. ~15% faster on architectures without dedicated AES-NI acceleration.
-* **`aes-128-ctr`**: 16-byte key. High-throughput stream cipher without MAC calculation (use when transport layer guarantees integrity).
+* **`aes-128-gcm`**: 16-byte key. Authenticated encryption; relative speed depends on the hardware and workload.
+* **`aes-128-ctr`**: 16-byte key. Unauthenticated stream cipher. Transport TLS does not protect stored data from substitution; use GCM when storage integrity matters.
 * **`xor`**: 32-bit register-level obfuscation. Intended exclusively for development or non-sensitive data isolation.
 
 ---
@@ -170,7 +175,7 @@ const cache = CacheService.create({
 ```
 
 * **Threshold Delegation**: Payloads smaller than `workerThresholdBytes` are processed synchronously to avoid IPC messaging overhead.
-* **Offloaded Heavy Loads**: Large payloads are transferred as `ArrayBuffer` instances to worker threads, executed off-heap, and returned with 0ms event-loop lag.
+* **Offloaded Heavy Loads**: Eligible compression/encryption work runs in worker threads. Packing/unpacking, scheduling, IPC, and main-thread work still have costs; offloading does not guarantee zero event-loop lag. Runtime key rotation drains the old pool while preserving worker count, compression algorithm, and threshold settings.
 
 ---
 
@@ -249,6 +254,7 @@ const cache = CacheService.create({
 * **Tick Boundary Coalescing**: All concurrent operations initiated in the same synchronous JavaScript turn are batched into a single Redis pipeline call before I/O returns to the libuv poll phase.
 * **No timer-based batching interval**: Microtasks run at a JavaScript scheduling boundary. Queueing, serialization, event-loop contention, and network latency still contribute delay.
 * **High-Load Flushes**: If the queue fills to `maxPipelineBatchSize` before the tick ends, it flushes immediately.
+* **Atomic timed reads**: Each eligible value/hash and its PTTL are read in one single-key Lua operation within the pipeline, so they refer to the same Redis observation. When pipeline scripting is unavailable, a capable driver uses a single-key transaction. Custom drivers without either capability retain a raw-read fallback with reduced TTL fidelity. Batching does not make a multi-key read atomic.
 
 ---
 
@@ -271,7 +277,7 @@ await cache.set('feed:rss', feed, 300, CachePriority.LOW);
 
 ## 14. Asymmetric Key Envelope Encryption (`TRICENV1`)
 
-For zero-trust multi-cloud deployments and compliance with SOC2/PCI-DSS, TriCache provides asymmetric envelope encryption (`EnvelopeEncryption`) for cold-start and remote snapshots:
+TriCache provides asymmetric envelope encryption (`EnvelopeEncryption`) for remote snapshots. It is one security control, not a compliance certification:
 
 ```typescript
 import { EnvelopeEncryption } from 'tricache';
@@ -289,14 +295,14 @@ const restored = await EnvelopeEncryption.decrypt(encrypted, { privateKey: rsaPr
 └──────────────┴──────────────┴──────────────────┴──────────────┴──────────────┴──────────────┘
 ```
 
-* **Tamper Rejection**: Any alteration to the header, IV, tag, or encrypted DEK fails authentication before memory allocation.
+* **Authentication boundary**: AES-GCM authenticates the encrypted payload using the unwrapped data key; parsing also checks the magic and declared lengths. Not every envelope header field is bound as GCM additional authenticated data, and parsing/key unwrapping can allocate before authentication completes. This is not replay protection. The decoded snapshot still undergoes namespace, version, timestamp, and entry validation.
 * **KMS Extensibility**: Supports `kmsEncrypt` and `kmsDecrypt` hooks for direct integration with AWS KMS, Google Cloud KMS, or HashiCorp Vault.
 
 ---
 
 ## 15. Differential Multi-Tier Waterfall Resolution (`cache.mget`)
 
-Most caching systems implement batch lookups as naive loops over single-key `get()` calls, or limit batching to a single remote tier (`MGET` in Redis). TriCache implements a **differential waterfall resolution engine** that cascades through heterogeneous local and remote tiers, querying downstream tiers and origin databases **only for the differential remainder of unresolved keys**.
+TriCache's batch lookup cascades through local memory, Redis, disk, and the origin callback, passing each later stage only the keys still unresolved. The Node and Edge batch implementations differ; see [Edge batch reads](./integrations/edge.md#_5-batch-reads-edgecacheservice-mget).
 
 ```
                    keys: [k1, k2, k3, k4, k5]
@@ -306,8 +312,8 @@ Most caching systems implement batch lookups as naive loops over single-key `get
             └──────────────────┬──────────────────┘
                                │ Misses: [k2, k3, k4, k5]
             ┌──────────────────▼──────────────────┐
-            │  Tier 2: Redis Pipelined MULTI/GET  │ ── Remote hits ────────> [k2, k4]
-            │     (Single Network Round-Trip)     │    (Promoted to L1)
+            │   Tier 2: Redis Value + TTL Reads  │ ── Remote hits ────────> [k2, k4]
+            │     (Driver/Topology Dependent)    │    (Promoted to L1)
             └──────────────────┬──────────────────┘
                                │ Misses: [k3, k5]
             ┌──────────────────▼──────────────────┐
@@ -327,8 +333,8 @@ Most caching systems implement batch lookups as naive loops over single-key `get
 ```
 
 ### Cascading Execution Lifecycle:
-1. **Zero-Overhead L1 Scan**:
-   Keys are evaluated against resident V8 memory in a single synchronous pass. Warm hits return references directly, bypassing string serialization and network I/O.
+1. **L1 scan**:
+   Keys are evaluated against resident V8 memory in a synchronous pass, with normal recency/frequency accounting. Decoding and cloning depend on the stored representation and read-safety options; warm hits avoid network I/O.
 2. **L2 batch reads**:
    Keys missing from L1 are grouped into Redis pipeline commands where supported. Actual command count and network round trips depend on client and cluster topology. Hits may be decrypted, deserialized, promoted into L1, and recorded to the latency watchdog.
 3. **Off-Heap Disk Spill (Tier 1.5)**:

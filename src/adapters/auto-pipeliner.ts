@@ -2,6 +2,19 @@ import type { IRedisDriver, IRedisPipeline } from '../types';
 import { Cluster } from 'ioredis';
 import { redisHashSlot } from '../utils/redis-slot';
 
+const LUA_TIMED_STRING_READ = `-- tricache: atomic timed string read
+local value = redis.call('GET', KEYS[1])
+return {value, redis.call('PTTL', KEYS[1])}`;
+
+const LUA_TIMED_READ = `-- tricache: atomic typed timed read
+local kind = redis.call('TYPE', KEYS[1]).ok
+if kind == 'string' then
+  return {kind, redis.call('GET', KEYS[1]), redis.call('PTTL', KEYS[1])}
+elseif kind == 'hash' then
+  return {kind, redis.call('HGETALL', KEYS[1]), redis.call('PTTL', KEYS[1])}
+end
+return {'none', false, -2}`;
+
 export interface AutoPipelinerOptions {
   /** Maximum number of operations to coalesce before forcing an immediate pipeline dispatch. Default: 100 */
   maxBatchSize?: number;
@@ -54,7 +67,36 @@ interface PendingReadOp {
   reject: (err: Error) => void;
 }
 
-/** Read value + PTTL in one atomic, single-key transaction where the driver supports it. */
+function parseTimedReadResult(result: unknown): TimedRedisValue {
+  if (!Array.isArray(result) || result.length !== 3) throw new Error('Invalid atomic Redis read result');
+  const kind = result[0];
+  const ttlMs = Number(result[2]);
+  if ((kind !== 'string' && kind !== 'hash' && kind !== 'none') || !Number.isFinite(ttlMs)) {
+    throw new Error('Invalid atomic Redis read result');
+  }
+  if (kind === 'none') return { raw: null, ttlMs: -2 };
+  if (kind === 'string') {
+    const raw = result[1] === false || result[1] === null ? null : String(result[1]);
+    return { raw, ttlMs };
+  }
+  const payload = result[1];
+  if (!Array.isArray(payload) || payload.length % 2 !== 0) throw new Error('Invalid atomic Redis hash result');
+  return {
+    raw: Object.fromEntries(Array.from({ length: payload.length / 2 }, (_, index) => [
+      String(payload[index * 2]), String(payload[index * 2 + 1]),
+    ])),
+    ttlMs,
+  };
+}
+
+function parseTimedStringReadResult(result: unknown): TimedRedisValue {
+  if (!Array.isArray(result) || result.length !== 2 || !Number.isFinite(Number(result[1]))) {
+    throw new Error('Invalid atomic Redis string read result');
+  }
+  return { raw: result[0] === false || result[0] === null ? null : String(result[0]), ttlMs: Number(result[1]) };
+}
+
+/** Read value + PTTL in one atomic, single-key Redis operation where supported. */
 export async function readRedisValue(client: any, key: string, hash = false): Promise<TimedRedisValue> {
   if (typeof client.pttl === 'function' && typeof client.multi === 'function') {
     const transaction = client.multi();
@@ -81,8 +123,8 @@ type PendingOp = PendingGetOp | PendingSetexOp | PendingSetpxOp | PendingDelOp |
  * Automatically combines individual Redis commands dispatched during the same synchronous
  * tick of the Node.js event loop into a single `pipeline()` network round-trip.
  *
- * Uses `queueMicrotask` exclusively (never `setImmediate` or timers) to ensure ZERO
- * artificial latency penalty (0ms overhead) while slashing network syscalls under high concurrency.
+ * Uses `queueMicrotask` rather than a batching timer. Scheduling and command
+ * execution still have a cost; timed reads remain atomic within each batch.
  */
 export class AutoPipeliner {
   public readonly maxBatchSize: number;
@@ -129,7 +171,7 @@ export class AutoPipeliner {
       return readRedisValue(this.client, key, hash);
     }
     const probe = typeof this.client.pipeline === 'function' ? this.client.pipeline() : this.client.multi();
-    if (typeof probe.pttl !== 'function' || (hash && typeof probe.hgetall !== 'function')) {
+    if (typeof probe.eval !== 'function') {
       return readRedisValue(this.client, key, hash);
     }
     return new Promise<TimedRedisValue>((resolve, reject) => this.enqueue({ type: 'read', key, hash, resolve, reject }));
@@ -237,10 +279,7 @@ export class AutoPipeliner {
           case 'setpx': pipe.set(op.key, op.value, 'PX', op.milliseconds); break;
           case 'del': pipe.del(...op.keys); break;
           case 'read':
-            if (op.hash) pipe.hgetall!(op.key);
-            else pipe.get(op.key);
-            pipe.pttl!(op.key);
-            commandCount++;
+            pipe.eval!(op.hash ? LUA_TIMED_READ : LUA_TIMED_STRING_READ, 1, op.key);
             break;
         }
       }
@@ -268,9 +307,11 @@ export class AutoPipeliner {
           op.reject(err instanceof Error ? err : new Error(String(err)));
         } else {
           if (op.type === 'read') {
-            const ttlResult = results[indexes[i] + 1];
-            if (!ttlResult || ttlResult[0]) op.reject(ttlResult?.[0] ?? new Error('Missing Redis PTTL result'));
-            else op.resolve({ raw: val, ttlMs: Number(ttlResult[1]) });
+            try {
+              op.resolve(op.hash ? parseTimedReadResult(val) : parseTimedStringReadResult(val));
+            } catch (error) {
+              op.reject(error instanceof Error ? error : new Error(String(error)));
+            }
           } else if (op.type === 'get') {
             op.resolve(val != null ? String(val) : null);
           } else if (op.type === 'del') {

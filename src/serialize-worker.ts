@@ -33,6 +33,7 @@ interface WorkerInit {
   prevMode:      EncryptionMode | undefined;
   compression?:  CompressionAlgorithm;
   compressionThresholdBytes?: number;
+  allowLegacyPlaintextRead?: boolean;
 }
 
 // Minimal no-op logger — worker thread does not log to avoid interleaved I/O.
@@ -52,6 +53,7 @@ const enc = new CacheEncryption(
   mode,
   prevKeyBase64 || undefined,
   prevMode,
+  { allowLegacyPlaintextRead: (workerData as WorkerInit).allowLegacyPlaintextRead },
 );
 
 const cmpAlgo = compression ?? 'zstd';
@@ -93,6 +95,7 @@ parentPort!.on(
           parentPort!.postMessage({ id, result });
         }
       } else {
+        enc.assertReadPolicy(textPayload, context);
         let result: string;
         if (textPayload.startsWith(PREFIX_ENC_COMPRESSED)) {
           const rawBuf = Buffer.from(textPayload.slice(PREFIX_ENC_COMPRESSED.length), 'base64');

@@ -218,14 +218,14 @@ describe('SmartMemoryCache.evictSetBefore — staleness fence primitive', () => 
     expect(cache.get('new:2')).not.toBeNull();
   });
 
-  it('never evicts live CRITICAL entries regardless of age', async () => {
+  it('evicts live CRITICAL entries across a missed-invalidation cutoff', async () => {
     cache.set('auth:token:1', 'secret', 60_000, CachePriority.CRITICAL);
     const cutoff = Date.now() + 1;
     await new Promise(r => setTimeout(r, 5));
 
     const evicted = cache.evictSetBefore(cutoff);
-    expect(evicted).toBe(0);
-    expect(cache.get('auth:token:1')).not.toBeNull();
+    expect(evicted).toBe(1);
+    expect(cache.get('auth:token:1')).toBeNull();
   });
 
   it('evicts an expired CRITICAL entry (no longer live)', () => {
@@ -431,7 +431,7 @@ describe('serverless auto-detection — environment variable detection', () => {
     }
   });
 
-  it('disk remains enabled in non-serverless environment', () => {
+  it('disk remains enabled in a non-serverless environment', () => {
     // Ensure none of the serverless vars are set
     const saved: Record<string, string | undefined> = {};
     for (const v of SERVERLESS_VARS) {

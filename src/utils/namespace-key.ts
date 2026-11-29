@@ -1,7 +1,7 @@
 const NAMESPACE_KEY_VERSION = 'tricache:v3:';
 
 /** Domains are fixed protocol tokens; caller-provided identifiers follow them. */
-export type CacheKeyDomain = 'data' | 'tag-set' | 'tag-version' | 'lock';
+export type CacheKeyDomain = 'data' | 'tag-set' | 'tag-version' | 'tag-registry' | 'lock';
 
 /** Fixed-width UTF-16 hex preserves every JS string, including lone surrogates.
  * Hex contains no glob, path, delimiter, or Redis hash-tag metacharacters.

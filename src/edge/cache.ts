@@ -159,6 +159,9 @@ export class EdgeCacheService {
       tags: options?.tags ? [...new Set(options.tags)] : undefined, tagVersions: versions };
     this.storeL1(namespaced, entry);
     if (this.remoteStorage) {
+      // Independent immutable markers never overwrite a concurrent generation.
+      const registry = namespaceDomainPrefix(this.namespace, 'tag-registry');
+      for (const tag of entry.tags ?? []) await this.remoteStorage.set(`${registry}${tag}`, '1');
       const envelope = JSON.stringify({ __t_edge: 2, __t_val: value, __t_tv: versions, __t_exp: entry.expiresAt,
         __t_stale: entry.staleUntil, __t_tags: entry.tags });
       const payload = this.enc.isEnabled ? await this.enc.encrypt(envelope) : envelope;
@@ -609,6 +612,9 @@ export class EdgeCacheService {
       const isPattern = isWildcardTag(tag);
       const shouldCascade = Boolean(opts?.cascade);
       if (isPattern || shouldCascade) {
+        if (this.remoteStorage && !this.remoteStorage.scanKeys) {
+          throw new Error('Remote wildcard/cascade tag invalidation requires an adapter with scanKeys');
+        }
         const matched = new Set<string>();
         const tagMatches = (t: string) => {
           if (t === tag) return true;
@@ -621,6 +627,14 @@ export class EdgeCacheService {
         }
         for (const t of this.tagVersionCache.keys()) {
           if (tagMatches(t)) matched.add(t);
+        }
+        if (this.remoteStorage?.scanKeys) {
+          const registry = namespaceDomainPrefix(this.namespace, 'tag-registry');
+          for await (const key of this.remoteStorage.scanKeys(registry)) {
+            if (!key.startsWith(registry)) continue;
+            const concrete = key.slice(registry.length);
+            if (tagMatches(concrete)) matched.add(concrete);
+          }
         }
         if (shouldCascade && !isPattern) matched.add(tag);
         for (const t of matched) {

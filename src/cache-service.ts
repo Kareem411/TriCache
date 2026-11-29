@@ -63,6 +63,7 @@ import { redactDiagnostics } from './utils/diagnostics';
 import { redisHashSlot } from './utils/redis-slot';
 import { isWriteRevision } from './utils/write-revision.js';
 import { CacheCapacityError, DependencyBudget, positiveLimit, WorkLimit } from './utils/work-limits.js';
+import { captureConfiguration, sameConfiguration } from './utils/config-comparison.js';
 import { encodeNamespaceSegment, namespaceBackplaneChannel, namespaceDomainPrefix, namespaceKeyPrefix, namespaceSingletonKey, namespaceStreamKey } from './utils/namespace-key.js';
 import { withDeadline } from './utils/deadline';
 import { AutoPipeliner, readRedisValue } from './adapters/auto-pipeliner';
@@ -579,6 +580,7 @@ export class CacheService {
   private readonly _dependencyReleases = new Map<string, () => void>();
   private readonly _dependencyExpirations = new Map<string, number>();
   private readonly _lifecycle = new AbortController();
+  private readonly _singletonConfig: Record<string, unknown>;
   private readonly logger:     ILogger;
   private readonly enc:        CacheEncryption;
   private readonly codec:      CacheCodec;
@@ -593,6 +595,7 @@ export class CacheService {
     maxBackgroundRefreshes: number;
     maxDependencyEdges: number;
     workerMaxPendingTasks: number;
+    workerMaxPendingBytes: number;
     namespace: string;
     logger: ILogger; l1MaxBytes: number; l1MaxEntries: number;
     categoryLimits: Record<string, CategoryLimit>;
@@ -1090,6 +1093,7 @@ export class CacheService {
 
   constructor(options: CacheOptions = {}) {
     positiveLimit(options.workerMaxPendingTasks, 256, 'workerMaxPendingTasks');
+    positiveLimit(options.workerMaxPendingBytes, 64 * 1024 * 1024, 'workerMaxPendingBytes');
     this._originWork = new WorkLimit(positiveLimit(options.maxConcurrentFetches, 1024, 'maxConcurrentFetches'), 'origin work');
     this._backgroundWork = new WorkLimit(positiveLimit(options.maxBackgroundRefreshes, 64, 'maxBackgroundRefreshes'), 'background refreshes');
     this._dependencyBudget = new DependencyBudget(positiveLimit(options.maxDependencyEdges, 100_000, 'maxDependencyEdges'));
@@ -1108,7 +1112,8 @@ export class CacheService {
       options.encryptionMode,
       options.previousEncryptionKey,
       options.previousEncryptionMode,
-      { strictKeyValidation: options.strictKeyValidation ?? false },
+      { strictKeyValidation: options.strictKeyValidation ?? true,
+        allowLegacyPlaintextRead: options.allowLegacyPlaintextRead ?? false },
     );
 
     const namespacePrefix = namespaceKeyPrefix(ns);
@@ -1125,6 +1130,7 @@ export class CacheService {
       maxBackgroundRefreshes: this._backgroundWork.maximum,
       maxDependencyEdges: options.maxDependencyEdges ?? 100_000,
       workerMaxPendingTasks: options.workerMaxPendingTasks ?? 256,
+      workerMaxPendingBytes: options.workerMaxPendingBytes ?? 64 * 1024 * 1024,
       namespace:                ns,
       logger,
       l1MaxBytes:               options.l1MaxBytes   ?? resolveAutonomousL1MaxBytes(),
@@ -1225,7 +1231,7 @@ export class CacheService {
       diskLatencyBypassMinMs:   options.diskLatencyBypassMinMs ?? 10,
       diskLatencyBypassCooldownMs: options.diskLatencyBypassCooldownMs ?? 30_000,
       failReadinessOnDegraded:  options.failReadinessOnDegraded ?? false,
-      autoPipeline:             options.autoPipeline ?? false,
+      autoPipeline:             options.autoPipeline ?? true,
       maxPipelineBatchSize:     options.maxPipelineBatchSize ?? 100,
       enableIpc:                options.enableIpc ?? false,
       ipcSocketPath:            options.ipcSocketPath,
@@ -1265,6 +1271,28 @@ export class CacheService {
       logger.info('tricache: disk tier explicitly disabled (disableDisk: true)');
     }
     this._diskDisabled = diskDisabled;
+
+    this._singletonConfig = captureConfiguration({
+      ...options, ...this.opts,
+      disableDisk: diskDisabled, disableRedis: this.opts.disableRedis,
+      forbiddenSnapshotPrefixes: rawForbidden,
+      encryptionMode: options.encryptionMode ?? 'aes-256-gcm',
+      strictKeyValidation: options.strictKeyValidation ?? true,
+      allowLegacyPlaintextRead: options.allowLegacyPlaintextRead ?? false,
+      l1AdmissionPolicy: options.l1AdmissionPolicy ?? 'adaptive',
+      l2CircuitBreakerThreshold: cbThreshold, l2CircuitBreakerCooldownMs: cbCooldownMs,
+      adaptiveTtlMin: this.opts.adaptiveTtlMinMs / 1000,
+      adaptiveTtlMax: this.opts.adaptiveTtlMaxMs / 1000,
+      adaptiveTtlSamples: options.adaptiveTtlSamples ?? 32,
+      adaptiveTtlMaxKeys: options.adaptiveTtlMaxKeys ?? 5_000,
+      redisProtocol: options.redisProtocol ?? 3,
+      redisCommandTimeoutMs: options.redisCommandTimeoutMs ?? 2500,
+      diskMaxConcurrentWrites: options.diskMaxConcurrentWrites ?? Math.min(4, Math.max(1, Math.floor((os.availableParallelism?.() ?? 4) / 4))),
+      diskMaxPendingWrites: options.diskMaxPendingWrites ?? 512,
+      diskWriteTimeoutMs: options.diskWriteTimeoutMs ?? 500,
+      diskCircuitBreakerThreshold: options.diskCircuitBreakerThreshold ?? 5,
+      diskCircuitBreakerCooldownMs: options.diskCircuitBreakerCooldownMs ?? 5000,
+    });
 
     // L1.5 disk tier (always constructed for metrics shape; ops are no-ops when disabled)
     this.disk = new DiskTier({
@@ -1362,10 +1390,12 @@ export class CacheService {
           mode:          encRef.mode as never,
           prevKeyBase64: encRef.prevKeyBase64,
           prevMode:      encRef.prevMode as never,
+          allowLegacyPlaintextRead: encRef.allowLegacyPlaintextRead,
           compression:   this.opts.compression,
           compressionThresholdBytes: this.opts.compressionThresholdBytes,
           size:          this.opts.workerPoolSize || undefined,
           maxPendingTasks: options.workerMaxPendingTasks,
+          maxPendingBytes: this.opts.workerMaxPendingBytes,
         });
         if (this._workerPool.isAvailable) {
           logger.info('tricache: worker-thread encryption pool active', {
@@ -1565,7 +1595,7 @@ export class CacheService {
 
     // Singleton already exists for this namespace — detect & surface divergence.
     const existing = g[key] as CacheService;
-    const diff = CacheService.optionsDiff(options ?? {}, existing.opts);
+    const diff = CacheService.optionsDiff(options ?? {}, existing._singletonConfig);
     if (diff.length > 0) {
       existing.bumpSingletonDivergence();
       const msg = `tricache: singleton already initialised for namespace '${existing.options.namespace || '(default)'}' — ignoring divergent options: ${diff.join(', ')}`;
@@ -1582,27 +1612,16 @@ export class CacheService {
    * meaningful configuration divergence worth flagging (security/correctness
    * relevant — not cosmetic, e.g. log level).
    */
-  private static readonly DIVERGENT_KEYS: Array<keyof CacheOptions> = [
-    'redisHost', 'redisPort', 'redisTls', 'disableRedis',
-    'redisClusterNodes', 'redisSentinel', 'disableDisk', 'encryptionKey', 'encryptionMode',
-    'l1MaxBytes', 'l1MaxEntries', 'namespace', 'frozen', 'adaptiveTtl',
-    'l2WriteMode', 'instanceName', 'invalidationBackplane', 'awaitInvalidationBackplane', 'lockFailClosed',
-    'tagStrategy', 'cloneStrategy', 'compression', 'backplaneMode', 'redisProtocol', 'failClosed',
-    'maxConcurrentFetches', 'maxBackgroundRefreshes', 'maxDependencyEdges', 'workerMaxPendingTasks',
-  ];
-
   /** Returns the names of options that differ between `a` and the live `b`. */
   private static optionsDiff(a: CacheOptions, b: Record<string, unknown>): string[] {
     const out: string[] = [];
-    for (const k of CacheService.DIVERGENT_KEYS) {
-      const av = a[k];
+    for (const k of Object.keys(a) as Array<keyof CacheOptions>) {
+      let av = a[k];
       const bv = (b as Record<string, unknown>)[k as string];
       // Treat undefined (not passed) as "no opinion" — only flag explicit conflicts.
       if (av === undefined) continue;
-      const same =
-        JSON.stringify(av) === JSON.stringify(bv) ||
-        (k === 'encryptionKey' && av === bv);
-      if (!same) out.push(String(k));
+      if (k === 'namespace' && typeof av === 'string') av = av.trim();
+      if (!sameConfiguration(av, bv, k)) out.push(String(k));
     }
     return out;
   }
@@ -1624,6 +1643,7 @@ export class CacheService {
       maxBackgroundRefreshes: o.maxBackgroundRefreshes,
       maxDependencyEdges: o.maxDependencyEdges,
       workerMaxPendingTasks: o.workerMaxPendingTasks,
+      workerMaxPendingBytes: o.workerMaxPendingBytes,
       redisHost:           o.redisHost,
       redisPort:           o.redisPort,
       redisTls:            o.redisTls,
@@ -2524,9 +2544,14 @@ export class CacheService {
 
     try {
       const { raw, ttlMs } = await read(false);
-      if (typeof raw !== 'string') return null;
-      const value = await this._decryptAndDeserialize<T>(raw, this._redisContext(k));
-      return withExpiry({ value, stale: false }, ttlMs);
+      if (typeof raw === 'string') {
+        const value = await this._decryptAndDeserialize<T>(raw, this._redisContext(k));
+        return withExpiry({ value, stale: false }, ttlMs);
+      }
+      // The typed atomic read can discover a hash even when the caller asked
+      // for the ordinary string path. Preserve the old WRONGTYPE fallback
+      // behavior without issuing a second Redis read.
+      return raw?.d ? withExpiry(await this._parseRedisHash<T>(k, raw), ttlMs) : null;
     } catch (err) {
       // Set-tagged values carry tags/deadlines in the shared Node hash envelope.
       // Keep the single GET path for ordinary untagged values.
@@ -2670,10 +2695,10 @@ export class CacheService {
   private async _readDiskEntry<T>(key: string, epoch: string): Promise<{ value: T; entry: DiskCacheEntry } | null> {
     if (this._diskDisabled || this._pendingDiskDeletes.has(key) || !this.watchdog.isDiskAllowed()) return null;
     const start = performance.now();
-    const entry = this.disk.load(key);
+    const entry = await this.disk.loadAsync(key);
     const elapsed = performance.now() - start;
     this.watchdog.recordDisk(elapsed);
-    this.watchdog.onCanaryResult(entry !== null, elapsed);
+    this.watchdog.onCanaryResult(true, elapsed); // A clean miss also demonstrates responsive I/O.
     if (!entry || this._isTombstonedByPattern(key, entry.setAt ?? 0) || await this._isGenerationalEntryStale(entry.tagVersions) ||
         this._destroyed || this._getKeyMutationEpoch(key) !== epoch || entry.expiresAt <= Date.now()) return null;
     this.l1.importEntries([{ key, entry: entry as SmartCacheEntry }], this.opts.forbiddenSnapshotPrefixes);
@@ -2687,7 +2712,7 @@ export class CacheService {
   /** Common write policy and metadata across get/set/revalidation/draining. */
   private async _writeRedisEntry(
     key: string, data: unknown, expiresAt: number, setAt: number, revision: string, tagVersions?: Record<string, number>,
-    staleAt?: number, tags?: string[], dependsOn?: string[], canCommit: () => boolean = () => true,
+    staleAt?: number, tags?: string[], dependsOn?: string[], canCommit: () => boolean = () => true, packed?: Buffer,
   ): Promise<void> {
     if (this._redisDisabled || this.opts.l2WriteMode !== 'read-write' || !canCommit() || this._destroyed) return;
     const client = await this.getRedis();
@@ -2695,7 +2720,7 @@ export class CacheService {
       await this._registerTags(key, tags, expiresAt);
       if (!canCommit() || this._destroyed) return;
     }
-    const useHash = (this.opts.tagStrategy === 'generational' && (tagVersions || (!this.opts.autoPipeline && typeof client.hgetall === 'function'))) ||
+    const useHash = (this.opts.tagStrategy === 'generational' && (tagVersions || typeof client.hgetall === 'function')) ||
       (tags?.length && typeof client.hgetall === 'function');
     const hash: Record<string, string> | undefined = useHash
       ? { t: String(setAt), r: revision, tv: JSON.stringify(tagVersions ?? {}), e: String(expiresAt) } : undefined;
@@ -2704,7 +2729,8 @@ export class CacheService {
       if (tags?.length) hash.tags = JSON.stringify(tags);
       if (dependsOn?.length) hash.deps = JSON.stringify(dependsOn);
     }
-    const stored = await this._serializeAndEncrypt(PREFIX_MSGPACK + this.codec.encode(data).toString('base64'), this._redisContext(key, hash));
+    const encoded = packed ?? this.codec.encode(data);
+    const stored = await this._serializeAndEncrypt(PREFIX_MSGPACK + encoded.toString('base64'), this._redisContext(key, hash));
     if (!canCommit() || this._destroyed) return;
     // Plain legacy Redis strings cannot carry SWR metadata: expire them at soft TTL.
     const remaining = (useHash ? expiresAt : staleAt ?? expiresAt) - Date.now();
@@ -2774,6 +2800,7 @@ export class CacheService {
    * Offloads to worker thread if pool is active and payload exceeds threshold.
    */
   private async _decryptAndDeserialize<T>(raw: string, context?: string): Promise<T> {
+    this.enc.assertReadPolicy(raw, context);
     let plain: string;
     if (this._workerPool && !this.opts.customCompressor && raw.length > this.opts.workerThresholdBytes) {
       plain = await this._workerPool.decrypt(raw, context);
@@ -3013,6 +3040,7 @@ export class CacheService {
    *          check this value.
    */
   writeSnapshot(altPath?: string): boolean {
+    let staging: string | undefined;
     try {
       const entries = this.l1.exportEntries(this.opts.forbiddenSnapshotPrefixes);
       if (entries.length === 0) return true;
@@ -3020,10 +3048,13 @@ export class CacheService {
       const payload = { version: SNAPSHOT_VERSION, namespace: this._namespacePrefix, writtenAt: Date.now(), entries,
         streamId: this.opts.backplaneMode === 'stream' && this._lastStreamId !== '$' ? this._lastStreamId : undefined };
       const packed  = this.codec.encode(payload);
-      const final   = this.enc.isEnabled ? this.enc.encryptBuffer(packed) : packed;
+      const final   = this.enc.isEnabled ? this.enc.encryptBuffer(packed, this._namespacePrefix + 'snapshot-v1') : packed;
       const dest    = altPath ?? this.opts.snapshotPath;
       fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.writeFileSync(dest, final, { mode: 0o600 });
+      staging = `${dest}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(staging, final, { mode: 0o600, flag: 'wx' });
+      fs.renameSync(staging, dest);
+      staging = undefined;
       this.logger.info('Cache snapshot written', {
         path: dest, entries: entries.length,
         sizeKB: Math.round(final.length / 1024), encrypted: this.enc.isEnabled,
@@ -3032,6 +3063,8 @@ export class CacheService {
     } catch (err) {
       this.logger.warn('Cache snapshot write failed', { error: (err as Error).message });
       return false;
+    } finally {
+      if (staging) try { fs.unlinkSync(staging); } catch { /* staging may not exist */ }
     }
   }
 
@@ -3057,7 +3090,7 @@ export class CacheService {
       fs.unlinkSync(snapshotPath); // delete immediately — don't leave cache data on disk
 
       let buf: Buffer;
-      try { buf = this.enc.decryptBuffer(raw); } catch (e) {
+      try { buf = this.enc.decryptBuffer(raw, this._namespacePrefix + 'snapshot-v1'); } catch (e) {
         this.logger.warn('Snapshot rejected: decryption failed', { error: (e as Error).message });
         return;
       }
@@ -3135,7 +3168,7 @@ export class CacheService {
       if (this.opts.remoteSnapshot.envelope) {
         final = await EnvelopeEncryption.encrypt(packed, this.opts.remoteSnapshot.envelope);
       } else {
-        final = this.enc.isEnabled ? this.enc.encryptBuffer(packed) : packed;
+        final = this.enc.isEnabled ? this.enc.encryptBuffer(packed, this._namespacePrefix + 'snapshot-v1') : packed;
       }
 
       if (this._destroyed) return false;
@@ -3184,7 +3217,7 @@ export class CacheService {
           }
           buf = await EnvelopeEncryption.decrypt(rawBuf, this.opts.remoteSnapshot.envelope);
         } else {
-          buf = this.enc.decryptBuffer(rawBuf);
+          buf = this.enc.decryptBuffer(rawBuf, this._namespacePrefix + 'snapshot-v1');
         }
       } catch (e) {
         this.counters.remoteSnapshotErrors++;
@@ -3306,6 +3339,8 @@ export class CacheService {
     } = {},
   ): Promise<T> {
     this._assertActive('get');
+    if (ttlSeconds === 0) ttlSeconds = INDEFINITE_TTL_SECONDS;
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds < 0) throw new TypeError('Cache TTL must be finite and non-negative');
     const span = this._startSpan('tricache.get');
     if (this.opts.tracer) span.setAttribute('cache.key_prefix', cacheKey.split(':')[0]);
     const k = this.nk(cacheKey); // namespaced data key used for all storage
@@ -3541,7 +3576,8 @@ export class CacheService {
         const writeTs = Date.now();
         const revision = crypto.randomUUID();
         this._invalidateDiskKey(k);
-        this.l1.set(k, data, storeTtl, priority, staleAt, delta, activeTagVersions, writeTs, optTags, optDependencies, revision);
+        const packed = this.codec.encode(data);
+        this.l1.setPacked(k, packed, data, storeTtl, priority, staleAt, delta, activeTagVersions, writeTs, optTags, optDependencies, revision);
         const admitted = this.l1.getEntry(k);
         const expiresAt = admitted?.revision === revision ? admitted.expiresAt : writeTs + storeTtl;
         this._restoreEntryMetadata(k, { tags: optTags, dependsOn: optDependencies, expiresAt });
@@ -3549,7 +3585,7 @@ export class CacheService {
         if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
           try {
             await this._writeRedisEntry(k, data, expiresAt, writeTs, revision, activeTagVersions, staleAt, optTags, optDependencies,
-              () => this._getKeyMutationEpoch(k) === mutationEpochAtStart);
+              () => this._getKeyMutationEpoch(k) === mutationEpochAtStart, packed);
             this.cb.onSuccess();
             this.logger.debug('Cached L1+L2', { cacheKey, ttlSeconds, encrypted: this.enc.isEnabled });
           } catch (err) {
@@ -3740,7 +3776,8 @@ export class CacheService {
       const writeTs = Date.now();
       const revision = crypto.randomUUID();
       this._invalidateDiskKey(cacheKey);
-      this.l1.set(cacheKey, data, ttlMs + swrGraceMs, priority, staleAt, delta, activeTagVersions, writeTs, tags, dependencies, revision);
+      const packed = this.codec.encode(data);
+      this.l1.setPacked(cacheKey, packed, data, ttlMs + swrGraceMs, priority, staleAt, delta, activeTagVersions, writeTs, tags, dependencies, revision);
       const admitted = this.l1.getEntry(cacheKey);
       const expiresAt = admitted?.revision === revision ? admitted.expiresAt : writeTs + ttlMs + swrGraceMs;
       this._restoreEntryMetadata(cacheKey, { tags, dependsOn: dependencies, expiresAt });
@@ -3748,7 +3785,7 @@ export class CacheService {
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         try {
           await this._writeRedisEntry(cacheKey, data, expiresAt, writeTs, revision, activeTagVersions, staleAt, tags, dependencies,
-            () => this._getKeyMutationEpoch(cacheKey) === startEpoch);
+            () => this._getKeyMutationEpoch(cacheKey) === startEpoch, packed);
         } catch { /* ok */ }
       }
       this.logger.debug('SWR: revalidation complete', { cacheKey });
@@ -3758,6 +3795,7 @@ export class CacheService {
         const horizon = (previous.setAt ?? 0) + (previous.ttlMs ?? 0) + additionalMs;
         if (this.l1.getEntry(cacheKey)?.revision === previous.revision && this.l1.bumpExpiry(cacheKey, additionalMs, horizon)) {
           const retained = this.l1.getEntry(cacheKey);
+          if (retained?.dependsOn?.length) this._dependencyExpirations.set(cacheKey, retained.expiresAt);
           if (retained?.tags?.length) {
             this._rememberTags(cacheKey, retained.tags, retained.expiresAt);
             if (this.opts.tagStrategy === 'set') await this._registerTags(cacheKey, retained.tags, retained.expiresAt);
@@ -3821,7 +3859,8 @@ export class CacheService {
       if (this._destroyed || this._getKeyMutationEpoch(k) !== epoch) return;
       const writeTs = Date.now();
       const revision = crypto.randomUUID();
-      this.l1.set(k, data, ttlMs, p, undefined, undefined, activeTagVersions, writeTs, tagsToRegister, requestedDependencies, revision);
+      const packed = this.codec.encode(data);
+      this.l1.setPacked(k, packed, data, ttlMs, p, undefined, undefined, activeTagVersions, writeTs, tagsToRegister, requestedDependencies, revision);
       const admitted = this.l1.getEntry(k);
       const expiresAt = admitted?.revision === revision ? admitted.expiresAt : writeTs + ttlMs;
       this._rememberTags(k, tagsToRegister ?? [], expiresAt);
@@ -3833,7 +3872,7 @@ export class CacheService {
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         try {
           await this._writeRedisEntry(k, data, expiresAt, writeTs, revision, activeTagVersions, undefined, tagsToRegister, requestedDependencies,
-            () => this._getKeyMutationEpoch(k) === epoch);
+            () => this._getKeyMutationEpoch(k) === epoch, packed);
           this.cb.onSuccess();
         } catch (err) {
           this.cb.onFailure(err);
@@ -4148,7 +4187,8 @@ export class CacheService {
    */
   ttl(cacheKey: string): number | null {
     this._assertActive('ttl');
-    return this.l1.ttl(this.nk(cacheKey));
+    const key = this.nk(cacheKey);
+    return this._isLocallyInvalidated(this.l1.getEntry(key)) ? null : this.l1.ttl(key);
   }
 
   /**
@@ -4157,7 +4197,8 @@ export class CacheService {
    */
   has(cacheKey: string): boolean {
     this._assertActive('has');
-    return this.l1.has(this.nk(cacheKey));
+    const key = this.nk(cacheKey);
+    return !this._isLocallyInvalidated(this.l1.getEntry(key)) && this.l1.has(key);
   }
 
   // ── Iteration ─────────────────────────────────────────────────────────────
@@ -4173,6 +4214,7 @@ export class CacheService {
     const prefix = this._dataPrefix;
     for (const key of this.l1.liveKeys()) {
       if (!key.startsWith(prefix)) continue;
+      if (this._isLocallyInvalidated(this.l1.getEntry(key))) continue;
       yield key.slice(prefix.length);
     }
   }
@@ -4189,6 +4231,7 @@ export class CacheService {
     const prefix = this._dataPrefix;
     for (const [key, entry] of this.l1.liveEntries()) {
       if (!key.startsWith(prefix)) continue;
+      if (this._isLocallyInvalidated(entry)) continue;
       yield this._prepareReadValue(this.l1.resolveValue(entry) as T);
     }
   }
@@ -4205,6 +4248,7 @@ export class CacheService {
     const prefix = this._dataPrefix;
     for (const [key, entry] of this.l1.liveEntries()) {
       if (!key.startsWith(prefix)) continue;
+      if (this._isLocallyInvalidated(entry)) continue;
       yield [key.slice(prefix.length), this._prepareReadValue(this.l1.resolveValue(entry) as T)];
     }
   }
@@ -4233,6 +4277,7 @@ export class CacheService {
     this._assertActive('scan');
     const prefixLen = this._dataPrefix.length;
     this.l1.scan((key, entry, pfx) => {
+      if (this._isLocallyInvalidated(entry)) return;
       fn(key, this._prepareReadValue(this.l1.resolveValue(entry) as T), pfx);
     }, prefixLen);
   }
@@ -4247,14 +4292,16 @@ export class CacheService {
     this._assertActive('touch');
     if (!Number.isFinite(newTtlSeconds) || newTtlSeconds <= 0) throw new Error('touch TTL must be finite and positive');
     const k   = this.nk(cacheKey);
+    if (this._isLocallyInvalidated(this.l1.getEntry(k))) return false;
     const epoch = this._getKeyMutationEpoch(k);
     const hit = this.l1.touch(k, newTtlSeconds * 1_000);
     const entry = this.l1.getEntry(k);
+    const expiresAt = entry?.expiresAt;
     if (hit && entry?.tags?.length) {
-      this._rememberTags(k, entry.tags, entry.expiresAt);
-      if (this.opts.tagStrategy === 'set') await this._registerTags(k, entry.tags, entry.expiresAt);
+      this._rememberTags(k, entry.tags, expiresAt!);
+      if (this.opts.tagStrategy === 'set') await this._registerTags(k, entry.tags, expiresAt!);
     }
-    if (hit && entry?.dependsOn?.length) this._dependencyExpirations.set(k, entry.expiresAt);
+    if (hit && entry?.dependsOn?.length) this._dependencyExpirations.set(k, expiresAt!);
     if (hit && !this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
       try {
         const client = await this.getRedis();
@@ -4268,12 +4315,12 @@ export class CacheService {
             if (hash?.d) {
               if (hash.r !== entry.revision) return hit;
               const value = await this._decryptAndDeserialize(hash.d, this._redisContext(k, hash));
-              hash.e = String(entry.expiresAt);
+              hash.e = String(expiresAt);
               replacement = await this._serializeAndEncrypt(PREFIX_MSGPACK + this.codec.encode(value).toString('base64'), this._redisContext(k, hash));
             }
           }
           if (this._destroyed || this._getKeyMutationEpoch(k) !== epoch) return hit;
-          await client.eval(LUA_TOUCH_CACHE_ENTRY, 1, k, entry.revision ?? '', String(entry.expiresAt), String(Math.ceil(newTtlSeconds * 1000)), replacement);
+          await client.eval(LUA_TOUCH_CACHE_ENTRY, 1, k, entry.revision ?? '', String(expiresAt), String(Math.ceil(newTtlSeconds * 1000)), replacement);
         } else await client.expire(k, Math.ceil(newTtlSeconds));
         this.cb.onSuccess();
       } catch { /* ok */ }
@@ -4289,6 +4336,11 @@ export class CacheService {
    * const fresh = cache.getIfFresh('user:123');
    * if (fresh !== null) return fresh; // serve from L1, no network hop
    */
+  private _isLocallyInvalidated(entry: SmartCacheEntry | undefined): boolean {
+    return Boolean(entry?.tagVersions && Object.entries(entry.tagVersions).some(([tag, version]) =>
+      (this.tagVersions.get(tag)?.version ?? 0) > version));
+  }
+
   getIfFresh<T = unknown>(cacheKey: string): T | null {
     this._assertActive('getIfFresh');
     const k     = this.nk(cacheKey);
@@ -4314,9 +4366,9 @@ export class CacheService {
   }
 
   /**
-   * Pure read across cache tiers (L1 RAM → L1.5 Disk → L2 Redis) without invoking a fetcher.
+   * Origin-free read across L1, optional disk, and Redis without invoking a fetcher.
    * Returns the cached value if found and valid, or `null` if absent / expired.
-   * Does not write dummy entries on misses or trigger side-effects.
+   * Promotes hits and updates metrics/access policy; it can perform stale cleanup.
    *
    * @example
    * const val = await cache.peek<User>('user:123');
@@ -5181,11 +5233,12 @@ export class CacheService {
 
     // Fast path: L1 check (process-local, no network hop)
     if (this.l1.has(k)) return false;
+    const packed = this.codec.encode(value);
 
     if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
       try {
         const client     = await this.getRedis();
-        const toStore    = await this._serializeAndEncrypt(PREFIX_MSGPACK + this.codec.encode(value).toString('base64'), this._redisContext(k));
+        const toStore    = await this._serializeAndEncrypt(PREFIX_MSGPACK + packed.toString('base64'), this._redisContext(k));
         // SET key value EX ttl NX — atomic; returns 'OK' on success, null if key exists
         const result     = await client.set(k, toStore, 'EX', ttlSeconds, 'NX');
         this.cb.onSuccess();
@@ -5203,7 +5256,7 @@ export class CacheService {
     const p     = priority ?? inferPriority(cacheKey);
     this._bumpKeyMutation(k);
     this._invalidateDiskKey(k);
-    this.l1.set(k, value, ttlMs, p);
+    this.l1.setPacked(k, packed, value, ttlMs, p);
     this.counters.sets++;
     return true;
   }
@@ -5565,7 +5618,7 @@ export class CacheService {
       bloom: {
         checksTotal:       l1s.bloom.checks,
         falsePositives:    l1s.bloom.falsePositives,
-        falsePositiveRate: div(l1s.bloom.falsePositives, l1s.bloom.checks),
+        falsePositiveRate: div(l1s.bloom.falsePositives, l1s.bloom.absentChecks),
       },
 
       compression: {
@@ -5753,6 +5806,7 @@ export class CacheService {
         compression: this.opts.compression,
         compressionThresholdBytes: this.opts.compressionThresholdBytes,
         maxPendingTasks: this.opts.workerMaxPendingTasks,
+        maxPendingBytes: this.opts.workerMaxPendingBytes,
       });
     }
     this.logger.info('tricache: encryption key rotated dynamically', { mode: this.enc.mode });

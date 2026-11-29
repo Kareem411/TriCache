@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, statfsSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { CompareConfig, Provider } from './config.ts';
@@ -40,7 +40,7 @@ export async function makeBackend(provider: Provider, config: CompareConfig, nam
   const expanded = provider === 'tricache-2tier-expanded';
   const entries = entryLimit(config, expanded);
   const bytes = config.l1Bytes + (expanded ? config.diskBytes : 0);
-  const common = { provider, ttlMs: config.ttlMs, l1Entries: entries, localByteTarget: bytes,
+  const common = { provider, ttlMs: config.ttlMs, l1Entries: entries, localByteTarget: bytes, autoPipeline: true,
     immutablePayloads: true, swr: false, compression: 'none', encryption: false, replicas,
     backplane: 'disabled; this suite does not measure fleet consistency' };
 
@@ -54,7 +54,7 @@ export async function makeBackend(provider: Provider, config: CompareConfig, nam
     const cache = new CacheService({ namespace, disableDisk: !diskEnabled, disableRedis: false,
       redisHost: target.hostname, redisPort: Number(target.port || 6379), redisTls: false,
       l1MaxEntries: entries, l1MaxBytes: bytes, categoryLimits: { default: { maxEntries: entries, maxSizeBytes: bytes } },
-      l1AdmissionPolicy: 'wtinylfu', l1EvictionWatermark: 1, compression: 'none',
+      l1AdmissionPolicy: 'wtinylfu', l1EvictionWatermark: 1, compression: 'none', autoPipeline: true,
       diskCacheDir: path.join(directory, 'spill'), snapshotPath: path.join(directory, 'snapshot'),
       diskMaxBytes: config.diskBytes, diskMaxConcurrentWrites: 4, diskMaxPendingWrites: 512,
       diskLatencyWatchdog: true, invalidationBackplane: false, adaptiveTtl: false,
@@ -83,6 +83,8 @@ export async function makeBackend(provider: Provider, config: CompareConfig, nam
       close: async () => { try { await drain(); } finally { await cache.destroy(); } },
       settings: { ...common, admission: 'W-TinyLFU', l1LimitKind: 'entries and packed bytes',
         spillBytes: diskEnabled ? config.diskBytes : 0,
+        spillStorage: { requested: config.spillStorage, filesystemType: Number(statfsSync(directory).type),
+          physicalDeviceVerified: false },
         ...(replicas > 1 ? OUTAGE_REDIS_OPTIONS : {}),
         version: packageVersion('tricache'), redisClientVersion: packageVersion('ioredis', createRequire(require.resolve('tricache'))) },
     };
@@ -130,6 +132,73 @@ export async function makeBackend(provider: Provider, config: CompareConfig, nam
         version: packageVersion('cache-manager'), memoryVersion: packageVersion('@cacheable/memory'),
         keyvVersion: packageVersion('keyv'), redisAdapterVersion: packageVersion('@keyv/redis'),
         ttlPolicy: 'documented value-based TTL function preserves payload deadline during promotion' },
+    };
+  }
+
+  if (provider === 'lru-redis') {
+    const [{ LRUCache }, { createClient }] = await Promise.all([import('lru-cache'), import('redis')]);
+    const client = createClient({ url: redisUrl, socket: { connectTimeout: 2500, reconnectStrategy: false } });
+    client.on('error', () => {});
+    await client.connect();
+    const local = new LRUCache<string, { value: Payload; expiresAt: number }>({ max: entries, maxSize: bytes,
+      sizeCalculation: stored => Buffer.byteLength(JSON.stringify(stored)), ttlAutopurge: false });
+    const inflight = new Map<string, Promise<Payload>>();
+    const epochs = new Map<string, number>();
+    const deleting = new Map<string, Promise<unknown>>();
+    const storageKey = (key: string) => `${namespace}:${key}`;
+    const epochOf = (key: string) => epochs.get(key) ?? 0;
+    const store = async (key: string, value: Payload, ttlMs: number, epoch: number) => {
+      const expiresAt = Math.min(value.validUntil, Date.now() + ttlMs);
+      const remaining = Math.ceil(expiresAt - Date.now());
+      if (remaining <= 0 || epochOf(key) !== epoch) return;
+      const stored = { value, expiresAt };
+      await client.set(storageKey(key), JSON.stringify(stored), { PX: remaining });
+      if (epochOf(key) === epoch) local.set(key, stored, { ttl: Math.max(1, expiresAt - Date.now()) });
+    };
+    return {
+      get: async (key, loader, ttlMs) => {
+        const removal = deleting.get(key);
+        if (removal) await removal;
+        const existing = inflight.get(key);
+        if (existing) return existing;
+        const epoch = epochOf(key);
+        const pending = Promise.resolve().then(async () => {
+          try {
+            const resident = local.get(key);
+            if (resident && resident.expiresAt > Date.now()) return resident.value;
+            const raw = await client.get(storageKey(key));
+            if (raw !== null) {
+              const stored = JSON.parse(raw) as { value: Payload; expiresAt: number };
+              if (stored.expiresAt > Date.now() && epochOf(key) === epoch) {
+                local.set(key, stored, { ttl: Math.max(1, stored.expiresAt - Date.now()) });
+                return stored.value;
+              }
+            }
+            const value = await loader();
+            await store(key, value, ttlMs, epoch);
+            return value;
+          } finally { if (inflight.get(key) === pending) inflight.delete(key); }
+        });
+        inflight.set(key, pending);
+        return pending;
+      },
+      put: async (key, value, ttlMs) => {
+        const epoch = epochOf(key) + 1;
+        epochs.set(key, epoch); inflight.delete(key); local.delete(key);
+        await store(key, value, ttlMs, epoch);
+      },
+      delete: async key => {
+        epochs.set(key, epochOf(key) + 1); inflight.delete(key); local.delete(key);
+        const pending = client.del(storageKey(key));
+        deleting.set(key, pending);
+        try { await pending; } finally { if (deleting.get(key) === pending) deleting.delete(key); }
+      },
+      drain: async () => { await Promise.allSettled([...inflight.values(), ...deleting.values()]); },
+      stats: () => ({ l1Entries: local.size, serializedBytes: local.calculatedSize }),
+      close: async () => { if (client.isOpen) client.destroy(); },
+      settings: { ...common, admission: 'LRU', l1LimitKind: 'entries and serialized JSON bytes, not retained heap',
+        version: packageVersion('lru-cache'), redisClientVersion: packageVersion('redis'),
+        wrapper: 'benchmark-owned Redis read-through, singleflight, mutation/delete fences, and absolute expiry; no fleet invalidation or outage fallback' },
     };
   }
 

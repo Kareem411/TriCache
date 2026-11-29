@@ -622,9 +622,9 @@ export class DiskTier {
    * magic + plaintext expiresAt live in the outer 16-byte header written by `save`).
    * Returns the buffer unchanged when no encryption instance is configured.
    */
-  private encryptV2(data: Buffer): Buffer {
+  private encryptV2(data: Buffer, key: string): Buffer {
     if (!this.opts.encryption) return data;
-    return this.opts.encryption.encryptBuffer(data);
+    return this.opts.encryption.encryptBuffer(data, JSON.stringify(['tricache-disk-v2', key]));
   }
 
   /**
@@ -633,9 +633,9 @@ export class DiskTier {
    * CacheEncryption blob (IV|TAG|CT for GCM, IV|CT for CTR, key⊕data for XOR);
    * without one the payload is raw msgpack.
    */
-  private decryptV2(inner: Buffer): Buffer {
+  private decryptV2(inner: Buffer, key: string): Buffer {
     if (!this.opts.encryption) return inner;
-    return this.opts.encryption.decryptBuffer(inner);
+    return this.opts.encryption.decryptBuffer(inner, JSON.stringify(['tricache-disk-v2', key]));
   }
 
   // ── Public API ────────────────────────────────────────────────────────────
@@ -707,7 +707,7 @@ export class DiskTier {
       const header = Buffer.allocUnsafe(V2_HEADER_LEN);
       DISK_MAGIC_V2.copy(header, 0);
       header.writeBigUInt64LE(BigInt(Math.floor(entry.expiresAt)), 8);
-      final = Buffer.concat([header, this.encryptV2(toEncrypt)]);
+      final = Buffer.concat([header, this.encryptV2(toEncrypt, key)]);
       if (final.length > this.opts.entryMaxBytes || this.diskUsageBytes + this.reservedBytes + final.length > this.opts.maxBytes) return;
     } catch (err) {
       this.opts.logger.debug('DiskTier: pack/encrypt failed', { key: key.slice(0, 50), error: (err as Error).message });
@@ -873,6 +873,7 @@ export class DiskTier {
       if (stat.size > this.opts.entryMaxBytes) {
         fs.unlinkSync(filePath);
         this.diskUsageBytes -= Math.min(this.diskUsageBytes, stat.size);
+        this.fileCount = Math.max(0, this.fileCount - 1);
         if (this._db) this._stmtDelete!.run(hash);
         return null;
       }
@@ -881,34 +882,137 @@ export class DiskTier {
       // Delete immediately — entry will be promoted back to L1
       for (const storedPath of this.findFilePaths(hash)) this.removeFile(storedPath);
       if (this._db) this._stmtDelete!.run(hash);
-
-      let decrypted: Buffer;
-      if (raw.length >= V2_HEADER_LEN && raw.subarray(0, 8).equals(DISK_MAGIC_V2)) {
-        // V2/V3: quick expiry guard from plaintext header before paying decrypt cost
-        const expiresAt = Number(raw.readBigUInt64LE(8));
-        if (expiresAt <= Date.now()) return null;
-        try { decrypted = this.decryptV2(raw.subarray(V2_HEADER_LEN)); } catch { return null; }
-      } else {
-        // V1 / legacy unencrypted — backward compat
-        try { decrypted = this.decrypt(raw); } catch { return null; }
-      }
-
-      const uncompressed = decompressWithHeader(decrypted, this.opts.compression ?? 'brotli');
-      const payload = this.codec.decode(uncompressed) as DiskPayload;
-      if (!payload || payload.version !== DISK_TIER_VERSION || payload.key !== key) return null;
-      if (payload.entry.revision !== undefined && !isWriteRevision(payload.entry.revision)) return null;
-      if (payload.entry.expiresAt <= Date.now()) return null;
-
-      const entry = payload.entry;
-      if (entry.data instanceof Uint8Array) entry.data = Buffer.from(entry.data);
-
-      this.opts.logger.debug('DiskTier: hit (→L1)', { key: key.slice(0, 50), ageMs: Date.now() - payload.writtenAt });
-      return entry;
+      return this.decodeLoadedPayload(key, raw);
     } catch (err) {
       if (this._db) try { this._stmtDelete!.run(hash); } catch { /* ok */ }
       this.opts.logger.debug('DiskTier: load failed', { key: key.slice(0, 50), error: (err as Error).message });
       return null;
     }
+  }
+
+  /**
+   * Async variant of load() for the SQLite-indexed path.
+   *
+   * Disk hits sit directly on the request path in front of Redis. The sync
+   * load() above blocks the event loop for readdir/stat/read/unlink; under
+   * concurrent pressure those small stalls add up to tail latency. This
+   * variant keeps the same consume-on-read and validation semantics but uses
+   * fs.promises, and only removes the indexed file instead of scanning the
+   * whole bucket. Superseded files remain unreachable through the index and
+   * are removed by the existing expiry janitor.
+   *
+   * File-only mode (no node:sqlite) falls back to the synchronous path.
+   */
+  async loadAsync(key: string): Promise<DiskCacheEntry | null> {
+    if (this.invalidatedKeys.has(key) || this.closed) return null;
+    if (this.isForbidden(key)) return null;
+    this.ensureDir();
+    if (!this.dirReady) return null;
+    if (!this._db) return this.load(key);
+
+    const hash = this.keyToHash(key);
+    let row: { file_path: string; expires_at: number } | undefined;
+    try {
+      row = this._stmtSelect!.get(hash) as { file_path: string; expires_at: number } | undefined;
+    } catch { return null; }
+    if (!row) return null;
+
+    if (row.expires_at <= Date.now()) {
+      if (this.deleteIndexRowIfCurrent(hash, row.file_path)) {
+        try {
+          const stat = await fs.promises.stat(row.file_path);
+          await fs.promises.unlink(row.file_path);
+          this.diskUsageBytes = Math.max(0, this.diskUsageBytes - stat.size);
+          this.fileCount = Math.max(0, this.fileCount - 1);
+        } catch { /* already gone */ }
+      }
+      return null;
+    }
+
+    let raw: Buffer;
+    try {
+      // Match the synchronous loader's admission check before allocating the payload.
+      const stat = await fs.promises.stat(row.file_path);
+      if (stat.size > this.opts.entryMaxBytes) {
+        if (this.deleteIndexRowIfCurrent(hash, row.file_path)) {
+          try {
+            await fs.promises.unlink(row.file_path);
+            this.diskUsageBytes = Math.max(0, this.diskUsageBytes - stat.size);
+            this.fileCount = Math.max(0, this.fileCount - 1);
+          } catch { /* already removed by another path */ }
+        }
+        return null;
+      }
+      raw = await fs.promises.readFile(row.file_path);
+    } catch {
+      // A newer spill may have replaced the row while readFile() ran. Only
+      // remove the row when it still describes the file that failed to read.
+      this.deleteIndexRowIfCurrent(hash, row.file_path);
+      return null;
+    }
+
+    // Consume the indexed file. Only the caller that still owns the row removes
+    // the file and adjusts accounting; a newer spill may have replaced it while
+    // readFile() ran, and that newer entry must remain readable.
+    if (this.deleteIndexRowIfCurrent(hash, row.file_path)) {
+      try {
+        await fs.promises.unlink(row.file_path);
+        this.diskUsageBytes = Math.max(0, this.diskUsageBytes - raw.length);
+        this.fileCount = Math.max(0, this.fileCount - 1);
+      } catch { /* already removed by another path */ }
+    }
+
+    // Recheck in case the file grew after stat() or the limit changed while reading.
+    if (raw.length > this.opts.entryMaxBytes) return null;
+
+    try {
+      return this.decodeLoadedPayload(key, raw);
+    } catch (err) {
+      this.opts.logger.debug('DiskTier: load failed', { key: key.slice(0, 50), error: (err as Error).message });
+      return null;
+    }
+  }
+
+  /**
+   * Delete the index row for `hash` only if it still points at `filePath`.
+   * The check and delete are synchronous, so a newer spill cannot slip between
+   * them. Returns true when this caller removed the row.
+   */
+  private deleteIndexRowIfCurrent(hash: string, filePath: string): boolean {
+    try {
+      const latest = this._stmtSelect!.get(hash) as { file_path: string } | undefined;
+      if (latest?.file_path !== filePath) return false;
+      this._stmtDelete!.run(hash);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Decode and validate a raw disk payload. Callers own file cleanup. */
+  private decodeLoadedPayload(key: string, raw: Buffer): DiskCacheEntry | null {
+    let decrypted: Buffer;
+    if (raw.length >= V2_HEADER_LEN && raw.subarray(0, 8).equals(DISK_MAGIC_V2)) {
+      // V2/V3: quick expiry guard from plaintext header before paying decrypt cost
+      const expiresAt = Number(raw.readBigUInt64LE(8));
+      if (expiresAt <= Date.now()) return null;
+      try { decrypted = this.decryptV2(raw.subarray(V2_HEADER_LEN), key); } catch { return null; }
+    } else {
+      // V1 / legacy unencrypted — backward compat
+      try { decrypted = this.decrypt(raw); } catch { return null; }
+    }
+
+    const uncompressed = decompressWithHeader(decrypted, this.opts.compression ?? 'brotli');
+    const payload = this.codec.decode(uncompressed) as DiskPayload;
+    if (!payload || payload.version !== DISK_TIER_VERSION || payload.key !== key) return null;
+    if (payload.entry.revision !== undefined && !isWriteRevision(payload.entry.revision)) return null;
+    if (payload.entry.expiresAt <= Date.now()) return null;
+
+    const entry = payload.entry;
+    if (entry.data instanceof Uint8Array) entry.data = Buffer.from(entry.data);
+
+    this.opts.logger.debug('DiskTier: hit (→L1)', { key: key.slice(0, 50), ageMs: Date.now() - payload.writtenAt });
+    return entry;
   }
 
   /** Synchronously fence queued/running saves while leaving filesystem cleanup deferred. */

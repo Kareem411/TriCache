@@ -57,7 +57,7 @@ TriCache's **Cold-Start Cloud Hydration** enables stateless containers to serial
      │                           │                         │                           │
      │ 1. SIGTERM received       │                         │ 1. Container starts       │
      │ 2. Serialize L1 to msgpack│                         │ 2. Download snapshot      │
-     │ 3. Encrypt (AES-256-GCM)  │                         │ 3. Decrypt & verify HMAC  │
+     │ 3. Encrypt (if configured)│                         │ 3. Decrypt & verify GCM   │
      │ 4. HTTP PUT to S3 / R2    │                         │ 4. Re-hydrate L1 RAM      │
      │ 5. Container exits cleanly│                         │ 5. cache.ready() unblocks │
      │ └─────────────────────────┘                         │ 6. k8s routes traffic     │
@@ -93,8 +93,10 @@ A snapshot captured 6 hours ago during low traffic could contain outdated cache 
 - A warning is logged with the snapshot age in minutes.
 - The cache falls back to starting cold without crashing.
 
+Both local and remote loaders first require `writtenAt` to be a finite, non-negative number. Missing, non-numeric, negative, and non-finite timestamps are rejected before age arithmetic, preventing `NaN` from bypassing the age and future-skew checks. A timestamp beyond the configured clock-skew tolerance is also rejected.
+
 ### Pillar 3: Graceful Shutdown Flush (`saveOnShutdown: true`)
-When Kubernetes, ECS, or Cloud Run drains a pod, it sends `SIGTERM`. TriCache automatically intercepts `SIGTERM` and `SIGINT`, serializes live L1 entries, and pushes the snapshot to object storage before the process exits.
+With shutdown saving configured, TriCache's process termination hook attempts snapshot writes on `SIGTERM` and `SIGINT`. The host application still owns request draining and process exit. For an explicit shutdown sequence, stop admitting application work, await `cache.flushSnapshotOnShutdown(timeoutMs)`, inspect its boolean result, then await `cache.destroy()`. A reported local write failure makes the flush return `false`; neither the timeout nor the hook guarantees completion before forced termination.
 
 ### Pillar 4: Periodic Heartbeat Snapshotting (`intervalMs`)
 Containers do not always shut down gracefully. `intervalMs: 5 * 60 * 1000` schedules periodic uploads, but failed writes, partitions, and process termination can leave no fresh snapshot. Monitor upload outcomes and enforce retention/age limits.
@@ -112,26 +114,33 @@ If object storage returns HTTP 404 (first deployment), 500, or if data is trunca
 
 ## 4. Snapshot Wire Specification
 
-![Snapshot Wire Specification](/docs/Tric1enc_binary_data_packet_format_20260910185059.jpeg)
+The current Node symmetric AES-GCM snapshot layout is:
 
-::: details Binary Packet Layout
+```text
+Magic (8 bytes) | IV (12 bytes) | GCM tag (16 bytes) | Ciphertext
 ```
-┌─────────────────┬─────────────────┬─────────────────┬───────────────────────────────┐
-│ Magic Header    │ Timestamp (8B)  │ AES-GCM IV (12B)│ Ciphertext & Auth Tag (MsgPack)│
-│ "TRIC1ENC" (8B) │ Big-Endian uint │ NIST 96-bit     │ Serialized L1 SmartCacheEntry │
-└─────────────────┴─────────────────┴─────────────────┴───────────────────────────────┘
-```
-:::
 
-1. **Magic Header**: Identifies format (`TRIC1ENC` for AES-256-GCM, `TRIC1128` for AES-128-GCM, raw MsgPack when unencrypted).
-2. **Timestamp**: Unix epoch timestamp in milliseconds for `maxAgeMs` verification.
-3. **Payload**: `msgpackr` 2.1.0 packed record entries preserving TTL, staleAt, category, and access count.
+1. **Magic header**: `TRIC2ENC` for context-bound AES-256-GCM or `TRIC2128` for AES-128-GCM. The additional authenticated context is the encoded namespace prefix plus the `snapshot-v1` format identifier; the decoded payload's version is separately `3`.
+2. **Decoded payload**: MessagePack containing `version`, `namespace`, `writtenAt`, `entries`, and an optional retained stream cursor. `writtenAt` is inside this payload, not a separate eight-byte plaintext timestamp before the IV. Entries retain their expiry, stale deadline, priority, and write-revision metadata.
+3. **Other modes**: Without encryption, the payload is raw MessagePack. Remote snapshots configured with `remoteSnapshot.envelope` instead use the distinct `TRICENV1` asymmetric envelope described in the [architecture reference](./architecture-internals.md#_14-asymmetric-key-envelope-encryption-tricenv1). Edge snapshots use their own JSON envelope and are not interchangeable with Node snapshots.
+
+With CacheService GCM enabled, plaintext and older context-free encrypted inputs require explicit `allowLegacyPlaintextRead: true` migration opt-in. The decoded version and namespace checks still apply: enabling legacy encryption reads does not make an earlier snapshot payload version acceptable. See [encryption migration](./security.md#legacy-and-plaintext-read-migration).
+
+### Local snapshot replacement
+
+`cache.writeSnapshot(altPath?)` serializes eligible entries to a unique staging file beside the destination, then renames it into place. A failed write or rename returns `false`, cleans up the staging file where possible, and preserves the previous destination. With no eligible entries it returns `true` without replacing an existing file. Atomic replacement does not imply fsync durability, and local cache storage does not survive host loss by contract.
+
+```typescript
+writeSnapshot(altPath?: string): boolean
+```
 
 ### Snapshot namespace ownership
 
 The decoded Node snapshot payload now requires `version: 3` and a `namespace` field containing the encoded v3 namespace identity, such as `tricache:v3:0061:` for namespace `a`. The binding uses the encoded identity so MessagePack cannot replace lone surrogate characters in a raw namespace string. Node validates every stored entry against the namespace's `data:` domain before importing the snapshot; metadata and lock addresses are rejected. Edge JSON snapshots use the same version and namespace binding, while keeping logical keys in their entries. Earlier snapshots, including v2, start cold without fallback. Node and Edge snapshot value formats remain distinct.
 
 Legacy snapshots, missing namespace bindings, and snapshots owned by another namespace start cold. Choose a separate remote object and explicit local snapshot path for each namespace and deployment. Do not copy or rewrite an ambiguous legacy snapshot into the new format; repopulate it from authoritative data. See the [namespace upgrade guide](./clustering-high-availability.md#namespace-keyspace-upgrades) for coordinated rollout and storage isolation.
+
+Edge `hydrate()` validates each entry before importing it and skips malformed values, tag metadata, or deadlines individually. Its return value counts entries actually imported, not every entry presented in the input.
 
 ---
 

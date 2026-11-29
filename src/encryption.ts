@@ -90,6 +90,7 @@ export class CacheEncryption {
   private _mode: EncryptionMode;
   /** Fail-closed on invalid key material when opted in via constructor opts. */
   private readonly _strictKeyValidation: boolean;
+  private readonly _allowLegacyPlaintextRead: boolean;
   private _prevKey:    Buffer    | null = null;
   private _prevKeyObj: KeyObject | null = null;
   private _prevMode: EncryptionMode = 'aes-256-gcm';
@@ -176,7 +177,7 @@ export class CacheEncryption {
     mode: EncryptionMode = 'aes-256-gcm',
     previousKeyBase64?: string,
     previousMode?: EncryptionMode,
-    opts?: { strictKeyValidation?: boolean },
+    opts?: { strictKeyValidation?: boolean; allowLegacyPlaintextRead?: boolean },
   ) {
     const logger: ILogger = (typeof loggerOrMode === 'object' && loggerOrMode !== null)
       ? loggerOrMode
@@ -185,6 +186,7 @@ export class CacheEncryption {
       ? loggerOrMode
       : mode;
     this._strictKeyValidation = opts?.strictKeyValidation ?? false;
+    this._allowLegacyPlaintextRead = opts?.allowLegacyPlaintextRead ?? true;
 
     this._mode = resolvedMode;
     if (keyBase64 === undefined || keyBase64 === null) {
@@ -281,12 +283,14 @@ export class CacheEncryption {
     mode:          EncryptionMode;
     prevKeyBase64: string | undefined;
     prevMode:      EncryptionMode;
+    allowLegacyPlaintextRead: boolean;
   } {
     return {
       keyBase64:     this._key ? this._key.toString('base64') : '',
       mode:          this._mode,
       prevKeyBase64: this._prevKey ? this._prevKey.toString('base64') : undefined,
       prevMode:      this._prevMode,
+      allowLegacyPlaintextRead: this._allowLegacyPlaintextRead,
     };
   }
 
@@ -379,7 +383,18 @@ export class CacheEncryption {
    * Auto-detects the envelope prefix; returns plaintext unchanged if no prefix matches.
    * Falls back to `previousEncryptionKey` when the primary key fails (key rotation).
    */
+  assertReadPolicy(value: string | Buffer, context?: string): void {
+    if (!this.isEnabled || this._allowLegacyPlaintextRead || !this._mode.endsWith('-gcm')) return;
+    if (context === undefined) throw new Error('Authenticated cache read requires context');
+    if (typeof value === 'string') {
+      if (value.startsWith('ecp:v1:')) return this.assertReadPolicy(Buffer.from(value.slice(7), 'base64'), context);
+      if (value.startsWith(PREFIX_BOUND_256) || value.startsWith(PREFIX_BOUND_128)) return;
+    } else if (value.subarray(0, 8).equals(MAGIC_BOUND_256) || value.subarray(0, 8).equals(MAGIC_BOUND_128)) return;
+    throw new Error('Legacy or plaintext cache value rejected; opt in to allowLegacyPlaintextRead for migration');
+  }
+
   decrypt(value: string, context?: string): string {
+    this.assertReadPolicy(value, context);
     try {
       return this._decryptWithKey(value, this._key, this._keyObj, context);
     } catch (primaryErr) {
@@ -484,6 +499,7 @@ export class CacheEncryption {
    * Falls back to `previousEncryptionKey` when the primary key fails (key rotation).
    */
   decryptBuffer(data: Buffer, context?: string): Buffer {
+    this.assertReadPolicy(data, context);
     try {
       return this._decryptBufferWithKey(data, this._key, this._keyObj, context);
     } catch (primaryErr) {

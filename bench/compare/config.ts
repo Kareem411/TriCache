@@ -1,4 +1,4 @@
-export const PROVIDERS = ['tricache-2tier', 'tricache-3tier', 'tricache-2tier-expanded', 'bentocache', 'cache-manager', 'node-redis-csc'] as const;
+export const PROVIDERS = ['tricache-2tier', 'tricache-3tier', 'tricache-2tier-expanded', 'bentocache', 'cache-manager', 'node-redis-csc', 'lru-redis'] as const;
 export const PROFILES = ['hot', 'pressure', 'scan', 'churn', 'cold', 'shift'] as const;
 export type Provider = typeof PROVIDERS[number];
 export type Profile = typeof PROFILES[number];
@@ -27,11 +27,12 @@ export interface CompareConfig {
   output: string;
   redisImage: string;
   skipBuild: boolean;
+  spillStorage: 'tmpfs' | 'overlay';
 }
 
 export const MiB = 1024 * 1024;
 export const DEFAULT_CONFIG: CompareConfig = {
-  quick: false, cpuProfile: false,
+  quick: false, cpuProfile: false, spillStorage: 'tmpfs',
   providers: [...PROVIDERS], profiles: ['hot', 'pressure', 'churn'],
   repetitions: 3, requests: 5000, rate: 1000, concurrency: 16, seed: 0xdeadbeef,
   l1Entries: 256, l1Bytes: MiB, diskBytes: 8 * MiB, payloadBytes: 2048,
@@ -71,6 +72,7 @@ export function parseConfig(args: string[]): CompareConfig {
     else if (flag === 'profiles') config.profiles = parseNames(value, PROFILES, flag);
     else if (flag === 'output') config.output = value;
     else if (flag === 'redis-image') config.redisImage = value;
+    else if (flag === 'spill-storage' && (value === 'tmpfs' || value === 'overlay')) config.spillStorage = value;
     else throw new Error(`Unknown option: --${flag}`);
   }
   for (const key of ['repetitions', 'requests', 'concurrency', 'l1Entries', 'l1Bytes', 'diskBytes', 'payloadBytes', 'ttlMs', 'appMemoryBytes', 'redisMemoryBytes', 'heapMb', 'sampleMs', 'requestTimeoutMs'] as const) {

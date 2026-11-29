@@ -17,7 +17,7 @@ static preset(
 ```
 
 ### `CacheService.create(options?)`
-Returns the process-level singleton for the given namespace. Options are applied only on the first call per namespace. When options conflict on subsequent calls, a warning is logged by default (or an error is thrown if `strictSingleton: true`).
+Returns the process-level singleton for the given namespace. Options are applied only on the first call per namespace. Subsequent explicitly supplied options are compared with a captured configuration baseline: plain configuration compares structurally, while callbacks, adapters, and other opaque resources compare by identity. Omitted options express no preference. A conflict logs a warning and returns the existing instance, or throws if that instance was created with `strictSingleton: true`.
 
 Namespace identifiers are trimmed before deriving the singleton identity and the v3 storage prefix. Data, tag metadata, and locks use disjoint domains within each namespace, including the default (`''`). Public methods continue to accept logical keys; see [namespace keyspace upgrades](./clustering-high-availability.md#namespace-keyspace-upgrades) before upgrading from 1.0.3 or the unreleased v2 format. Configure separate Node and Edge namespaces because their value formats differ.
 
@@ -127,6 +127,8 @@ async get<T>(
 ): Promise<T>
 ```
 
+An explicit TTL of `0` means indefinite for scalar `get()`, `wrap()`, and `set()`; omitted TTLs use each API's documented default. Use a positive TTL for bounded lifetime. This is distinct from the counter API's omitted/zero-TTL contract.
+
 ### `cache.set<T>(key, data, ttlSeconds?, priority?, opts?)`
 Writes to L1 RAM and writable L2 Redis. Disk is an eviction tier, not an unconditional write-through tier. L1 admission limits can reject a value.
 
@@ -176,7 +178,7 @@ async setIfAbsent<T>(
 ### `cache.touch(key, newTtlSeconds)`
 Updates an existing L1 entry's hard TTL and attempts a matching Redis TTL/expiry-metadata update. Does not search disk for absent L1 entries. TTL must be finite and positive.
 
-For revision-bearing hashes, the Redis update compares the observed write revision. A peer's newer hash is not extended through an older L1 copy. Returning `true` means L1 was touched; Redis updates remain best effort. Stale generational cleanup uses the same write identity across L1, disk, and Redis; timestamps remain time metadata. See the [v3 rollout requirements](./clustering-high-availability.md#namespace-keyspace-upgrades).
+For revision-bearing hashes, the Redis update compares the observed write revision. GCM-protected hash updates re-encrypt the payload with its new authenticated expiry metadata. A peer's newer hash is not extended through an older L1 copy. Returning `true` means L1 was touched; Redis updates remain best effort. Entries already known locally to be tag-invalidated return `false`; `touch()` does not fetch remote tag versions to establish freshness. Stale generational cleanup uses the same write identity across L1, disk, and Redis; timestamps remain time metadata. See the [v3 rollout requirements](./clustering-high-availability.md#namespace-keyspace-upgrades).
 
 With set-based tags, registry expiry only extends: it covers the latest known hard entry expiry plus one hour of cleanup grace. Writes use their actual deadlines, including TTL jitter and SWR retention; `touch()`, background refreshes, stale-if-error extensions, and `drainToL2()` retain discovery metadata for their resulting lifetimes. New registries receive an expiry; existing persistent registries remain persistent because other members' deadlines are unknown.
 
@@ -304,22 +306,24 @@ async getTagVersion(tag: string): Promise<number>
 
 ## 4. Inspection, Iteration & Diagnostics
 
+`has`, `ttl`, `keys`, `values`, `entries`, and `scan` inspect resident L1 state and exclude entries already known locally to be tag-invalidated. They do not query remote tag versions, inspect other tiers, or establish fleet-wide freshness. Use an asynchronous read when the operation must follow the configured tier and tag-validation policy; even that policy remains subject to transport and consistency boundaries.
+
 ### `cache.has(key)`
-Synchronous check returning `true` if the key might exist in L1 RAM (evaluated in ~140 ns via the bloom filter).
+Synchronous check returning `true` when the key exists in L1 RAM, has not expired, and is not known locally to be tag-invalidated. The Bloom filter is an internal negative fast path; a positive filter result alone does not make `has()` return `true`.
 
 ```typescript
 has(cacheKey: string): boolean
 ```
 
 ### `cache.ttl(key)`
-Returns the remaining TTL in seconds for an active L1 entry, or `null` if expired/absent.
+Returns the remaining TTL in seconds for an active L1 entry, or `null` if expired, absent, or known locally to be tag-invalidated.
 
 ```typescript
 ttl(cacheKey: string): number | null
 ```
 
 ### `cache.keys()`, `cache.values()`, `cache.entries()`
-High-performance ES6 Generator iterators yielding non-expired L1 entries with zero tuple allocations.
+ES6 generator iterators yielding eligible, non-expired L1 entries. `entries()` allocates key/value tuples; value decoding and the configured clone strategy can also allocate.
 
 ```typescript
 *keys(): Generator<string>
@@ -328,7 +332,7 @@ High-performance ES6 Generator iterators yielding non-expired L1 entries with ze
 ```
 
 ### `cache.scan<T>(fn)`
-Zero-allocation bulk scanner iterating over all live L1 entries. Passes `rawKey`, `value`, and namespace `offset` directly to prevent string slicing allocations.
+Callback scanner over eligible live L1 entries. Passes `rawKey`, `value`, and namespace `offset`, avoiding the public iterator's key/value tuples and allowing callers to skip key slicing. Value decoding, cloning, and callback work can still allocate.
 
 ```typescript
 scan<T = unknown>(
@@ -393,7 +397,7 @@ rebalance(): number
 ```
 
 ### `cache.flushSnapshotOnShutdown(timeoutMs?)`
-Flushes L1 RAM to local disk and uploads an encrypted snapshot to cloud storage (S3/R2) before container termination.
+Attempts configured local and remote snapshot writes within the shutdown budget. Encryption depends on the configured key or remote envelope options; cloud upload requires `remoteSnapshot`. Returns `false` on a reported write failure or timeout. Local snapshot replacement stages a complete file and renames it over the destination, preserving the previous file if replacement fails. This does not promise fsync durability or successful completion under forced termination; see [snapshot storage and validation](./cold-start-cloud-hydration.md#local-snapshot-replacement).
 
 ```typescript
 async flushSnapshotOnShutdown(timeoutMs = 8000): Promise<boolean>
@@ -459,8 +463,8 @@ TriCache is architected to prioritize service availability through graceful loca
 * **Lock Acquisition Failure**: `cache.lock()` throws standard `Error` (`Failed to acquire lock for resource "<key>" within <ms>ms`) if the mutex cannot be acquired within the `acquireTimeout` deadline.
 * **L2 Circuit Breaker**: When Redis connectivity fails or commands time out (`redisCommandTimeoutMs`), the circuit breaker transitions from `closed` to `open`. All reads and writes seamlessly degrade to local L1 RAM and L1.5 disk without throwing exceptions to application callers.
 * **Rate-Limiter Failure Mode**: If Redis fails during `cache.increment()`, it returns `0` (fail-open) by default to prevent blocking end-users. Set `failClosed: true` to instead re-throw the underlying network error.
-* **At-Rest Key Validation**: If an invalid encryption key length is provided, TriCache logs a warning and stores data unencrypted by default. Set `strictKeyValidation: true` to force the constructor to throw immediately.
-* **Singleton Conflicts**: If multiple modules call `CacheService.create()` with conflicting options, TriCache warns once and preserves the existing singleton. Set `strictSingleton: true` to force conflicting initializations to throw.
+* **At-Rest Key Validation**: `CacheService` throws by default when a supplied encryption key is malformed; `strictKeyValidation: false` opts into the older availability-first fallback. A missing key means encryption was not configured.
+* **Singleton Conflicts**: If multiple modules call `CacheService.create()` with conflicting explicit options, TriCache logs the conflict and preserves the existing singleton. Set `strictSingleton: true` on its initial creation to make later conflicts throw.
 
 ---
 
@@ -471,7 +475,7 @@ Complete schema of options passed to `CacheService.create(options)`:
 | Option | Type | Default | Description |
 |:---|:---|:---|:---|
 | **L1 (Memory)** | | | |
-| `l1MaxBytes` | `number` | `200 MB` | Maximum heap allocated to L1 RAM |
+| `l1MaxBytes` | `number` | `200 MB` | L1 packed-byte budget; retained objects and metadata can use additional heap |
 | `l1MaxEntries` | `number` | `2000` | Maximum item count in L1 |
 | `l1EvictionWatermark` | `number` | `0.9` (90%) | Proactive eviction threshold fraction |
 | `l1AdmissionPolicy` | `'wtinylfu' \| 'adaptive'` | `'adaptive'` | Cache admission algorithm; built-in presets select W-TinyLFU |
@@ -479,8 +483,8 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `cloneStrategy` | `'none' \| 'structuredClone'` | `'none'` | Read safety: deep-clone values on return |
 | `frozen` | `boolean` | `false` | `Object.freeze()` on L1 hit in dev mode |
 | **L1.5 (Disk Tier)** | | | |
-| `disableDisk` | `boolean` | auto | Disables disk tier (auto-detected in serverless) |
-| `diskCacheDir` | `string` | `/dev/shm` / tmp + `tricache-disk-v3-<namespace-hex>` | Namespace-scoped default directory; use a separate directory per namespace when overriding |
+| `disableDisk` | `boolean` | `false` outside detected serverless runtimes | Omission allows serverless auto-disable; explicit `false` forces disk on and `true` disables it |
+| `diskCacheDir` | `string` | `/dev/shm` / tmp + `tricache-disk-v3-<namespace-hex>` | Namespace-scoped default, without an interprocess ownership lock; use a private directory per process/cache instance when enabling spill |
 | `diskMaxBytes` | `number` | `500 MB` | Total disk quota before pruning |
 | `diskLatencyWatchdog` | `boolean` | `true` | Graduated latency watchdog comparing disk vs Redis |
 | `failReadinessOnDegraded` | `boolean` | `false` | Return `healthy: false` when degraded (for `/ready`) |
@@ -499,7 +503,11 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `encryptionKey` | `string` | `undefined` | 32-byte base64 AES-256 key |
 | `encryptionMode` | `'aes-256-gcm' \| 'aes-128-gcm' \| 'aes-128-ctr' \| 'xor'` | `'aes-256-gcm'` | Cryptographic cipher |
 | `previousEncryptionKey` | `string` | `undefined` | Fallback key for zero-downtime key rotation |
+| `strictKeyValidation` | `boolean` | `true` | For CacheService, reject a malformed supplied key instead of falling back to unencrypted storage |
+| `allowLegacyPlaintextRead` | `boolean` | `false` | For CacheService GCM reads, temporarily allow legacy context-free ciphertext/plaintext during migration; new GCM writes remain context-bound |
 | `workerThreads` | `boolean` | `false` | Offloads crypto & compression to worker pool |
+| `workerMaxPendingTasks` | `number` | `256` | Outstanding worker task admission across active and retiring worker generations |
+| `workerMaxPendingBytes` | `number` | `67108864` (64 MiB) | Outstanding input/context byte admission across rotation; excludes output, intermediate copies and caller-owned values |
 | `workerThresholdBytes`| `number` | `131072` (128KB)| Payload size threshold for worker delegation |
 | `compression` | `'zstd' \| 'lz4' \| 'brotli' \| 'gzip' \| 'none'`| `'zstd'` | Transparent payload compression (Zstandard via WebAssembly, LZ4, Brotli, Gzip) |
 | `compressionThresholdBytes`| `number` | `1024` (1 KB) | Minimum byte size threshold before compression is applied |
@@ -514,7 +522,7 @@ Complete schema of options passed to `CacheService.create(options)`:
 | `adaptiveTtlMultiplier` | `number` | `20` | Dimensionless factor: `p95Ms * multiplier` yields TTL milliseconds before clamping |
 | `adaptiveTtlMin` | `number` | `10` | Minimum derived TTL, in seconds |
 | `adaptiveTtlMax` | `number` | `86400` | Maximum derived TTL, in seconds; configure for acceptable staleness |
-| `autoPipeline` | `boolean` | `false` | Microtask Redis command batching without an added timer interval |
+| `autoPipeline` | `boolean` | `true` | Microtask Redis command batching without an added timer interval |
 | `maxPipelineBatchSize` | `number` | `100` | Immediate flush batch size threshold |
 | `awaitInvalidationBackplane` | `boolean` | `false` | Await backplane broadcast on mutations (`set`, `delete`, `clear`, `invalidateTag`) |
 | `lockFailClosed` | `boolean` | `false` | Fails closed (throws) on Redis errors during `cache.lock()` (prevents split-brain) |

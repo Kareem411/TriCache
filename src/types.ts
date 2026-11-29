@@ -383,6 +383,8 @@ export interface CacheOptions {
   maxDependencyEdges?: number;
   /** Maximum outstanding serialization tasks, including pools draining during rotation. Default: 256. */
   workerMaxPendingTasks?: number;
+  /** Outstanding worker input/context admission across rotation. Default: 64 MiB; not total process memory. */
+  workerMaxPendingBytes?: number;
   /**
    * Plug in your own logger (pino, winston, bunyan, …).
    * Defaults to a minimal console logger that only prints warn/error.
@@ -500,7 +502,7 @@ export interface CacheOptions {
   /**
    * Coalesce Redis operations executed within the identical synchronous tick into a single pipeline round-trip via queueMicrotask.
    * Eliminates syscall and network overhead under heavy concurrent traffic with 0ms event-loop delay.
-   * Default: false
+   * Default: true
    */
   autoPipeline?: boolean;
   /**
@@ -580,6 +582,9 @@ export interface CacheOptions {
    * Has no effect when no key is configured at all (encryption stays off, by design).
    */
   strictKeyValidation?: boolean;
+
+  /** Permit legacy context-free ciphertext/plaintext reads during a deliberate migration. Default: false. */
+  allowLegacyPlaintextRead?: boolean;
 
   // ── Serialization & Codec (msgpackr) ────────────────────────────────────
   /**

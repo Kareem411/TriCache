@@ -93,14 +93,14 @@ describe('Payload Compression (Redis L2 & Disk Tier)', () => {
         compressionThresholdBytes: 50,
       });
 
-      const helper = svc as unknown as { _serializeAndEncrypt: (s: string) => Promise<string> };
+      const helper = svc as unknown as { _serializeAndEncrypt: (s: string, context?: string) => Promise<string> };
       const largePayload = JSON.stringify({ data: 'repeated text '.repeat(30) });
 
-      const stored = await helper._serializeAndEncrypt(largePayload);
+      const stored = await helper._serializeAndEncrypt(largePayload, 'compression-test-context');
       expect(stored.startsWith('ecp:v1:')).toBe(true);
 
-      const deser = svc as unknown as { _decryptAndDeserialize: <T>(s: string) => Promise<T> };
-      const parsed = await deser._decryptAndDeserialize<{ data: string }>(stored);
+      const deser = svc as unknown as { _decryptAndDeserialize: <T>(s: string, context?: string) => Promise<T> };
+      const parsed = await deser._decryptAndDeserialize<{ data: string }>(stored, 'compression-test-context');
       expect(parsed.data).toBe('repeated text '.repeat(30));
     });
 

@@ -120,8 +120,11 @@ fastify.get('/api/catalog', {
 By default, TriCache generates deterministic cache keys using:
 - HTTP method (`GET`)
 - Request pathname
+- Validated HTTP/2 `:authority` or `Host`, including a relevant port; host identity is not inferred from forwarded headers
 - **Lexicographically sorted query parameters**: `?limit=10&page=2` and `?page=2&limit=10` produce identical cache keys, maximizing cache hit ratios.
 - **Whitelisted headers**: Only headers explicitly configured in `headerWhitelist` affect the cache key (e.g. `accept-language`, `x-tenant-id`), preventing cache fragmentation from random client headers.
+
+The application owns trusted-proxy policy. If a reverse proxy supplies `X-Forwarded-Host`, validate and incorporate it in a custom `keyGenerator` only when that proxy boundary is trusted. Add every tenant, locale, or other representation-changing dimension to the key; do not assume the built-in host key covers them.
 
 ---
 

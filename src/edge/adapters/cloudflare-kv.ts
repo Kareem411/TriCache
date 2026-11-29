@@ -14,6 +14,7 @@ const MIN_CF_KV_TTL = 60; // Cloudflare KV requires expirationTtl >= 60s
  * TTLs in a lightweight timestamp envelope and validating expiry on read.
  */
 export class CloudflareKVAdapter implements IEdgeRemoteStorage {
+  readonly tagConsistency = 'eventual' as const;
   private readonly kv: CloudflareKVNamespace;
 
   constructor(kv: CloudflareKVNamespace) {
@@ -77,17 +78,19 @@ export class CloudflareKVAdapter implements IEdgeRemoteStorage {
     await Promise.all(keys.map(k => this.set(k, entries[k], ttlSeconds)));
   }
 
-  async clear(prefix?: string): Promise<void> {
-    if (!this.kv.list) return;
-
+  async *scanKeys(prefix: string): AsyncIterable<string> {
+    if (!this.kv.list) throw new Error('Workers KV binding does not support list');
     let cursor: string | undefined;
     do {
-      const res = await this.kv.list({ prefix, cursor });
-      if (res.keys.length > 0) {
-        await Promise.all(res.keys.map(item => this.kv.delete(item.name)));
-      }
+      const res = await this.kv.list({ prefix, cursor, limit: 256 });
+      for (const item of res.keys) if (item.name.startsWith(prefix)) yield item.name;
       cursor = res.list_complete ? undefined : res.cursor;
+      if (!res.list_complete && !cursor) throw new Error('Workers KV list omitted its continuation cursor');
     } while (cursor);
+  }
+
+  async clear(prefix = ''): Promise<void> {
+    for await (const key of this.scanKeys(prefix)) await this.kv.delete(key);
   }
 
   async incrementTagVersion(tag: string): Promise<number> {

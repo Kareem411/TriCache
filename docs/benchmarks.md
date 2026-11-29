@@ -20,7 +20,11 @@ pnpm bench:compression
 
 The previous competitor throughput table has been withdrawn; its numbers are not baselines for the comparison suite below. See the [historical benchmark archive](https://github.com/Kareem411/TriCache/blob/main/BENCHMARKS.md) for older local results.
 
+For a qualitative scorecard and the scope-limited interpretation of the historical competitor run, see [When to choose TriCache — competitive assessment](./when-to-choose.md#competitive-assessment-november-2026). The November 16 comparison is not a benchmark of the later `1.0.3` worktree.
+
 ## Reproducible Linux Comparisons
+
+The [November 29 candidate report](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-29-candidate-improvements.md) keeps the frozen starting candidate separate from later resource-safety changes and final measurements. The seven-backend 2 KiB and 32 KiB matrices retain 42 trials each, including six ineligible churn comparisons in each matrix. Corrected overlay adds 18 eligible trials, with its failed initial attempt/smoke preserved. The 18-record outage study exited 1 with a timing-invalid capture and one control request error; spill did not pass its screen. Spill's median healthy p99/CPU costs remain material, the larger workload has substantial dispatch backlog, and no superiority claim follows.
 
 `bench/tag-refresh/PROTOCOL.md` defines a separate comparison of concurrent tagged L1 reads through the public cache API. It checks actual Redis metadata commands, request latency and Node CPU/RSS before and after tag-refresh coalescing. Results are in `bench/results-examples/2026-11-19-tag-refresh-coalescing.md`. The script is `pnpm bench:tag-refresh --control <baseline/dist/index.js> --candidate <candidate/dist/index.js>`. Its synthetic bursts characterize a specific metadata path; competitor performance and fleet behavior require separate comparisons.
 
@@ -40,7 +44,7 @@ pnpm bench:compare
 
 Docker must be running. The comparison runs real HTTP/Redis/filesystem operations in fresh Linux containers, with pinned images, identical CPU/container-memory/heap ceilings, seeded request traces, and individual-request timings. The origin is a disclosed synthetic HTTP service, not a database.
 
-Backends include TriCache RAM+Redis, RAM+tmpfs+Redis, and a two-tier control that reallocates the spill target to RAM; Bentocache; cache-manager with official Keyv stores; and node-redis client-side caching with a documented benchmark read-through wrapper. Dependencies live in a private benchmark workspace rather than TriCache's runtime dependencies.
+Backends include TriCache RAM+Redis, optional spill, and a two-tier control that reallocates the spill target to RAM; BentoCache; cache-manager with official Keyv stores; node-redis client-side caching; and pinned lru-cache plus Redis. The last two use disclosed benchmark-owned coordination wrappers. Dependencies live in a private benchmark workspace rather than TriCache's runtime dependencies. `--spill-storage=tmpfs|overlay` labels storage explicitly; neither proves physical SSD/NVMe performance.
 
 Freshness and singleflight probes, response checksums, actual Redis command counts, process/cgroup memory, CPU, queued/service latency, and disk-drain time are retained. Smoke runs and configurations failing the selected freshness/resource contract are not eligible speed comparisons. The suite is single-replica, with immutable payloads and no SWR, compression, encryption, or library backplanes: it does not evaluate framework/fleet behavior or production ROI.
 

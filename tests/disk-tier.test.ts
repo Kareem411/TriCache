@@ -49,6 +49,73 @@ describe('DiskTier', () => {
     expect(unpack(loaded!.data as Buffer)).toBe('hello world');
   });
 
+  it('loadAsync persists, reloads and consumes a value', async () => {
+    await disk.save('async-key', makeEntry('async hello'));
+    const loaded = await disk.loadAsync('async-key');
+    expect(loaded).not.toBeNull();
+    expect(unpack(loaded!.data as Buffer)).toBe('async hello');
+    // A disk hit is promoted back to L1, so the file must not be served twice.
+    expect(await disk.loadAsync('async-key')).toBeNull();
+    expect(disk.stats.files).toBe(0);
+  });
+
+  it('loadAsync returns null for a missing key', async () => {
+    expect(await disk.loadAsync('async-ghost')).toBeNull();
+  });
+
+  it('loadAsync returns null and removes an expired entry', async () => {
+    await disk.save('async-expired', makeEntry('gone', 1));
+    await new Promise(r => setTimeout(r, 20));
+    expect(await disk.loadAsync('async-expired')).toBeNull();
+    expect(disk.stats.files).toBe(0);
+  });
+
+  it.each([true, false])('loadAsync rejects oversized files before reading their payload (SQLite allowed: %s)', async sqlite => {
+    if (!sqlite) (disk as unknown as { _initSqlite(): void })._initSqlite = () => {};
+    await disk.save('async-oversize', makeEntry('too large'));
+    (disk as unknown as { opts: { entryMaxBytes: number } }).opts.entryMaxBytes = 1;
+    const readSpy = vi.spyOn(fs.promises, 'readFile');
+    const readSyncSpy = vi.spyOn(fs, 'readFileSync');
+    try {
+      expect(await disk.loadAsync('async-oversize')).toBeNull();
+      expect(readSpy).not.toHaveBeenCalled();
+      expect(readSyncSpy).not.toHaveBeenCalled();
+      expect(disk.stats.files).toBe(0);
+      expect(disk.stats.sizeKB).toBe(0);
+      expect(await disk.loadAsync('async-oversize')).toBeNull();
+    } finally {
+      readSpy.mockRestore();
+      readSyncSpy.mockRestore();
+    }
+  });
+
+  it('loadAsync does not delete a newer spill when the indexed file vanishes', async () => {
+    await disk.save('async-race', makeEntry('old'));
+    if (disk.indexMode !== 'sqlite') return;
+    const hash = (disk as unknown as { keyToHash(key: string): string }).keyToHash('async-race');
+    const stalePath = (disk as unknown as {
+      _stmtSelect: { get(hash: string): { file_path: string } | undefined };
+    })._stmtSelect.get(hash)!.file_path;
+
+    const originalReadFile = fs.promises.readFile.bind(fs.promises);
+    const readSpy = vi.spyOn(fs.promises, 'readFile').mockImplementation((async (...args: unknown[]) => {
+      if (args[0] === stalePath) {
+        // Replace the entry after loadAsync has selected the stale row.
+        await disk.save('async-race', makeEntry('new'));
+      }
+      return (originalReadFile as (...a: unknown[]) => Promise<Buffer>)(...args);
+    }) as typeof fs.promises.readFile);
+    try {
+      expect(await disk.loadAsync('async-race')).toBeNull();
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    const loaded = await disk.loadAsync('async-race');
+    expect(loaded).not.toBeNull();
+    expect(unpack(loaded!.data as Buffer)).toBe('new');
+  });
+
   it('returns null for an expired entry', async () => {
     const entry = makeEntry('expired', 1); // 1 ms TTL
     await disk.save('exp-key', entry);

@@ -137,7 +137,7 @@ export async function runComparison(args: string[]): Promise<string> {
               config.redisImage, 'redis-server', '--save', '', '--appendonly', 'no', '--maxmemory', String(Math.floor(config.redisMemoryBytes * 0.7)), '--maxmemory-policy', 'allkeys-lru']);
             app = await startContainer(['--name', `${name}-app-${index}`, '--network', network,
               '--memory', String(config.appMemoryBytes), '--memory-swap', String(config.appMemoryBytes), '--cpus', '1',
-              '--tmpfs', `/cache:rw,size=${Math.max(2 * config.diskBytes, MiB)},mode=1777`, '--publish', '127.0.0.1::3000',
+              ...(config.spillStorage === 'tmpfs' ? ['--tmpfs', `/cache:rw,size=${Math.max(2 * config.diskBytes, MiB)},mode=1777`] : []), '--publish', '127.0.0.1::3000',
               '--env', `BENCH_TOKEN=${token}`, '--env', `BENCH_PROVIDER=${provider}`, '--env', `BENCH_NAMESPACE=${trialNamespace(profile, repetition, trace.hash)}`,
               '--env', `BENCH_CONFIG=${JSON.stringify(config)}`, '--env', 'UV_THREADPOOL_SIZE=4', image,
               '--expose-gc', `--max-old-space-size=${config.heapMb}`, 'app.ts']);
@@ -196,7 +196,8 @@ export async function runComparison(args: string[]): Promise<string> {
       limitations: ['synthetic HTTP origin, not a database', 'single replica; no library backplanes/SWR/compression/encryption',
         'cache entry/byte targets are not identical heap footprints; Docker quotas and measured cgroups are authoritative',
         'scheduled-arrival latency includes client dispatch backlog; service latency and load-generator CPU are separate',
-        'Redis INFO instrumentation is excluded from command totals but included in wire bytes', 'smoke runs are not performance evidence'],
+              'Redis INFO instrumentation is excluded from command totals but included in wire bytes', 'smoke runs are not performance evidence'],
+      storageScope: config.spillStorage === 'tmpfs' ? 'tmpfs; charged to container memory' : 'container overlay; backing physical device unverified, not an SSD/NVMe claim',
       cleanupFailures, trials, comparisons: comparisons(trials) };
     writeFileSync(path.join(output, 'report.json'), JSON.stringify(metadata, null, 2), { flag: 'wx' });
     writeFileSync(path.join(output, 'report.md'), markdownReport(trials, runId), { flag: 'wx' });
@@ -211,7 +212,7 @@ export async function runComparison(args: string[]): Promise<string> {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv.includes('--help')) console.log('pnpm bench:compare [--quick] [--cpu-profile (diagnostic only)] [--providers tricache-2tier,tricache-3tier,tricache-2tier-expanded,bentocache,cache-manager,node-redis-csc] [--profiles hot,pressure,scan,churn,cold,shift] [--repetitions 3] [--requests 5000] [--rate 1000] [--concurrency 16] [--output bench/results]\nRun pnpm build first. Requires Docker. All services are benchmark-owned and loopback/private-network only.');
+  if (process.argv.includes('--help')) console.log('pnpm bench:compare [--quick] [--cpu-profile (diagnostic only)] [--providers tricache-2tier,tricache-3tier,tricache-2tier-expanded,bentocache,cache-manager,node-redis-csc,lru-redis] [--profiles hot,pressure,scan,churn,cold,shift] [--repetitions 3] [--requests 5000] [--rate 1000] [--concurrency 16] [--spill-storage tmpfs|overlay] [--output bench/results]\nRun pnpm build first. Requires Docker. All services are benchmark-owned and loopback/private-network only.');
   else {
     try { console.log(`Comparison artifacts: ${await runComparison(process.argv.slice(2))}`); }
     catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }

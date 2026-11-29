@@ -258,7 +258,11 @@ export class TierLatencyWatchdog {
     this.canaryInFlight = false;
 
     if (success && elapsedMs < this.minDiskBypassMs) {
-      // Canary succeeded and was fast: Recover cleanly
+      // Retire old disk samples so a later Redis observation cannot retrip us.
+      this.diskRing.fill(0);
+      this.diskIdx = 0;
+      this.diskCount = 0;
+      this.cachedDiskP95 = 0;
       this.stage = 0;
       this.bypassedUntilMonotonic = 0;
       this.recordDisk(elapsedMs);

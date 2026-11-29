@@ -145,13 +145,13 @@ describe('Universal Edge Portability: Edge Remote Storage Adapters', () => {
       expect(res).toEqual(['hit1', null, 'hit3']);
     });
 
-    it('clears keys matching a prefix via KEYS and DEL', async () => {
+    it('clears keys matching a literal prefix via bounded SCAN and DEL', async () => {
       const executed: unknown[][] = [];
       const mockFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(init?.body as string);
         executed.push(body);
-        if (body[0] === 'KEYS') {
-          return { ok: true, json: async () => ({ result: ['tenant:1', 'tenant:2'] }) } as Response;
+        if (body[0] === 'SCAN') {
+          return { ok: true, json: async () => ({ result: ['0', ['tenant:1', 'tenant:2']] }) } as Response;
         }
         return { ok: true, json: async () => ({ result: 2 }) } as Response;
       }) as unknown as typeof globalThis.fetch;
@@ -163,7 +163,7 @@ describe('Universal Edge Portability: Edge Remote Storage Adapters', () => {
       });
 
       await upstash.clear('tenant:');
-      expect(executed[0]).toEqual(['KEYS', 'tenant:*']);
+      expect(executed[0]).toEqual(['SCAN', '0', 'MATCH', 'tenant:*', 'COUNT', 256]);
       expect(executed[1]).toEqual(['DEL', 'tenant:1', 'tenant:2']);
     });
   });

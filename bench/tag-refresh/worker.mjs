@@ -22,7 +22,9 @@ const cache = new CacheService({ namespace, ...connection, disableRedis: false, 
   logger: { debug() {}, info() {}, warn() {}, error() {} } });
 let originCalls = 0;
 try {
-  for (const tag of tags) await driver.set(`${namespace}:tag_ver:${tag}`, '1');
+  // Historical controls use untyped keys; current builds expose the typed domain helper.
+  for (const tag of tags) await driver.set(typeof cache.tagVersionKey === 'function'
+    ? cache.tagVersionKey(tag) : `${namespace}:tag_ver:${tag}`, '1');
   for (const [i, key] of keys.entries()) await cache.set(key, { id: i, version: 1, payload: 'x'.repeat(128) }, 300, undefined,
     { tags: [mode === 'distinct-refresh' ? tags[i] : tags[0]] });
   const burst = async latencies => {

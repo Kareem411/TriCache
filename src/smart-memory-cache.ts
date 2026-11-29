@@ -293,6 +293,7 @@ export class SmartMemoryCache {
   // ── Observability counters ──────────────────────────────────────────────────────
   private bloomChecks           = 0;
   private bloomFalsePos         = 0;
+  private bloomAbsentChecks     = 0;
   private compressions          = 0;  private categoryHits          = new Map<string, number>();
   /** Counts every _delete() call — used to trigger bloom rebuild from ALL deletion paths. */
   private _bloomDirtyCount      = 0;
@@ -548,9 +549,9 @@ export class SmartMemoryCache {
 
   get(key: string): CacheHit | null {
     this.bloomChecks++;
-    if (!this.bloom.mightContain(key)) return null;
+    if (!this.bloom.mightContain(key)) { this.bloomAbsentChecks++; return null; }
     const entry = this.cache.get(key);
-    if (!entry) { this.bloomFalsePos++; return null; }
+    if (!entry) { this.bloomFalsePos++; this.bloomAbsentChecks++; return null; }
     const now = Date.now();
     if (entry.expiresAt < now) { this._delete(key, 'ttl'); return null; }
     this.recordAccess(key, entry, now);
@@ -601,7 +602,28 @@ export class SmartMemoryCache {
   ): boolean {
     // Single serialization pass — always msgpackr. Eliminates the prior JSON.stringify
     // "size probe" that was discarded for large payloads (the double-pass).
-    const packed = this.codec.encode(data);
+    return this.setPacked(key, this.codec.encode(data), data, ttlMs, priority, staleAt, delta, tagVersions, setAt, tags, dependsOn, revision);
+  }
+
+  /**
+   * Store a value when its codec representation is already available.
+   * CacheService uses this to share one MessagePack encoding between L1 and
+   * Redis/disk writes on an origin fill. The buffer is treated as immutable.
+   */
+  setPacked(
+    key: string,
+    packed: Buffer,
+    data: unknown,
+    ttlMs: number,
+    priority: CachePriority = 2 /* NORMAL */,
+    staleAt?: number,
+    delta?: number,
+    tagVersions?: Record<string, number>,
+    setAt?: number,
+    tags?: string[],
+    dependsOn?: string[],
+    revision: string = randomUUID(),
+  ): boolean {
     return this.storePacked(key, packed, data, ttlMs, priority, staleAt, delta, tagVersions, setAt, tags, dependsOn, revision);
   }
 
@@ -880,7 +902,7 @@ export class SmartMemoryCache {
   }
 
   /**
-   * Evict all non-CRITICAL L1 entries that were written before `cutoffMs`.
+   * Evict all L1 entries that were written before `cutoffMs`, at every priority.
    *
    * Called by the backplane staleness fence when the Pub/Sub subscriber
    * reconnects after a disconnect gap that exceeded `backplaneMaxStalenessMs`.
@@ -900,8 +922,6 @@ export class SmartMemoryCache {
     let evicted = 0;
     for (const [key, entry] of this.cache) {
       // Never evict live CRITICAL entries — auth tokens, active sessions, etc.
-      if (entry.priority === 4 /* CRITICAL */ && entry.expiresAt > Date.now()) continue;
-
       // Prefer the explicit setAt timestamp; fall back to approximation for older entries.
       const setAt = entry.setAt ?? (entry.ttlMs != null ? entry.expiresAt - entry.ttlMs : 0);
 
@@ -1073,6 +1093,7 @@ export class SmartMemoryCache {
       bloom: {
         checks:         this.bloomChecks,
         falsePositives: this.bloomFalsePos,
+        absentChecks:   this.bloomAbsentChecks,
       },
       compression: {
         compressed:   this.compressions,

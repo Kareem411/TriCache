@@ -96,6 +96,15 @@ app.get(
 
 In edge environments where TCP sockets are unavailable, TriCache connects to distributed key-value tiers via HTTP REST or native bindings:
 
+Remote invalidation guarantees depend on adapter capabilities. Custom adapters receive complete typed storage keys for tag-version operations and must use those keys unchanged; batch results must use the exact supplied keys. Keep Node and Edge namespaces separate because their value envelopes differ.
+
+| Adapter | Remote tag discovery | Tag-counter boundary |
+| --- | --- | --- |
+| Upstash Redis | Bounded `SCAN` pages | Redis `INCR` supplies atomic increments. |
+| Cloudflare Workers KV | Paginated namespace `list` | Eventually consistent read/modify/write; concurrent increments and visibility are not an atomic invalidation protocol. |
+| Cloudflare Durable Objects storage | Paginated storage `list` | Requires the Durable Object's serialized storage execution contract; a compatible mock binding alone does not establish it. |
+| Custom `IEdgeRemoteStorage` | Implement `scanKeys(prefix)` for remote wildcard/cascade discovery | Supply and validate the consistency required by your application. |
+
 ### Upstash Redis (HTTPS REST)
 ```typescript
 import { EdgeCacheService, UpstashRedisAdapter } from 'tricache/edge';
@@ -169,7 +178,11 @@ const configs = await cache.mget<TenantConfig>(
 
 ## 6. Wildcard & Cascading Tag Invalidation in Edge Isolates
 
-`EdgeCacheService` supports wildcard matching (`*`, `?`) and parent-child cascading for tags known to this isolate. Concrete version changes use remote storage when available. Wildcards cannot discover every tag on other isolates, and eventually consistent KV storage does not provide immediate fleet-wide invalidation; use explicit tags and an atomic counter backend when stronger coordination is needed.
+`EdgeCacheService` supports wildcard matching (`*`, `?`) and parent-child cascading. It combines locally known tags with remote discovery when supported, then applies concrete version changes through remote storage when available.
+
+Remote wildcard and cascade invalidation also enumerate namespace-scoped tag-registry markers through the adapter's `scanKeys(prefix)`. This lets a cold isolate discover tags registered by other isolates. A remote adapter without `scanKeys`, or a built-in binding without the required listing operation, rejects discovery rather than silently reporting success.
+
+Listing is not an atomic snapshot: concurrent writes, failed registry writes, and eventual consistency can leave tags undiscovered. Registry markers currently persist without garbage collection, so high-cardinality tag histories increase storage and scan work. Concrete tag-version update failures retain local invalidation behavior and do not prove remote delivery; even an atomic counter backend does not make wildcard invalidation immediate or transactional across the fleet.
 
 ```typescript
 // Tag items during set
@@ -183,3 +196,8 @@ await cache.invalidateTag('org:123:*');
 await cache.invalidateTag('org:123', { cascade: true });
 ```
 
+## 7. Namespace-scoped clear
+
+`await cache.clear()` clears this isolate and asks the remote adapter to delete only this namespace's data prefix, then advances the namespace invalidation generation. Tag metadata and other namespaces remain outside that data clear. Visibility still follows the remote adapter's consistency and error behavior; this is not a fleet acknowledgment or an atomic barrier against concurrent writes.
+
+Upstash prefix clears use bounded `SCAN` pages and `DEL` batches instead of `KEYS`. Calling `UpstashRedisAdapter.clear()` directly without a prefix throws by default. Only an explicit `dangerouslyFlushDatabase: true` adapter option permits that unscoped call to run `FLUSHDB`, which deletes the entire selected Redis database. `EdgeCacheService.clear()` supplies its data prefix and does not need that option.

@@ -159,7 +159,7 @@ export class OrderService {
 
 `TriCacheModule` exports the standard `'CACHE_MANAGER'` token bound to `TriCacheStore`. Its direct facade methods (`get` / `set` / `del` / `reset`, plus batches, `keys`, and `ttl`) use **milliseconds** for TTL inputs; `ttl()` returns remaining milliseconds.
 
-TTL translation is identical for `set()`, `mset()`, and `wrap()`: an omitted TTL uses the engine default (300 s), `0` means indefinite, and positive values convert to seconds (sub-second values round up). Negative or non-finite TTLs throw instead of creating an entry that can never be read. Note that the core `cache.get(key, fetchFn, ttlSeconds)` treats `0` as an immediately-expiring entry, so use the facade's `0` only through these methods.
+TTL translation is identical for `set()`, `mset()`, and `wrap()`: an omitted TTL uses the engine default (300 s), `0` means indefinite, and positive values convert to seconds (sub-second values round up). Negative or non-finite TTLs throw instead of creating an entry that can never be read. Core scalar `cache.get(key, fetchFn, ttlSeconds)` now also treats explicit `0` as indefinite; use a positive TTL when you need expiry.
 
 Nest 12's `@nestjs/cache-manager` 12 uses cache-manager 7 with Keyv 5. To use Nest's `CacheModule`, wrap a `TriCacheKeyvAdapter` in Keyv and pass that instance to `CacheModule.register()` or `.registerAsync()`:
 

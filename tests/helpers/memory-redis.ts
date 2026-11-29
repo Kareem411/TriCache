@@ -125,6 +125,29 @@ export class MemoryRedis extends EventEmitter implements IRedisDriver {
   async eval(script: string, _numkeys: number, ...args: (string | number)[]): Promise<unknown> {
     this.commands.push('eval');
     const key = String(args[0]);
+    if (script.includes('tricache: atomic typed timed read')) {
+      this.purge(key);
+      const ttl = this.state.expires.has(key) ? this.state.expires.get(key)! - Date.now() : this.exists(key) ? -1 : -2;
+      if (this.state.strings.has(key)) return ['string', this.state.strings.get(key), ttl];
+      if (this.state.hashes.has(key)) return ['hash', Object.entries(this.state.hashes.get(key)!).flat(), ttl];
+      return ['none', false, -2];
+    }
+    if (script.includes('tricache: atomic timed string read')) {
+      this.purge(key);
+      const ttl = this.state.expires.has(key) ? this.state.expires.get(key)! - Date.now() : this.exists(key) ? -1 : -2;
+      if (this.state.hashes.has(key)) throw new Error('WRONGTYPE');
+      return [this.state.strings.get(key) ?? null, ttl];
+    }
+    if (script.includes('tricache: atomic timed read')) {
+      this.purge(key);
+      const ttl = this.state.expires.has(key) ? this.state.expires.get(key)! - Date.now() : this.exists(key) ? -1 : -2;
+      if (args[1] === 'HGETALL') {
+        if (this.state.strings.has(key)) throw new Error('WRONGTYPE');
+        return [Object.entries(this.state.hashes.get(key) ?? {}).flat(), ttl];
+      }
+      if (this.state.hashes.has(key)) throw new Error('WRONGTYPE');
+      return [this.state.strings.get(key) ?? null, ttl];
+    }
     if (script.includes("redis.call('INCR',")) {
       this.purge(key);
       if (this.state.hashes.has(key) || this.state.sets.has(key)) throw new Error('WRONGTYPE');

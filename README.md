@@ -4,131 +4,94 @@
 [![Docs](https://img.shields.io/badge/docs-VitePress-blue.svg)](https://kareem411.github.io/TriCache/)
 [![npm version](https://img.shields.io/npm/v/tricache.svg)](https://www.npmjs.com/package/tricache)
 [![npm downloads](https://img.shields.io/npm/dm/tricache.svg)](https://www.npmjs.com/package/tricache)
-[![Tests](https://img.shields.io/badge/tests-1296%20passing-brightgreen)](tests)
-[![Code Quality](https://img.shields.io/badge/oxlint-0%20warnings-brightgreen)](src)
+[![Tests](https://img.shields.io/badge/tests-1424%20passing-brightgreen)](https://github.com/Kareem411/TriCache/tree/main/tests)
+[![Code Quality](https://img.shields.io/badge/oxlint-0%20warnings-brightgreen)](https://github.com/Kareem411/TriCache/tree/main/src)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Node.js ≥ 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
 
-> 🌐 **Documentation Site**: **[https://kareem411.github.io/TriCache/](https://kareem411.github.io/TriCache/)**  
-> 📦 **npm Package**: **[`npm install tricache`](https://www.npmjs.com/package/tricache)**
+**Node.js caching with bounded local memory and Redis/Valkey sharing.** TriCache adds tags, stale-while-revalidate, per-process request coalescing, observability, and framework adapters. Local disk spill is optional—start with RAM + Redis and measure before adding another tier.
 
-**TriCache** is a Node.js cache library for teams that need bounded process-local memory, Redis/Valkey sharing, and explicit cache behavior during backend outages and shutdown. It combines optional local spill, per-process singleflight, configurable stale-while-revalidate, invalidation, observability, and framework adapters. The strongest case is operational: a controlled Linux probe verified that a retained spill entry can serve during a Redis outage without an origin read, and same-key misses coalesce within one process. This is not a performance or durability guarantee. Spill adds local CPU and memory costs; start with two tiers and [evaluate the tradeoffs against your workload](docs/when-to-choose.md).
+**Quick links:** [Docs](https://kareem411.github.io/TriCache/) · [API reference](https://kareem411.github.io/TriCache/api-reference) · [When to choose](https://kareem411.github.io/TriCache/when-to-choose) · [Benchmarks](https://kareem411.github.io/TriCache/benchmarks)
 
 ---
 
-## Quickstart
+## Quick start
 
 ```bash
-npm install tricache # or pnpm add tricache
+npm install tricache
 ```
 
-**Upgrade from 1.0.3 and earlier (or the unreleased v2 format):** the v3 keyspace separates user data from tag metadata and locks, and changes Node and Edge storage keys, invalidation channels/streams, and default disk/snapshot paths, including the default namespace. Earlier entries and snapshots are not read as a fallback. Plan for a cold cache and coordinate all writers, or isolate storage for the new deployment. Use separate Node and Edge namespaces because their value formats differ. See [namespace keyspace upgrades](docs/clustering-high-availability.md#namespace-keyspace-upgrades).
+This example uses Redis and explicitly disables disk spill. Set `REDIS_HOST` to your Redis/Valkey endpoint before running it.
 
 ```typescript
 import { CacheService } from 'tricache';
 
-// 1. Start with RAM + Redis; evaluate local spill separately
-const cache = CacheService.preset('nextjs', {
-  redisHost: process.env.REDIS_HOST,
+const cache = CacheService.create({
+  namespace: 'catalog',
+  redisHost: process.env.REDIS_HOST ?? '127.0.0.1',
   disableDisk: true,
 });
 await cache.ready();
 
-// 2. Get-or-fetch with thundering-herd coalescing & 60s background SWR
-const user = await cache.get(
-  `user:${userId}`,
-  () => db.users.findById(userId),
-  300,        // 5-minute TTL
-  { swr: 60, tags: ['users'] } // Serve stale for 60s while refreshing in the background
-);
+// TTLs are seconds. Same-key concurrent misses coalesce within this process.
+const product = await cache.get('product:42', () => loadProduct(42), 300, {
+  swr: 30,
+  tags: ['catalog'],
+});
 
-// 3. Bump a concrete tag generation and publish invalidation to peers
-await cache.invalidateTag('users');
+await cache.invalidateTag('catalog');
 ```
 
-To opt into local spill for an evaluation, set `disableDisk: false` and configure a writable `diskCacheDir` and a suitable `diskMaxBytes` budget. The [multi-replica outage study](bench/results-examples/2026-11-18-multi-replica-outage.md) did not pass its performance screen: expanded RAM matched or beat spill's outage-origin peaks with lower healthy-period CPU in the tested workloads.
+**Keyspace upgrade note:** `1.0.3` uses a versioned, typed keyspace. Earlier entries and snapshots are not read as a fallback. Coordinate all writers during migration or isolate the new deployment; use separate namespaces for Node and Edge. See the [upgrade guide](https://kareem411.github.io/TriCache/clustering-high-availability#namespace-keyspace-upgrades).
 
 ---
 
-## Architecture
+## What you get
 
-The diagram shows an example using W-TinyLFU, as selected by the built-in presets. Raw `CacheService.create()` defaults to the adaptive policy unless `l1AdmissionPolicy` is configured. Single reads try disk before Redis; Node batch reads try Redis before disk.
+| Capability | Summary |
+| --- | --- |
+| **Bounded L1 cache** | Process-local memory with adaptive or W-TinyLFU admission and configurable limits. |
+| **Redis / Valkey L2** | Shared values, remaining-TTL promotion where supported, and Pub/Sub or Redis Streams invalidation. |
+| **Freshness & invalidation** | TTL, stale-while-revalidate, tags, dependency invalidation, and mutation fences. |
+| **Origin protection** | Per-process same-key singleflight and configurable work limits. This is not fleet-wide coalescing. |
+| **Optional local spill** | Disk/tmpfs tier for workloads that benefit from it; ephemeral cache only, not durable storage. |
+| **Integrations** | Next.js, NestJS, Prisma, Drizzle, Express, Fastify, Hono, and a separate Edge package entry. |
 
-```
-                           [Incoming Read Request]
-                                      │
-                                      ▼
-             ┌──────────────────────────────────────────────────┐
-             │       L1: Smart Memory (W-TinyLFU + CMS)         │  Bounded RAM
-             │   Window LRU (1%) + Segmented Main SLRU (99%)    │  Packed values
-             └────────────────────────┬─────────────────────────┘
-                                      │ Miss / Eviction Spill
-                                      ▼
-             ┌──────────────────────────────────────────────────┐
-             │    L1.5: Off-Heap /dev/shm & NVMe Spill Tier     │  Bounded I/O
-             │   tmpfs counts toward container memory usage   │  Writable mount needed
-             └────────────────────────┬─────────────────────────┘
-                                      │ Miss
-                                      ▼
-             ┌──────────────────────────────────────────────────┐
-             │       L2: Redis / Valkey Distributed Tier        │  Network-dependent
-             │   Optional AES-GCM + expiry/tag metadata        │  Pipelined commands
-             └────────────────────────┬─────────────────────────┘
-                                      │ Complete Cache Miss
-                                      ▼
-             ┌──────────────────────────────────────────────────┐
-             │   Upstream Database / API (Singleflight)         │  Per process/key
-             │   Inflight Promise Map coalesces concurrent work│  Not a fleet-wide lock
-             └──────────────────────────────────────────────────┘
-```
-
-* **L1 admission**: Choose W-TinyLFU or the built-in adaptive policy. W-TinyLFU is an established algorithm; effects depend on workload. [[Internals $\rightarrow$](https://kareem411.github.io/TriCache/architecture-internals)]
-* **Compression**: Configurable compression with Zstandard and fallback support. Size reduction and CPU cost depend on the payload; presets may override compression.
-* **Optional local spill**: On eligible Linux hosts, the default directory resolver may select `/dev/shm`; tmpfs uses cgroup memory and requires a writable mount. Local reads, encoding, and buffers consume CPU/memory. [[SRE Guide $\rightarrow$](https://kareem411.github.io/TriCache/kubernetes-production-guide)]
-* **Disk latency watchdog**: Can probabilistically divert disk reads to Redis when measured disk latency is sufficiently higher. This adds Redis traffic and depends on Redis health and adequate samples.
-* **Ephemeral Quotas & K8s Eviction Defense**: Chunked watermark pruning (80% $\rightarrow$ 60% in 500-entry batches) and proactive $<10\%$ space spill pauses.
-* **Wildcard & Hierarchical Tag Invalidation**: Concrete generation updates avoid scanning every cached value; wildcard and hierarchy resolution scan matching tag metadata.
-* **Differential Multi-Tier Waterfall Batching**: Node `cache.mget` resolves L1 $\rightarrow$ L2 $\rightarrow$ Disk and passes only unresolved keys to the caller's batch fetch function. The caller determines how many origin queries run.
-* **Zero-SDK Cloud Hydration (SigV4)**: Restores eligible snapshots from S3/R2 via Web Crypto signing. Startup time depends on snapshot size, object storage, and decoding. [[Cloud Guide $\rightarrow$](https://kareem411.github.io/TriCache/cold-start-cloud-hydration)]
+For a local-only cache, set both `disableRedis: true` and `disableDisk: true`. To evaluate spill, set `disableDisk: false`, select a writable `diskCacheDir`, and set a suitable `diskMaxBytes` budget.
 
 ---
 
-## 🏆 Feature Overview
+## How it works
 
-| Feature | Behavior |
-|:---|:---|
-| **Storage hierarchy** | RAM → optional local disk/tmpfs spill → Redis/Valkey |
-| **Singleflight** | Coalesces concurrent work per process and key |
-| **Tag invalidation** | Concrete generation bumps; metadata scans for patterns/cascades |
-| **Backplane** | Pub/Sub or retained-event Redis Streams replay |
-| **Compression** | Zstandard with fallback; optional Brotli, gzip, LZ4, or custom compressor |
-| **Batch reads** | Resolves cached keys and fetches only remaining misses |
-| **Resource controls** | Packed-data limits, bounded disk I/O, and cgroup pressure guards |
-| **Encryption** | Optional AES-GCM for Node and Web Crypto edge storage |
+`Request → bounded L1 RAM → [optional local spill] → Redis/Valkey → origin callback`
 
-The local spill tier is not durable storage and may be shed or unavailable under quota, filesystem, process, or container failures. When an entry has spilled from L1, a Redis outage can result in an origin fetch. Use two-tier mode or retain normal disk spills when this fallback matters.
+Raw `CacheService.create()` uses the adaptive admission policy; built-in presets select W-TinyLFU. Single-key and batch reads have different tier orders, documented in the [API guide](https://kareem411.github.io/TriCache/api-reference). Compression is configurable, and payload-dependent CPU/size tradeoffs should be measured.
 
----
+### Operational limits
 
-## 🎯 Production Presets (`CacheService.preset`)
+- **Spill is not durable storage.** It may be unavailable or shed under filesystem, quota, process, or container failure. `/dev/shm` consumes container memory. A Redis outage after a cache miss can still invoke the origin.
+- **Singleflight is process-local**, not a fleet-wide origin lock. Redis Streams replay is bounded by retention; awaiting publication is not peer acknowledgment.
+- **Encryption migration is explicit.** CacheService rejects malformed supplied keys by default and, when AES-GCM is enabled, rejects plaintext/legacy context-free reads unless `allowLegacyPlaintextRead` is opted into for migration.
+- **Spill is not a default performance recommendation.** The historical multi-replica screen found expanded RAM matched or beat spill's outage-origin peaks with lower healthy-period CPU in the tested workloads. [Read the report](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-18-multi-replica-outage.md).
 
-```typescript
-// 1. Next.js 16 App Router (React 19 RSC streams & generational tags)
-const cache = CacheService.preset('nextjs', { redisHost: 'redis.internal' });
-
-// 2. High-Throughput Microservice (Streams backplane, TTL jitter, circuit breakers)
-const cache = CacheService.preset('microservice', { redisHost: 'redis.internal' });
-
-// 3. Serverless (AWS Lambda / Cloud Run: memory-only, fast 1s timeouts, pubsub)
-const cache = CacheService.preset('serverless', { redisHost: 'redis.internal' });
-
-// 4. Strict singleton/fail-closed defaults with generational tags and OOM protection
-const cache = CacheService.preset('enterprise-hardened', { redisHost: 'redis.internal' });
-```
+For the qualitative **7/10 product-fit score**, comparison alternatives, and workload guidance, see [When to choose TriCache](https://kareem411.github.io/TriCache/when-to-choose).
 
 ---
 
-## 🗄️ Turnkey Ecosystem Integrations
+## Presets
+
+| Preset | Starting point |
+| --- | --- |
+| `nextjs` | Next.js Cache Components, generational tags, and framework-specific defaults. |
+| `microservice` | Redis Streams, TTL jitter, and circuit-breaker settings. |
+| `serverless` | Disk disabled and short Redis command timeouts. |
+| `enterprise-hardened` | Strict singleton and fail-closed lock settings. Not a compliance certification. |
+
+Presets are configuration starting points; review their behavior and override options for your deployment.
+
+---
+
+## Integrations
 
 | Integration | Import Path | Description |
 |:---|:---|:---|
@@ -145,28 +108,24 @@ const cache = CacheService.preset('enterprise-hardened', { redisHost: 'redis.int
 ### Safety and consistency
 
 - HTTP middleware bypasses credentialed requests by default and excludes private, cookie-setting, partial, and unkeyed `Vary` responses. Response refreshes run on live requests; use `cache.get()`/`wrap()` for data-level SWR.
+- Default HTTP response keys include validated `Host`/`:authority`; forwarded host headers are not trusted implicitly. Add tenant, locale, and other representation-changing inputs to your key policy.
 - Dashboard access should be authenticated and private. It defaults to `readOnly: true`; administrative writes require explicit opt-in.
 - Redis Streams provide replay only while events are retained. A detected gap flushes local state. `awaitInvalidationBackplane: true` confirms publication, not peer acknowledgments or exactly-once delivery.
-- Redis promotions preserve remaining TTL where supported. Custom drivers without atomic expiry reads use fallback TTLs; edge legacy JSON without expiry metadata is read without local promotion.
+- Redis timed reads pair the value/hash and PTTL atomically when scripts or transactions are supported. Custom drivers without either capability use a reduced fallback; edge legacy JSON without expiry metadata is read without local promotion.
 - `/dev/shm` reduces disk I/O but still consumes container memory. Encryption and cache configuration do not by themselves establish regulatory compliance.
 
 ---
 
-## 📚 Documentation & Deep Dives
+## Documentation and benchmarks
 
-* 📖 **[Documentation Portal](https://kareem411.github.io/TriCache/)** — Official VitePress guides, architecture, and API reference
-* **[When to choose TriCache](docs/when-to-choose.md)** — Fit, tested failure behavior, tradeoffs, and an evaluation plan
-* **[Pilot intake sheet](docs/pilot-intake.md)** — Proposed intake and decision record for one prospective-user pilot
-* **[Pilot trace format](docs/pilot-trace-format.md)** — Proposed privacy-safe trace schema; importer intentionally deferred
-* **[Entry-bound admission result](bench/results-examples/2026-11-19-entry-bound-admission.md)** — Public-trace calibration and conservative-update no-go
-* 🔬 **[Architecture & Implementation Details](docs/architecture-internals.md)** — L1 admission, bounded tiers, invalidation, serialization and snapshot implementation
-* ☸️ **[Kubernetes SRE & Production Guide](docs/kubernetes-production-guide.md)** — `/dev/shm`, cgroups, eviction defense, readiness probes
-* ☁️ **[Cold-Start Cloud Snapshot Hydration](docs/cold-start-cloud-hydration.md)** — S3, Cloudflare R2, readiness gates
-* 📈 **[Prometheus /metrics Scraping Recipe](docs/metrics-recipe.md)** — Express / Fastify / Next.js endpoints, scrape config, and one-command local Grafana stack
-* **[Cloud degradation contract](docs/cloud-degradation-contract.md)** — Reproducible Linux shutdown, storage-permission, and Redis recovery checks with explicit limits
-* 💰 **[Illustrative Cloud ROI Model](bench/cloud-roi-simulation.ts)** — Seeded Zipfian simulation with assumed costs and latencies (`pnpm bench:roi`), not measured savings
-* 📊 **[Full Benchmark Suite](BENCHMARKS.md)** — Throughput, serialization, concurrency analysis
-* 🧪 **[Reproducible Linux Comparisons](bench/compare/README.md)** — Two-/three-tier controls and pinned baselines, real HTTP requests, freshness checks, cgroup/CPU/Redis accounting (`pnpm bench:compare`)
+- [Documentation portal](https://kareem411.github.io/TriCache/)
+- [When to choose TriCache](https://kareem411.github.io/TriCache/when-to-choose) — fit, competitor assessment, and tradeoffs
+- [API reference](https://kareem411.github.io/TriCache/api-reference) · [Security](https://kareem411.github.io/TriCache/security) · [Kubernetes guide](https://kareem411.github.io/TriCache/kubernetes-production-guide)
+- [Production starting point](https://kareem411.github.io/TriCache/production-start) · [Provider conformance](https://kareem411.github.io/TriCache/provider-conformance) · [Independent pilot runbook](https://kareem411.github.io/TriCache/pilot-runbook)
+- [Benchmark methodology](https://kareem411.github.io/TriCache/benchmarks) · [Linux comparison harness](https://github.com/Kareem411/TriCache/tree/main/bench/compare)
+- [Current candidate validation and measurements](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-29-candidate-improvements.md) — separate fingerprints, retained failures, and no superiority claim
+- [Historical multi-replica outage results](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-18-multi-replica-outage.md) — scoped findings, not current performance guarantees
+- [Changelog](https://github.com/Kareem411/TriCache/blob/main/CHANGELOG.md)
 
 ---
 

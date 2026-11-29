@@ -22,6 +22,12 @@ export interface IEdgeRemoteStorage {
   /** Optional clear by prefix or all keys. */
   clear?(prefix?: string): Promise<void>;
 
+  /** Enumerate complete keys under a literal prefix in bounded pages. Required for remote wildcard tags. */
+  scanKeys?(prefix: string): AsyncIterable<string>;
+
+  /** Counter semantics; Workers KV is eventually consistent, not an atomic authority. */
+  readonly tagConsistency?: 'atomic' | 'eventual';
+
   /** Optional atomic or monotonic tag increment. The service supplies the complete typed storage key; adapters must use it unchanged. */
   incrementTagVersion?(tag: string): Promise<number>;
 
@@ -125,6 +131,8 @@ export interface UpstashRedisOptions {
 
   /** Optional custom fetch implementation (defaults to globalThis.fetch). */
   fetch?: typeof globalThis.fetch;
+  /** Allow an explicit unscoped clear() to execute FLUSHDB. Default: false. */
+  dangerouslyFlushDatabase?: boolean;
 }
 
 /**
@@ -151,7 +159,7 @@ export interface CloudflareDOStorage {
   put<T = unknown>(entries: Record<string, T>): Promise<void>;
   delete(key: string): Promise<boolean>;
   delete(keys: string[]): Promise<number>;
-  list?<T = unknown>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>>;
+  list?<T = unknown>(options?: { prefix?: string; limit?: number; startAfter?: string }): Promise<Map<string, T>>;
 }
 
 /**

@@ -22,6 +22,22 @@ export class WorkLimit {
     let released = false;
     return () => { if (!released) { released = true; this.active -= weight; } };
   }
+
+  /** Grow one reservation without retaining one release closure per stream chunk. */
+  reservation(): { grow(weight: number): void; release(): void } {
+    let weight = 0;
+    let released = false;
+    return {
+      grow: (extra: number) => {
+        if (released) throw new Error('Cannot grow a released reservation');
+        if (!Number.isSafeInteger(extra) || extra < 1) throw new RangeError('Work weight must be a positive safe integer');
+        if (extra > this.maximum - this.active) throw new CacheCapacityError(this.name);
+        this.active += extra;
+        weight += extra;
+      },
+      release: () => { if (!released) { released = true; this.active -= weight; } },
+    };
+  }
 }
 
 /** Count unique key/pattern edges shared by stored and pending registrations. */

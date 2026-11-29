@@ -129,4 +129,17 @@ describe('Node cross-tier value codec', () => {
     const reader = cache(new MemoryRedis(), options);
     expect(await reader.peek('item')).toEqual(value);
   });
+
+  it('reads newly encrypted disk spill with the physical cache key as authenticated context', async () => {
+    const directory = makeTestTempDir('tricache-encrypted-spill-');
+    directories.push(directory);
+    const options: CacheOptions = { disableRedis: true, disableDisk: false, diskCacheDir: directory,
+      encryptionKey: Buffer.alloc(32, 9).toString('base64'), compression: 'none' };
+    const writer = cache(new MemoryRedis(), options);
+    const value = payload();
+    await writer.set('encrypted-item', value, 60);
+    local(writer).l1.evictPercentage(1);
+    await vi.waitFor(() => expect(local(writer).disk.stats.files).toBe(1));
+    expect(await writer.peek('encrypted-item')).toEqual(value);
+  });
 });

@@ -109,7 +109,9 @@ describe('Production hardening: cache consistency', () => {
     await instance.get('item', async () => 'v', 60, { tags: ['items'] });
     await instance.touch('item', 120);
     await instance.invalidateTag('items');
-    expect(redis.commands.filter(command => /^(set|expire|del|incr|eval|publish)\b/.test(command))).toEqual([]);
+    // Auto-pipelined EVAL is the atomic read path; this assertion is about
+    // Redis mutations, not read-only Lua execution.
+    expect(redis.commands.filter(command => /^(set|expire|del|incr|publish)\b/.test(command))).toEqual([]);
   });
 
   it('preserves the remaining Redis TTL on cold promotion', async () => {

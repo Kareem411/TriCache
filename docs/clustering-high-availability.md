@@ -31,7 +31,9 @@ const cache = CacheService.create({
 
 ### Namespace keyspace upgrades
 
-The v3 **keyspace format** replaces the ambiguous raw/colon-prefixed format used through TriCache 1.0.3 and the unreleased untyped v2 format. It applies to Node and Edge, including the empty/default namespace. Logical API keys stay the same. Stored data keys use `tricache:v3:<namespace-hex>:data:<logical-key>`, where the trimmed namespace is encoded as four lowercase hex digits per UTF-16 code unit. For example, namespace `a` with key `b:item` is distinct from namespace `a:b` with key `item`. Namespace delimiters, glob characters, path separators, and lone surrogates cannot escape their segment.
+The following migration notes describe the local unreleased remediation candidate. The dated November 19 changelog section remains a historical record; these notes make no publication claim.
+
+The v3 **keyspace format** replaces the ambiguous raw/colon-prefixed format in earlier builds labeled `1.0.3`, as well as the unreleased untyped v2 format. It applies to Node and Edge, including the empty/default namespace. Logical API keys stay the same. Stored data keys use `tricache:v3:<namespace-hex>:data:<logical-key>`, where the trimmed namespace is encoded as four lowercase hex digits per UTF-16 code unit. For example, namespace `a` with key `b:item` is distinct from namespace `a:b` with key `item`. Namespace delimiters, glob characters, path separators, and lone surrogates cannot escape their segment.
 
 These tuples all produced the legacy key `a:b:item`, but now have distinct identities:
 
@@ -62,6 +64,14 @@ For rollout:
 1. Drain earlier processes and upgrade all Node/Edge writers, invalidators, and relay consumers together before resuming traffic. For a rolling deployment, use separate storage (a different Redis database/deployment and separate Edge storage bindings) for the new fleet. Legacy default-namespace keys can contain arbitrary text, including the v3 marker, so the marker alone does not make a mixed deployment safe. Old and new lock holders also cannot coordinate with each other.
 2. Budget for increased origin traffic during the cold start; repopulate from authoritative data. Do not bulk-copy or rekey ambiguous legacy entries.
 3. Keep explicit disk directories, snapshot paths, and remote snapshot objects separate per namespace and deployment. Default local paths are versioned automatically. New snapshots carry version `3` and the encoded identity of the trimmed namespace; Node also validates the data domain of every stored entry. Foreign, unbound, and earlier snapshots are rejected, so shared snapshot objects cannot warm another namespace.
+
+### Encryption and runtime-default upgrades
+
+CacheService now defaults to `strictKeyValidation: true`: a malformed supplied key throws instead of silently disabling encryption. A missing key still means encryption is not configured. With GCM enabled, reads require context-bound ciphertext by default. Use `allowLegacyPlaintextRead: true` only for a deliberate, temporary migration of values in an otherwise accepted keyspace, allow them to expire or rewrite them, then remove it. This flag does not restore old keyspaces, accept old snapshot versions, or make a mixed fleet safe. Standalone `CacheEncryption` retains its earlier compatibility default; see [security migration](./security.md#legacy-and-plaintext-read-migration).
+
+New symmetric GCM disk writes bind the complete namespaced key; CacheEncryption-backed Node snapshots bind namespace and snapshot-format context. Remote `TRICENV1` envelope encryption is a separate format. Validate old-data handling before rollout and expect cold misses for rejected records. Context binding does not prevent same-key replay or authenticate Redis's independent TTL.
+
+The compatibility defaults remain `compression: 'zstd'` and `disableDisk: false` outside detected serverless runtimes. When `disableDisk` is omitted, runtime detection may still turn disk off; explicit `false` forces it on. Zstandard and LZ4 load lazily, but selecting Zstandard still initializes that codec when needed. Runtime key rotation retains compression settings and worker count.
 
 ---
 
@@ -159,9 +169,11 @@ const cache = CacheService.create({
 - Local exact/pattern deletion and clearing fence cold Redis reads while asynchronous remote removal is pending, so an old value cannot be promoted back during that window. This is a per-process safeguard, not a peer-acknowledgment or successful-deletion guarantee during Redis failures; existing fail-open cache-error behavior remains explicit.
 - Call `await cache.ready()` before serving traffic. Readiness finishes the initial backplane attempt; inspect `cache.health()` for degraded transport state.
 - Streams replay retained events from concrete cursors, including cursors saved in snapshots. If retention has removed the cursor or events are missing, local state is conservatively flushed. Redis persistence, replication, and retention policy determine durability.
+- Reconnect/gap coherence cutoffs also evict affected `CRITICAL` entries. Eviction priority does not exempt a value from invalidation or establish freshness after missed events.
 - `awaitInvalidationBackplane: true` awaits publication and reports failures. It does not wait for every peer to apply an event, and is not exactly-once delivery. Cross-region callers should implement durable retry where required.
 - Regional relay receivers invalidate their regional L2 as well as local tiers. Regional generation counters advance monotonically even when an incoming region's counter is smaller.
 - Cold Redis reads preserve remaining TTL through atomic value/PTTL reads where supported. Custom drivers without those capabilities use bounded fallback TTLs.
+- With `autoPipeline`, supported drivers perform each value/hash-plus-PTTL observation in a single-key Lua operation; drivers without pipeline scripting use a capable transaction path. A whole batch is not a single atomic multi-key snapshot.
 
 ---
 

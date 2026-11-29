@@ -56,6 +56,7 @@ export class WasmBloomFilter {
   private readonly exports: BloomWasmExports;
   private readonly mem: Uint8Array;
   private readonly stagingTarget: Uint8Array;
+  private readonly stagingView: DataView;
   private readonly encoder = new TextEncoder();
   private readonly numBits = 100_000;
   /** Pre-computed — k and numBits are fixed constants; no need to recalculate on every probe. */
@@ -68,13 +69,27 @@ export class WasmBloomFilter {
     this.exports = instance.exports as unknown as BloomWasmExports;
     this.mem = new Uint8Array(this.exports.memory.buffer);
     this.stagingTarget = new Uint8Array(this.exports.memory.buffer, KEY_STAGING_OFFSET, MAX_KEY_BYTES);
+    this.stagingView = new DataView(this.exports.memory.buffer, KEY_STAGING_OFFSET, MAX_KEY_BYTES);
     const k = 7, p = 0.01;
     this._maxCapacity = Math.floor(-this.numBits * Math.log(1 - Math.pow(p, 1 / k)) / k);
   }
 
   private writeKey(key: string): number {
     if (key.length === 0) return 0;
-    return this.encoder.encodeInto(key, this.stagingTarget).written;
+    const encoded = this.encoder.encodeInto(key, this.stagingTarget);
+    if (encoded.read === key.length) return encoded.written;
+    // Hash the complete key when UTF-8 does not fit. 0xff cannot occur in valid
+    // UTF-8, so digests cannot alias a short key's staging representation.
+    let first = 0x811c9dc5, second = 5381;
+    for (let index = 0; index < key.length; index++) {
+      const unit = key.charCodeAt(index);
+      first = Math.imul(first ^ unit, 0x01000193) >>> 0;
+      second = (Math.imul(second, 33) ^ unit) >>> 0;
+    }
+    this.stagingTarget[0] = 0xff;
+    this.stagingView.setUint32(1, first, true);
+    this.stagingView.setUint32(5, second, true);
+    return 9;
   }
 
   add(key: string): void {

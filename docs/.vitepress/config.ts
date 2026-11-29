@@ -101,6 +101,10 @@ export default defineConfig({
         items: [
           { text: 'Introduction & Quickstart', link: '/getting-started' },
           { text: 'When to choose TriCache', link: '/when-to-choose' },
+          { text: 'Production starting point', link: '/production-start' },
+          { text: 'Improvement work', link: '/improvement-roadmap' },
+          { text: 'Provider conformance', link: '/provider-conformance' },
+          { text: 'Independent pilot runbook', link: '/pilot-runbook' },
           { text: 'Pilot intake sheet (draft)', link: '/pilot-intake' },
           { text: 'Pilot trace format (draft)', link: '/pilot-trace-format' },
           { text: 'Production Presets', link: '/getting-started#production-presets' },

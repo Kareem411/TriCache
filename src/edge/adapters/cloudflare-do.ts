@@ -10,6 +10,7 @@ interface DOEntry {
  * Enables strongly-consistent edge caching and coordination across edge isolates.
  */
 export class CloudflareDOStorageAdapter implements IEdgeRemoteStorage {
+  readonly tagConsistency = 'atomic' as const;
   private readonly storage: CloudflareDOStorage;
 
   constructor(storage: CloudflareDOStorage) {
@@ -84,14 +85,28 @@ export class CloudflareDOStorageAdapter implements IEdgeRemoteStorage {
     await this.storage.put(record);
   }
 
-  async clear(prefix?: string): Promise<void> {
-    if (!this.storage.list) return;
-
-    const map = await this.storage.list({ prefix });
-    const keysToDelete = Array.from(map.keys());
-    if (keysToDelete.length > 0) {
-      await this.storage.delete(keysToDelete);
+  async *scanKeys(prefix: string): AsyncIterable<string> {
+    if (!this.storage.list) throw new Error('Durable Object storage does not support list');
+    let startAfter: string | undefined;
+    while (true) {
+      const page = await this.storage.list({ prefix, startAfter, limit: 256 });
+      if (page.size === 0) return;
+      const keys = [...page.keys()];
+      for (const key of keys) if (key.startsWith(prefix)) yield key;
+      const next = keys[keys.length - 1];
+      if (next === startAfter) throw new Error('Durable Object list did not advance');
+      startAfter = next;
+      if (page.size < 256) return;
     }
+  }
+
+  async clear(prefix = ''): Promise<void> {
+    let keys: string[] = [];
+    for await (const key of this.scanKeys(prefix)) {
+      keys.push(key);
+      if (keys.length === 256) { await this.storage.delete(keys); keys = []; }
+    }
+    if (keys.length) await this.storage.delete(keys);
   }
 
   async incrementTagVersion(tag: string): Promise<number> {

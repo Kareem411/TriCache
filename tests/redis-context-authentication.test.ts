@@ -58,7 +58,7 @@ describe.each(['aes-256-gcm', 'aes-128-gcm'] as EncryptionMode[])('%s authentica
     const redis = new MemoryRedis();
     const legacy = new CacheEncryption(encryptionKey, logger, mode);
     await redis.setex(namespaceKey('', 'legacy'), 60, legacy.encrypt(JSON.stringify({ old: true })));
-    const instance = cache(redis, { encryptionMode: mode, encryptionKey });
+    const instance = cache(redis, { encryptionMode: mode, encryptionKey, allowLegacyPlaintextRead: true });
     expect(await instance.peek('legacy')).toEqual({ old: true });
     await instance.set('current', 'value', 60);
     const raw = await redis.get(namespaceKey('', 'current'));
@@ -70,12 +70,20 @@ describe.each(['aes-256-gcm', 'aes-128-gcm'] as EncryptionMode[])('%s authentica
     expect(() => legacy.decrypt(raw!)).toThrow('authenticated context');
   });
 
+  it('rejects legacy/plaintext cache values unless migration reads are explicitly enabled', async () => {
+    const redis = new MemoryRedis();
+    await redis.setex(namespaceKey('', 'plaintext'), 60, JSON.stringify({ secret: true }));
+    expect(await cache(redis, { encryptionMode: mode, encryptionKey }).peek('plaintext')).toBeNull();
+  });
+
   it('keeps touched encrypted hashes readable by cold replicas', async () => {
     const redis = new MemoryRedis();
     const options: CacheOptions = { encryptionMode: mode, encryptionKey, tagStrategy: 'generational' };
     const writer = cache(redis, options);
     await writer.set('touch', 'value', 60, undefined, { tags: ['catalog'] });
     expect(await writer.touch('touch', 120)).toBe(true);
+    expect(await cache(redis, options).peek('touch')).toBe('value');
+    await Promise.all([writer.touch('touch', 180), writer.touch('touch', 240)]);
     expect(await cache(redis, options).peek('touch')).toBe('value');
   });
 });

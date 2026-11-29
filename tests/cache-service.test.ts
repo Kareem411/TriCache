@@ -21,6 +21,7 @@ beforeEach(() => {
   diskDir = tempDir();
   svc = CacheService.reset({
     disableRedis: true,
+    disableDisk: false,
     l1MaxBytes:   20 * 1024 * 1024,
     l1MaxEntries: 500,
     diskCacheDir: diskDir,
@@ -64,9 +65,9 @@ describe('CacheService.get (L1 path)', () => {
 
   it('re-fetches after TTL expiry', async () => {
     const fetch = vi.fn().mockResolvedValue('fresh');
-    await svc.get('ttl-key', fetch, 0); // 0 second TTL
+    await svc.get('ttl-key', fetch, 0.001);
     await new Promise(r => setTimeout(r, 50));
-    await svc.get('ttl-key', fetch, 0);
+    await svc.get('ttl-key', fetch, 0.001);
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 

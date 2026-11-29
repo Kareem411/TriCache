@@ -1,4 +1,4 @@
-import type { CacheService } from '../index.js';
+import type { CacheService } from '../cache-service.js';
 import { INDEFINITE_TTL_SECONDS } from '../cache-service.js';
 import type { NestCacheStore } from './types.js';
 import { EventEmitter } from 'node:events';
