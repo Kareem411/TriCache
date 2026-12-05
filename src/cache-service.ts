@@ -2695,7 +2695,7 @@ export class CacheService {
   private async _readDiskEntry<T>(key: string, epoch: string): Promise<{ value: T; entry: DiskCacheEntry } | null> {
     if (this._diskDisabled || this._pendingDiskDeletes.has(key) || !this.watchdog.isDiskAllowed()) return null;
     const start = performance.now();
-    const entry = await this.disk.loadAsync(key);
+    const entry = this.disk.load(key);
     const elapsed = performance.now() - start;
     this.watchdog.recordDisk(elapsed);
     this.watchdog.onCanaryResult(true, elapsed); // A clean miss also demonstrates responsive I/O.

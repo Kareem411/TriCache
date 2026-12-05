@@ -1,0 +1,44 @@
+{
+  "branch": "1.0.3",
+  "baseCommit": "4413045776370bb008deca6d11ee2c3d569d5164",
+  "requestPath": "synchronous spill read",
+  "sha256": {
+    "src/cache-service.ts": "6a66a9f02a2bab62514b4572efb8571c0996b513f12b32024be1e0bf10ca45e1",
+    "bench/compare/runner.ts": "f625ec1792971a938f7a8a289811714e8b67abf91a183d846d9841f1c1dd7209",
+    "bench/results/disk-read-ab-20261130/campaign.json": "e9cd1615f5e90cfb68aa9a844a7cb98207f3ed23fbf1e99523a46242e28055d9",
+    "bench/results-examples/2026-11-30-disk-read-ab-protocol.md": "e43b2f8fc731d5362d062cc04aaa2398e309aaed3af056fc87fb8695a6c2d152",
+    "bench/results-examples/2026-11-30-disk-read-ab-result.md": "65b05f26d647a2cb0ad85bbb3f95d647c764bf79c6badf0f5f5f52c5dc55e73b"
+  },
+  "matchedComparison": {
+    "frozenSyncFingerprint": "c5bf8b58a01b53031fb811d8b624ca77ea4a592c2ed69c550ec8a7452d691b21",
+    "frozenAsyncFingerprint": "595e89363b02b19c4a77e25cc187d66a9c1a7e63f60ac217ec629c0d4e4091a9",
+    "eligibleTrials": 24,
+    "expectedTrials": 24,
+    "watchdogEnabledAsyncServiceP99Wins": 1,
+    "watchdogEnabledPairs": 6,
+    "decision": "reject async request path; conditional large-payload follow-up not triggered"
+  },
+  "linux": {
+    "unitTestsPassed": 1426,
+    "unitFilesPassed": 126,
+    "requiredLiveRedisTestsPassed": 72,
+    "requiredLiveRedisFilesPassed": 11,
+    "redisVersion": "7.4.12",
+    "fullValidationExitCode": 0,
+    "record": "disk-read-decision-teardown-20261130/final-linux-validation.json",
+    "recordSha256": "ad2faf725271f08a003208ac4475e3ff418c9ac2ff4fc4f1a4795b15c13e1f5a",
+    "priorAttempts": ["disk-read-decision-20261130: OOM fixture depended on real cgroup usage", "disk-read-decision-cgroup-fixture-20261130: all assertions passed; unhandled Vitest teardown error"]
+  },
+  "linuxSystemProbes": {
+    "shutdown": "passed: normal, bounded deadline and Redis unavailable; 1755ab1a-fdcb-4db5-890c-5321c8001514",
+    "storagePermissions": "passed: SQLite and file-only EACCES recovery; 92545477-2e27-4ec5-8075-29fce0d7c73b",
+    "redisRecovery": "passed: degraded reads and return to a closed circuit; c6210342-fd0b-4888-b90d-84358c12e10f"
+  },
+  "windows": {
+    "unitTestsPassed": 1426,
+    "unitFilesPassed": 126,
+    "requiredLiveRedisTestsPassed": 72,
+    "requiredLiveRedisFilesPassed": 11,
+    "checksPassed": ["typecheck:all", "lint", "lint:bench", "build", "check:package", "check:production-start", "check:spill-crash", "docs:build", "check-test-badge"]
+  }
+}
