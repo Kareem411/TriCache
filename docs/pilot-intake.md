@@ -34,6 +34,7 @@ Use a stable private alias in repository notes. Do not commit names, email addre
 Node.js runtime/version:
 Framework and deployment:
 Replica count and routing model:
+Maximum replica count, including rollout overlap:
 Current cache library / version:
 Current topology: local memory / Redis or Valkey / local disk / other:
 Redis or Valkey topology and region:
@@ -80,12 +81,17 @@ For every number, mark `measured`, `estimated`, or `unknown`, and record the obs
 
 ```text
 Maximum healthy-period p99:
+Maximum fault-period p99 / request deadline:
 Maximum healthy-period CPU increase:
 Maximum cgroup memory / tmpfs budget:
+Maximum total fleet memory:
 Maximum origin rate and acceptable outage amplification:
+Per-replica and fleet active-origin / connection budgets:
 Allowed stale-data window:
 Required invalidation/freshness contract:
+Maximum invalidation detection / safe-read recovery time:
 Redis loss behavior required:
+Maximum fallback cutover / shutdown drain / previous-image rollback time:
 Writable local filesystem available? Where and with what quota?
 Data/security restrictions:
 Operational/support restrictions:
@@ -114,6 +120,9 @@ Secondary success thresholds:
 Allowed regressions:
 Required Redis-loss/recovery result:
 Required freshness/invalidation result:
+Previous compatible application image / isolated keyspace:
+Staging rollback owner / procedure / numeric success limit:
+Independent operator / diagnosis and recovery time limits:
 Minimum observation window / repetitions:
 Stop condition:
 Who signs the result:
@@ -147,6 +156,9 @@ What improved:
 What regressed:
 What remains unknown:
 Did the primary outcome pass? Y/N
+Did every freshness, isolation and resource limit hold? Y/N
+Staging rollback result / elapsed time / evidence location:
+Independent reviewer / review date:
 Adopt / reject / more evidence:
 Reason in the team's words:
 Next owner and date:

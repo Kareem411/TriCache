@@ -2,6 +2,8 @@
 
 For fresh, resource-controlled comparisons, see [`bench/compare/README.md`](bench/compare/README.md) and run `pnpm build` followed by `pnpm bench:compare`. That suite uses real Linux HTTP/Redis/filesystem operations, individual request timings, cgroup accounting and freshness checks; its synthetic origin and single-replica limitations are explicit. The archive below remains historical and is not a replacement for those measurements.
 
+The [December 4 production follow-up](bench/results-examples/2026-12-04-production-followup.md) retains the frozen candidate, three-replica failure rehearsal and 66 eligible matched/default and separate strict-policy trials. See the [comparison tables and limitations](docs/m5-validation.md) and [machine-readable summary](bench/results-examples/2026-12-04-production-followup.json). The simpler control's wins and candidate regressions remain visible; local synthetic results do not complete independent staging/operator/pilot acceptance or establish general superiority.
+
 The [tag-refresh comparison](bench/results-examples/2026-11-19-tag-refresh-coalescing.md) measures duplicate metadata work before and after coalescing on the real cache API and Redis. It records all request, CPU and memory results, including the distinct-tag regressions.
 
 `pnpm bench:public-trace` compares four established cache policies on bounded Twitter trace windows. [Baseline results](bench/results-examples/2026-11-19-public-trace-baseline.md) · [Protocol and pinned inputs](bench/public-trace/README.md)

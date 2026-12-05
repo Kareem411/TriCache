@@ -16,18 +16,18 @@ TriCache is a Node.js cache library for teams that want bounded process-local ca
 - You require local cache data to survive host or container loss. TriCache's spill tier is ephemeral cache storage, not durable data.
 - You need fleet-wide origin request coalescing. Singleflight is per process and key, not a distributed lock.
 
-## Competitive assessment (November 29, 2026)
+## Competitive assessment (November 30, 2026)
 
-**Overall fit score: 7/10** for a Node.js team that wants a single library to combine bounded local caching, Redis/Valkey, invalidation, lifecycle controls, and framework adapters. This is a reasoned product-fit score for the local `1.0.3` candidate—not a market-share, security-certification, or performance ranking.
+**Overall fit score: 7/10** for a Node.js team that wants a single library to combine bounded local caching, Redis/Valkey, invalidation, lifecycle controls, and framework adapters. This is a reasoned product-fit score for the local `2.0.0` candidate—not a market-share, security-certification, or performance ranking.
 
 | Dimension | Score | Why |
 | --- | ---: | --- |
 | Integrated Node feature coverage | 8/10 | Broad service, invalidation, lifecycle, observability, and framework surfaces in one package. |
-| Correctness evidence | 7/10 | The current resource-safety pass has 1,424 unit tests on Windows/Linux and a 72-test live Redis run on the final source, with focused byte-limit, decoder and adapter-cleanup regressions. This does not validate every custom driver or cloud provider. |
+| Correctness evidence | 7/10 | The December 4 frozen candidate, then labeled `1.0.3`, passed 1,515 unit tests and 82 required live Redis tests on each of Windows and isolated Linux. These totals predate the `2.0.0` version/documentation edits and do not qualify the new fingerprint. Linux probes also exercised Redis recovery, shutdown with writes in flight, and a spill crash between rename and index insertion. Independent multi-replica production results and live Edge-provider checks are still missing. |
 | Demonstrated performance edge | 5/10 | The current seven-backend 2 KiB comparison establishes no general throughput or latency win. Spill has higher median p99/CPU than the two-tier controls; the simpler LRU/Redis composition is competitive. Synthetic trials show material variation. |
 | Operational simplicity | 6/10 | Built-in controls help, but the large option surface, migration/keyspace rules, and optional spill add operating complexity. |
 
-The overall score is a qualitative judgment for this use case, not an arithmetic average of the four dimensions. Runtime tests establish the reproduced contracts, not production adoption, independent security assurance, or current-build performance leadership. The November 28 audit remains a historical snapshot. The [current improvement work](./improvement-roadmap.md) records the later resource changes and their separate validation; earlier hashes must not be presented as hashes of the changed candidate.
+The overall score is a qualitative judgment for this use case. The November 30 disk-read comparison resolved one implementation choice: synchronous reads stayed on the request path because async improved service p99 in only one of six matched pairs with the watchdog enabled. That comparison was between two TriCache builds. The seven-backend results below belong to an earlier candidate. A higher production-fit rating would need a team to reproduce a benefit over its existing stack, meet its freshness and resource limits through a failure, and rehearse rollback. See the [production priorities](./improvement-roadmap.md#production-priorities).
 
 ### Which alternative is a better fit?
 
@@ -44,7 +44,7 @@ The [November 29 final-candidate 2 KiB comparison](https://github.com/Kareem411/
 
 The November 16 synthetic pressure comparison ran three repetitions under one disclosed, single-replica workload. Median p99 total latency was 18.79 ms for TriCache RAM+Redis, 19.91 ms for BentoCache, 18.06 ms for cache-manager/Keyv, and 18.12 ms for node-redis client-side caching plus its disclosed wrapper. TriCache's median Redis command count was 2,612 versus 586, 586, and 618 respectively; its measured median CPU was also higher than those alternatives in that run. Adding the spill tier raised TriCache's median p99 to 66.11 ms and CPU, while reducing Redis commands. The expanded-RAM TriCache control made zero measured Redis commands.
 
-These figures are historical and tied to the exact setup in the [full report](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-16-pressure.md). The report predates later correctness changes and is not a benchmark of the final `1.0.3` worktree. Three repetitions do not establish statistical significance, production behavior, or a universal ranking. The current score therefore gives TriCache credit for integrated functionality, **not** for a proven speed advantage.
+These figures are historical and tied to the exact setup in the [full report](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-16-pressure.md). The report predates later correctness changes and is not a benchmark of the final `2.0.0` worktree. Three repetitions do not establish statistical significance, production behavior, or a universal ranking. The current score therefore gives TriCache credit for integrated functionality, **not** for a proven speed advantage.
 
 Choose TriCache when its integrated operational contract saves you integration work and you validate it against your workload. Choose a smaller cache or Redis client feature when that simpler surface already solves the problem. Do not enable spill on the assumption it improves performance; measure it against both fixed-L1 and expanded-RAM controls.
 

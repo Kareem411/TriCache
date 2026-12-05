@@ -1,0 +1,589 @@
+{
+  "schemaVersion": 1,
+  "recordedOn": "2026-12-04",
+  "branch": "1.0.3",
+  "committed": false,
+  "rating": "7/10",
+  "status": "passed local engineering and synthetic measurements; external acceptance pending",
+  "milestones": {
+    "M0": "passed frozen local gate",
+    "M1": "implemented and locally revalidated",
+    "M2": "implemented and locally revalidated",
+    "M3": {
+      "local": "passed",
+      "staging": "pending"
+    },
+    "M4": {
+      "automated": "passed",
+      "independentOperator": "pending"
+    },
+    "M5": {
+      "localScreen": "passed",
+      "milestoneAccepted": false
+    },
+    "M6": "independent pilot pending",
+    "M7": "conditional provider/device qualification not supplied"
+  },
+  "validation": {
+    "manifest": "C:\\Users\\zadka\\AppData\\Local\\Temp\\opencode\\tricache-production-followup-candidate-20261204-02\\manifest.json",
+    "manifestSha256": "284b1abb7c6cd1156d9e9daca5e9cec09d222ea51eab907b089a810280fb7b38",
+    "candidateId": "48a9a2cf-75b1-424b-8081-55fab9e33ce2",
+    "sourceFingerprint": "dcad96e795fa934d72803659b18731d2393a4130dbd3b44aef9701dd7b94dc05",
+    "unitTestsPerPlatform": 1515,
+    "liveRedisTestsPerPlatform": 82,
+    "compiledFilesPerBuild": 63,
+    "stages": {
+      "local": {
+        "startedAt": "2026-12-04T21:05:06.986Z",
+        "passed": true,
+        "finishedAt": "2026-12-04T21:08:17.208Z"
+      },
+      "linux": {
+        "startedAt": "2026-12-04T21:08:17.211Z",
+        "passed": true,
+        "finishedAt": "2026-12-04T21:12:57.750Z"
+      },
+      "containers": {
+        "startedAt": "2026-12-04T21:12:57.755Z",
+        "passed": true,
+        "finishedAt": "2026-12-04T21:15:06.358Z"
+      }
+    },
+    "containerAssertions": [
+      {
+        "label": "shutdown",
+        "passed": true
+      },
+      {
+        "label": "storage",
+        "passed": true
+      },
+      {
+        "label": "recovery",
+        "passed": true
+      },
+      {
+        "label": "production-service",
+        "passed": true
+      },
+      {
+        "label": "rollout",
+        "passed": true
+      },
+      {
+        "label": "rollout-startup-crash",
+        "passed": true
+      },
+      {
+        "label": "rollout-startup-stall",
+        "passed": true
+      },
+      {
+        "label": "rollout-reply-crash",
+        "passed": true
+      },
+      {
+        "label": "rollout-reply-stall",
+        "passed": true
+      },
+      {
+        "label": "rollout-exit-stall",
+        "passed": true
+      }
+    ],
+    "cleanupErrors": [],
+    "workingRuntimeAndTestAssetsMatch": true
+  },
+  "m3": {
+    "report": "C:\\Users\\zadka\\AppData\\Local\\Temp\\opencode\\tricache-m3-local-0fa16e35-ac89-4747-b155-e925b1226194\\attempt-07\\report.json",
+    "reportSha256": "27d7dfd496035b05486f5b9817e0b0816ff60ba97ecf72e632e461e41c52556f",
+    "runId": "78ede0a4-cc8a-4a81-8ad8-e2665c179b2d",
+    "localAcceptancePassed": true,
+    "repetitions": 3,
+    "scenariosPassed": 27,
+    "requests": 2625,
+    "trials": [
+      {
+        "repetition": 0,
+        "passed": true,
+        "requests": 875,
+        "healthyP99Ms": 74.0661,
+        "faultP99Ms": 670.1048999999985,
+        "peakFleetOriginActive": 12,
+        "peakFleetOriginAttemptsPerSecond": 64,
+        "alignedFleetMemoryBytes": 204689408,
+        "coldRecoveryMs": 5940.172000000006
+      },
+      {
+        "repetition": 1,
+        "passed": true,
+        "requests": 875,
+        "healthyP99Ms": 142.78566666667757,
+        "faultP99Ms": 653.0757000000012,
+        "peakFleetOriginActive": 12,
+        "peakFleetOriginAttemptsPerSecond": 64,
+        "alignedFleetMemoryBytes": 205049856,
+        "coldRecoveryMs": 5656.880799999999
+      },
+      {
+        "repetition": 2,
+        "passed": true,
+        "requests": 875,
+        "healthyP99Ms": 76.00393333332613,
+        "faultP99Ms": 627.0390999999945,
+        "peakFleetOriginActive": 12,
+        "peakFleetOriginAttemptsPerSecond": 64,
+        "alignedFleetMemoryBytes": 204857344,
+        "coldRecoveryMs": 5859.839100000012
+      }
+    ],
+    "cleanupErrors": []
+  },
+  "startupSupervision": {
+    "report": "C:\\Users\\zadka\\AppData\\Local\\Temp\\opencode\\tricache-m3-local-0fa16e35-ac89-4747-b155-e925b1226194\\supervision-20261204.json",
+    "reportSha256": "56218a2f14585495c5c939d2f891a11767195e787ef1102f8c2d9b056d73913e",
+    "scope": "local M3 startup supervision only",
+    "passed": true,
+    "assertions": [
+      {
+        "fault": "startup-crash",
+        "report": "C:/Users/zadka/AppData/Local/Temp/opencode/tricache-m3-local-0fa16e35-ac89-4747-b155-e925b1226194/startup-crash-02/report.json",
+        "reportSha256": "0578069c6f0ae77d2577baba1c6ced2f511b520a0e1089d5e71aea7f69146357",
+        "passed": true,
+        "observedError": "AssertionError [ERR_ASSERTION]: Replica exited before readiness\n\n'false' !== 'true'\n"
+      },
+      {
+        "fault": "startup-stall",
+        "report": "C:/Users/zadka/AppData/Local/Temp/opencode/tricache-m3-local-0fa16e35-ac89-4747-b155-e925b1226194/startup-stall-02/report.json",
+        "reportSha256": "a0f09917d2cf7ce66aca5d318658f2e9ded6fdfd700583c77a396a4a2949d702",
+        "passed": true,
+        "observedError": "Error: Timed out: replica consumer readiness"
+      }
+    ]
+  },
+  "comparison": {
+    "report": "C:\\Users\\zadka\\AppData\\Local\\Temp\\opencode\\tricache-production-comparison-20261204-01\\report.json",
+    "reportSha256": "a3bbc32269a3cc4c8f0e82be13eeb63f4687bec0f815dbc538d095fb55bf82e9",
+    "passed": true,
+    "milestoneAccepted": false,
+    "runs": 21,
+    "trials": 66,
+    "eligible": 66,
+    "measuredRequests": 39600,
+    "totals": {
+      "errors": 0,
+      "rejections": 0,
+      "timeouts": 0,
+      "transportErrors": 0,
+      "wrongValues": 0,
+      "staleVersions": 0,
+      "expiredValues": 0
+    },
+    "controller": {
+      "node": "v24.23.0",
+      "sha256": "364b367224a7596dd1e8375c77277ba646e8d6eaa37b861b14fdc197a7b2d525"
+    },
+    "provenance": {
+      "starting-default": {
+        "manifest": "C:\\Users\\zadka\\AppData\\Local\\Temp\\opencode\\tricache-production-candidate-20261201-03\\manifest.json",
+        "manifestSha256": "fc4765e7f0a731e95625fd4d7265c84c50b509ff51af218b252b81e17bf476e0",
+        "librarySourceFingerprint": "cbc9366b7b3d58042a88f20d592c288d7a04d3f1d505342552fc1d1448f87ea0",
+        "commonHarnessSourceFingerprint": "dcad96e795fa934d72803659b18731d2393a4130dbd3b44aef9701dd7b94dc05",
+        "runtimeFingerprint": "e237e6530d0b09846d01bc1ad3dd2a820c8145e2a0d0492fe121e727065a1985"
+      },
+      "changed-default": {
+        "manifest": "C:\\Users\\zadka\\AppData\\Local\\Temp\\opencode\\tricache-production-followup-candidate-20261204-02\\manifest.json",
+        "manifestSha256": "284b1abb7c6cd1156d9e9daca5e9cec09d222ea51eab907b089a810280fb7b38",
+        "librarySourceFingerprint": "dcad96e795fa934d72803659b18731d2393a4130dbd3b44aef9701dd7b94dc05",
+        "commonHarnessSourceFingerprint": "dcad96e795fa934d72803659b18731d2393a4130dbd3b44aef9701dd7b94dc05",
+        "runtimeFingerprint": "0d7234ad8a1c17077fd17ddafa05170834d563cb07e3f59d925a6c52e8ed8802"
+      }
+    },
+    "medians": [
+      {
+        "key": "2048|starting-default|hot",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 17.445699999982025,
+        "serviceP99Ms": 6.728300000017043,
+        "dispatchBacklogP99Ms": 13.333299999998417,
+        "appCpuMs": 731.893,
+        "peakAppCgroupBytes": 62324736,
+        "originAttempts": 0,
+        "redisCommands": 0,
+        "redisWireBytes": 6881,
+        "scheduledP99RangeMs": [
+          16.89310000000114,
+          67.42450000002282
+        ]
+      },
+      {
+        "key": "2048|starting-default|pressure",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 19.8553000000029,
+        "serviceP99Ms": 10.4175999999934,
+        "dispatchBacklogP99Ms": 13.722900000000664,
+        "appCpuMs": 1019.462,
+        "peakAppCgroupBytes": 64049152,
+        "originAttempts": 0,
+        "redisCommands": 558,
+        "redisWireBytes": 611047,
+        "scheduledP99RangeMs": [
+          18.743600000045262,
+          20.83059999998659
+        ]
+      },
+      {
+        "key": "2048|starting-default|churn",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 24.291999999957625,
+        "serviceP99Ms": 14.7956000000122,
+        "dispatchBacklogP99Ms": 14.581599999975879,
+        "appCpuMs": 951.948,
+        "peakAppCgroupBytes": 64573440,
+        "originAttempts": 53,
+        "redisCommands": 638,
+        "redisWireBytes": 655482,
+        "scheduledP99RangeMs": [
+          22.51469999999972,
+          46.096700000001874
+        ]
+      },
+      {
+        "key": "2048|starting-default|cold",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 30.152799999981653,
+        "serviceP99Ms": 23.448499999998603,
+        "dispatchBacklogP99Ms": 14.333400000003166,
+        "appCpuMs": 1183.493,
+        "peakAppCgroupBytes": 62484480,
+        "originAttempts": 136,
+        "redisCommands": 700,
+        "redisWireBytes": 642527,
+        "scheduledP99RangeMs": [
+          28.180999999982305,
+          62.95100000000093
+        ]
+      },
+      {
+        "key": "2048|changed-default|hot",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 17.529799999989336,
+        "serviceP99Ms": 6.090599999995902,
+        "dispatchBacklogP99Ms": 13.29330000000482,
+        "appCpuMs": 882.535,
+        "peakAppCgroupBytes": 62775296,
+        "originAttempts": 0,
+        "redisCommands": 0,
+        "redisWireBytes": 6882,
+        "scheduledP99RangeMs": [
+          16.262999999977183,
+          18.08379999999306
+        ]
+      },
+      {
+        "key": "2048|changed-default|pressure",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 18.009900000004563,
+        "serviceP99Ms": 7.299100000003818,
+        "dispatchBacklogP99Ms": 13.28870000000461,
+        "appCpuMs": 995.1800000000001,
+        "peakAppCgroupBytes": 64565248,
+        "originAttempts": 0,
+        "redisCommands": 558,
+        "redisWireBytes": 611047,
+        "scheduledP99RangeMs": [
+          16.689500000036787,
+          20.293600000004517
+        ]
+      },
+      {
+        "key": "2048|changed-default|churn",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 26.279899999994086,
+        "serviceP99Ms": 17.413300000014715,
+        "dispatchBacklogP99Ms": 14.832200000004377,
+        "appCpuMs": 1130.763,
+        "peakAppCgroupBytes": 63897600,
+        "originAttempts": 53,
+        "redisCommands": 641,
+        "redisWireBytes": 658719,
+        "scheduledP99RangeMs": [
+          20.650599999993574,
+          28.206899999990128
+        ]
+      },
+      {
+        "key": "2048|changed-default|cold",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 29.504100000020117,
+        "serviceP99Ms": 19.826600000000326,
+        "dispatchBacklogP99Ms": 14.133399999991525,
+        "appCpuMs": 1122.367,
+        "peakAppCgroupBytes": 63406080,
+        "originAttempts": 136,
+        "redisCommands": 700,
+        "redisWireBytes": 642522,
+        "scheduledP99RangeMs": [
+          28.191900000005262,
+          31.965799999976298
+        ]
+      },
+      {
+        "key": "2048|lru-redis-control|hot",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 16.84470000001602,
+        "serviceP99Ms": 5.736199999984819,
+        "dispatchBacklogP99Ms": 13.120599999965634,
+        "appCpuMs": 826.701,
+        "peakAppCgroupBytes": 60825600,
+        "originAttempts": 0,
+        "redisCommands": 0,
+        "redisWireBytes": 6426,
+        "scheduledP99RangeMs": [
+          16.651899999997113,
+          19.921000000002095
+        ]
+      },
+      {
+        "key": "2048|lru-redis-control|pressure",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 17.120300000009593,
+        "serviceP99Ms": 5.749199999991106,
+        "dispatchBacklogP99Ms": 12.995600000023842,
+        "appCpuMs": 853.096,
+        "peakAppCgroupBytes": 61362176,
+        "originAttempts": 0,
+        "redisCommands": 209,
+        "redisWireBytes": 486813,
+        "scheduledP99RangeMs": [
+          16.65669999999227,
+          18.02270000000135
+        ]
+      },
+      {
+        "key": "2048|lru-redis-control|churn",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 24.04700000002049,
+        "serviceP99Ms": 17.53179999999702,
+        "dispatchBacklogP99Ms": 14.62220000004163,
+        "appCpuMs": 1133.462,
+        "peakAppCgroupBytes": 60821504,
+        "originAttempts": 53,
+        "redisCommands": 252,
+        "redisWireBytes": 475571,
+        "scheduledP99RangeMs": [
+          23.846600000018952,
+          25.45649999997113
+        ]
+      },
+      {
+        "key": "2048|lru-redis-control|cold",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 32.69239999999991,
+        "serviceP99Ms": 24.346000000019558,
+        "dispatchBacklogP99Ms": 14.09440000000177,
+        "appCpuMs": 1234.876,
+        "peakAppCgroupBytes": 61362176,
+        "originAttempts": 136,
+        "redisCommands": 361,
+        "redisWireBytes": 534128,
+        "scheduledP99RangeMs": [
+          30.104799999971874,
+          37.555099999997765
+        ]
+      },
+      {
+        "key": "32768|starting-default|pressure",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 20.086100000073202,
+        "serviceP99Ms": 8.140300000086427,
+        "dispatchBacklogP99Ms": 14.61960000009276,
+        "appCpuMs": 1271.31,
+        "peakAppCgroupBytes": 65638400,
+        "originAttempts": 0,
+        "redisCommands": 843,
+        "redisWireBytes": 12428336,
+        "scheduledP99RangeMs": [
+          17.790400000056252,
+          20.692600000009406
+        ]
+      },
+      {
+        "key": "32768|starting-default|churn",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 24.004699999990407,
+        "serviceP99Ms": 16.73430000001099,
+        "dispatchBacklogP99Ms": 14.709000000031665,
+        "appCpuMs": 1263.723,
+        "peakAppCgroupBytes": 64749568,
+        "originAttempts": 56,
+        "redisCommands": 866,
+        "redisWireBytes": 11948867,
+        "scheduledP99RangeMs": [
+          22.707300000009127,
+          24.906000000075437
+        ]
+      },
+      {
+        "key": "32768|changed-default|pressure",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 19.543599999975413,
+        "serviceP99Ms": 8.805700000026263,
+        "dispatchBacklogP99Ms": 14.032600000035018,
+        "appCpuMs": 1188.165,
+        "peakAppCgroupBytes": 65925120,
+        "originAttempts": 0,
+        "redisCommands": 870,
+        "redisWireBytes": 12826221,
+        "scheduledP99RangeMs": [
+          17.854999999981374,
+          21.01729999994859
+        ]
+      },
+      {
+        "key": "32768|changed-default|churn",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 22.991200000047684,
+        "serviceP99Ms": 16.31369999994058,
+        "dispatchBacklogP99Ms": 12.8796999999322,
+        "appCpuMs": 1226.877,
+        "peakAppCgroupBytes": 65404928,
+        "originAttempts": 56,
+        "redisCommands": 857,
+        "redisWireBytes": 11816293,
+        "scheduledP99RangeMs": [
+          22.805300000007264,
+          23.66279999993276
+        ]
+      },
+      {
+        "key": "32768|lru-redis-control|pressure",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 17.29590000002645,
+        "serviceP99Ms": 5.508000000030734,
+        "dispatchBacklogP99Ms": 12.68480000004638,
+        "appCpuMs": 896.3570000000001,
+        "peakAppCgroupBytes": 61341696,
+        "originAttempts": 0,
+        "redisCommands": 346,
+        "redisWireBytes": 11430362,
+        "scheduledP99RangeMs": [
+          17.028199999942444,
+          17.765099999960512
+        ]
+      },
+      {
+        "key": "32768|lru-redis-control|churn",
+        "trials": 3,
+        "contract": "default-availability",
+        "scheduledP99Ms": 23.006500000017695,
+        "serviceP99Ms": 16.225800000014715,
+        "dispatchBacklogP99Ms": 13.022699999972247,
+        "appCpuMs": 977.137,
+        "peakAppCgroupBytes": 61108224,
+        "originAttempts": 56,
+        "redisCommands": 380,
+        "redisWireBytes": 10707041,
+        "scheduledP99RangeMs": [
+          20.64220000000205,
+          24.547400000039488
+        ]
+      },
+      {
+        "key": "2048|changed-strict|hot",
+        "trials": 3,
+        "contract": "strict-consumer-progress",
+        "scheduledP99Ms": 16.604799999971874,
+        "serviceP99Ms": 4.255899999989197,
+        "dispatchBacklogP99Ms": 13.11199999996461,
+        "appCpuMs": 791.088,
+        "peakAppCgroupBytes": 63344640,
+        "originAttempts": 0,
+        "redisCommands": 416,
+        "redisWireBytes": 157620,
+        "scheduledP99RangeMs": [
+          16.509100000024773,
+          16.9081999999471
+        ]
+      },
+      {
+        "key": "2048|changed-strict|pressure",
+        "trials": 3,
+        "contract": "strict-consumer-progress",
+        "scheduledP99Ms": 17.28499999991618,
+        "serviceP99Ms": 5.590900000068359,
+        "dispatchBacklogP99Ms": 13.2166000000434,
+        "appCpuMs": 958.974,
+        "peakAppCgroupBytes": 64065536,
+        "originAttempts": 0,
+        "redisCommands": 1051,
+        "redisWireBytes": 791732,
+        "scheduledP99RangeMs": [
+          17.10530000005383,
+          19.366999999969266
+        ]
+      },
+      {
+        "key": "2048|changed-strict|churn",
+        "trials": 3,
+        "contract": "strict-consumer-progress",
+        "scheduledP99Ms": 22.39289999997709,
+        "serviceP99Ms": 14.996199999935925,
+        "dispatchBacklogP99Ms": 13.43999999994412,
+        "appCpuMs": 1148.694,
+        "peakAppCgroupBytes": 65073152,
+        "originAttempts": 53,
+        "redisCommands": 1293,
+        "redisWireBytes": 909604,
+        "scheduledP99RangeMs": [
+          19.290299999993294,
+          23.307799999951385
+        ]
+      },
+      {
+        "key": "2048|changed-strict|cold",
+        "trials": 3,
+        "contract": "strict-consumer-progress",
+        "scheduledP99Ms": 29.257700000074692,
+        "serviceP99Ms": 19.630699999979697,
+        "dispatchBacklogP99Ms": 14.09519999998156,
+        "appCpuMs": 1375.998,
+        "peakAppCgroupBytes": 63492096,
+        "originAttempts": 136,
+        "redisCommands": 1227,
+        "redisWireBytes": 834169,
+        "scheduledP99RangeMs": [
+          28.425600000075065,
+          29.36559999990277
+        ]
+      }
+    ],
+    "cleanupErrors": []
+  },
+  "limitations": [
+    "Local synthetic workloads; no hosted CI, staging or independent pilot claim.",
+    "Strict read protection has a distinct consumer-progress contract; its rows are not equivalent to the simpler control.",
+    "Three repetitions do not establish significance, causal policy overhead or universal performance superiority.",
+    "CPU is application-process CPU; cgroup memory is application-container usage. Redis traffic and physical origin attempts are separately recorded.",
+    "Byte/entry targets are not identical retained heap footprints; unrelated host services remain uncontrolled.",
+    "Provider and physical-device qualification is conditional on an actual deployment using those features.",
+    "This reporting artifact was generated after the candidate freeze and is outside its source fingerprint."
+  ]
+}

@@ -20,7 +20,7 @@ pnpm bench:compression
 
 The previous competitor throughput table has been withdrawn; its numbers are not baselines for the comparison suite below. See the [historical benchmark archive](https://github.com/Kareem411/TriCache/blob/main/BENCHMARKS.md) for older local results.
 
-For a qualitative scorecard and the scope-limited interpretation of the historical competitor run, see [When to choose TriCache — competitive assessment](./when-to-choose.md#competitive-assessment-november-2026). The November 16 comparison is not a benchmark of the later `1.0.3` worktree.
+For a qualitative scorecard and the scope-limited interpretation of the historical competitor run, see [When to choose TriCache — competitive assessment](./when-to-choose.md#competitive-assessment-november-30-2026). The November 16 comparison is not a benchmark of the later `2.0.0` worktree.
 
 ## Reproducible Linux Comparisons
 

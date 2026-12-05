@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-02",
+  "scope": "local M2 origin-capacity acceptance; not deployment qualification or a performance benchmark",
+  "branch": "1.0.3",
+  "head": "4413045776370bb008deca6d11ee2c3d569d5164",
+  "unitTests": 1503,
+  "liveRedisTests": 78,
+  "checks": {
+    "windows": {
+      "passed": true,
+      "platform": "win32",
+      "unitTests": 1503,
+      "liveRedisTests": 78,
+      "sourceAndTestTypechecks": true,
+      "lint": true,
+      "build": true,
+      "packageConsumers": true,
+      "productionStartSmoke": true,
+      "docsBuild": true
+    },
+    "linux": {
+      "passed": true,
+      "platform": "linux",
+      "arch": "x64",
+      "containerLimit": {
+        "memoryBytes": 4294967296,
+        "cpus": 2
+      },
+      "unitTests": 1503,
+      "liveRedisTests": 78,
+      "typechecks": true,
+      "lint": true,
+      "benchLint": true,
+      "rehearsalRunner": true,
+      "build": true,
+      "packageConsumers": true,
+      "productionStartSmoke": true,
+      "spillCrash": true,
+      "docsBuild": true,
+      "candidateId": "8a738ce6-49bf-427e-8bfa-9f0345e33b27",
+      "sourceFingerprint": "e7157b1213ea96add7a15c367483f84542a5f78b807f5a9916dcf26f60499d50",
+      "manifestPath": "C:/Users/zadka/AppData/Local/Temp/opencode/tricache-m2-linux-20261202-02/manifest.json",
+      "stageOnly": true
+    }
+  },
+  "stressProbe": {
+    "capacity": 8,
+    "burstSize": 128,
+    "waves": 64,
+    "started": 512,
+    "rejected": 7680,
+    "physicalPeak": 8,
+    "queuedPeak": 0,
+    "activeAfterCooldown": 0,
+    "heapBytes": {
+      "windows": {
+        "start": 17924552,
+        "peak": 22820552,
+        "afterCooldown": 13308576,
+        "afterGc": 10800088
+      },
+      "linux": {
+        "start": 17543312,
+        "peak": 22742000,
+        "afterCooldown": 12497152,
+        "afterGc": 10726680
+      },
+      "informationalOnly": true
+    }
+  },
+  "limitations": [
+    "Heap snapshots are observations, not an RSS ceiling or guarantee.",
+    "No throughput/latency benchmark, three-replica deployment, hosted CI, provider/device qualification, or independent pilot was performed.",
+    "The M0 and frozen M1 evidence artifacts remain separate and unchanged."
+  ]
+}

@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "recordedOn": "2026-12-01",
+  "milestone": "M0",
+  "status": "passed-local-validation",
+  "rating": "7/10",
+  "candidate": {
+    "id": "32ea67d4-29fb-49ff-b529-ec1b851f84b1",
+    "branch": "1.0.3",
+    "baseCommit": "4413045776370bb008deca6d11ee2c3d569d5164",
+    "uncommitted": true,
+    "sourceFingerprint": "cbc9366b7b3d58042a88f20d592c288d7a04d3f1d505342552fc1d1448f87ea0",
+    "sourceFiles": 574,
+    "createdAt": "2026-12-01T17:08:17.175Z",
+    "directory": "C:/Users/zadka/AppData/Local/Temp/opencode/tricache-production-candidate-20261201-03",
+    "manifest": "C:/Users/zadka/AppData/Local/Temp/opencode/tricache-production-candidate-20261201-03/manifest.json",
+    "manifestSha256": "fc4765e7f0a731e95625fd4d7265c84c50b509ff51af218b252b81e17bf476e0",
+    "manifestContents": [
+      "source file SHA-256 hashes and sizes",
+      "host and Linux compiled package file SHA-256 hashes and sizes",
+      "toolchain and container image identities",
+      "exact commands, deadlines, exit codes, and elapsed times",
+      "individual check reports and fault outcomes",
+      "owned-resource cleanup outcomes"
+    ]
+  },
+  "command": "node scripts/validate-production-candidate.mjs --output C:/Users/zadka/AppData/Local/Temp/opencode/tricache-production-candidate-20261201-03",
+  "toolchain": {
+    "host": "Windows x64",
+    "linux": "Debian bookworm Linux amd64 container",
+    "node": "24.22.1",
+    "pnpm": "11.22.0",
+    "dockerEngine": "29.9.3"
+  },
+  "images": {
+    "validation": "sha256:f4c1214489b1bd935a201007d4f693d830b7b0ff44c0cd94ce230cfef5b25919",
+    "probe": "sha256:85050deb07c302f61e5f9550bc363bc944607453a1d08729af3f6b5b304bdb9a",
+    "redis": "sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+    "prometheus": "sha256:378f4e03703557d1c6419e6caccf922f96e6d88a530f7431d66a4c4f4b1000fe",
+    "ownedCandidateImagesRemoved": true
+  },
+  "checksPerPlatform": {
+    "windows": { "unitPassed": 1426, "liveRedisRequiredPassed": 72, "rehearsalRegressionPassed": 8, "compiledFilesHashed": 63 },
+    "linux": { "unitPassed": 1426, "liveRedisRequiredPassed": 72, "rehearsalRegressionPassed": 8, "compiledFilesHashed": 63 }
+  },
+  "passedOnBothPlatforms": [
+    "source and test type checks",
+    "source/test/script lint",
+    "benchmark lint",
+    "full unit suite and existing README test badge",
+    "required live Redis integration suite",
+    "rehearsal crash, spawn failure, timeout, reply correlation, and cleanup regressions",
+    "ESM and CommonJS package build",
+    "outside-workspace package consumers, declarations, and compiled worker round trip",
+    "production-start local smoke",
+    "SQLite spill process-crash probe",
+    "documentation build"
+  ],
+  "containerChecks": {
+    "shutdown": ["normal", "stalled-write deadline", "Redis down"],
+    "storagePermissions": ["non-root SQLite EACCES and recovery", "non-root file-only EACCES and recovery"],
+    "redisRecovery": { "passed": true, "outageRequests": 32, "outageOriginCalls": 1, "diskOriginCalls": 0, "independentReadAfterRecovery": true },
+    "rollout": {
+      "passed": true,
+      "writerVersion": 2,
+      "peerVersionBeforeRollback": 1,
+      "stalePeerObserved": true,
+      "bypassRequests": 16,
+      "bypassOriginCalls": 16,
+      "cutoverThroughBurstMs": 3564.5414039999996,
+      "coldPeerSharedVersion": 2,
+      "ownedReplicasExited": 5,
+      "replicaCleanupErrors": []
+    },
+    "prometheusRuleFixture": "passed"
+  },
+  "deliberateFaultChecks": [
+    { "fault": "startup-crash", "probeExitCode": 1, "childExitCode": 23, "observed": "Replica IPC disconnected", "elapsedIncludingDockerAndCleanupMs": 21756.63950000005, "passedSupervisionAssertion": true },
+    { "fault": "startup-stall", "probeExitCode": 1, "observed": "Replica startup timed out", "elapsedIncludingDockerAndCleanupMs": 39211.86550000007, "passedSupervisionAssertion": true },
+    { "fault": "reply-crash", "probeExitCode": 1, "childExitCode": 24, "observed": "Replica IPC disconnected", "elapsedIncludingDockerAndCleanupMs": 16427.413400000078, "passedSupervisionAssertion": true },
+    { "fault": "reply-stall", "probeExitCode": 1, "observed": "Replica reply timed out: read (1)", "elapsedIncludingDockerAndCleanupMs": 23570.83660000004, "passedSupervisionAssertion": true },
+    { "fault": "exit-stall", "probeExitCode": 1, "observed": "Replica exit timed out", "elapsedIncludingDockerAndCleanupMs": 15049.954800000065, "passedSupervisionAssertion": true }
+  ],
+  "cleanup": {
+    "errors": [],
+    "allFaultReportsRetained": true,
+    "allOwnedReplicasAwaited": true,
+    "allProbeReportsShowNoOwnedContainersOrNetworks": true,
+    "candidateContainersRemaining": 0,
+    "candidateNetworksRemaining": 0,
+    "sharedDependencyJunctionChanged": false
+  },
+  "supplementalRunnerChecks": [
+    { "check": "one-second command timeout retains partial log and terminates spawned process tree", "passed": true, "report": "C:/Users/zadka/AppData/Local/Temp/opencode/tricache-command-watchdog-ea1adb69-170f-4990-b6c1-72438b66b496/report.json" },
+    { "check": "reject in-tree snapshot target and detect modified frozen source before dependency install", "passed": true, "report": "C:/Users/zadka/AppData/Local/Temp/opencode/tricache-freeze-integrity-4a53e0a9-a674-4427-872c-28a3148f8790/integrity-test.json" }
+  ],
+  "earlierSnapshotsRetained": [
+    { "directory": "C:/Users/zadka/AppData/Local/Temp/opencode/tricache-production-candidate-20261201-01", "scope": "host checks only", "promotedAsFinalCandidate": false },
+    { "directory": "C:/Users/zadka/AppData/Local/Temp/opencode/tricache-production-candidate-20261201-02", "sourceFingerprint": "c79e44537f83544d5e1f0b018855b329b43c9c067963cd55e1e744e9d3e1f537", "scope": "all stages with an earlier fault assertion", "promotedAsFinalCandidate": false }
+  ],
+  "limitations": [
+    "Local runs only; no hosted CI pass claimed.",
+    "The normal availability rehearsal still observes a stale peer during invalidation loss; M1 is not implemented.",
+    "The file/IPC rehearsal is not the three-container HTTP service or a binary rollback.",
+    "Synthetic cutover elapsed time is diagnostic and is not a staging service-owner acceptance result.",
+    "Temporary and container storage results do not qualify a physical device.",
+    "Provider qualification, operating exercise, and independent pilot remain unrun.",
+    "This evidence record and reporting-only updates to docs/candidate-validation.md and docs/production-implementation-plan.md were written after validation and are outside the candidate source fingerprint."
+  ]
+}
