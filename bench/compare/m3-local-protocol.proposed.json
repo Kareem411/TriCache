@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "milestone": "M3",
+  "scope": "local-synthetic",
+  "protocolId": "m3-local-2026-12-02-v1",
+  "topology": {
+    "replicas": 3,
+    "maxReplicasIncludingOverlap": 3,
+    "originConcurrencyPerReplica": 4,
+    "fleetOriginConcurrency": 12,
+    "originConnectionsPerReplica": 4,
+    "fleetOriginConnections": 12
+  },
+  "resources": {
+    "app": { "memoryBytes": 268435456, "cpus": 0.5, "heapMiB": 96 },
+    "origin": { "memoryBytes": 134217728, "cpus": 0.25 },
+    "redis": { "memoryBytes": 134217728, "cpus": 0.25 },
+    "fleetMemoryBytes": 1073741824,
+    "fleetCpus": 2,
+    "sampleIntervalMs": 50
+  },
+  "workload": {
+    "repetitions": 3,
+    "healthyReadsPerSecond": 60,
+    "healthyDurationMs": 10000,
+    "distinctKeysPerReplica": 16,
+    "hotKeyCallersPerReplica": 16,
+    "payloadBytes": 2048,
+    "ttlMs": 30000,
+    "originDelayMs": 10,
+    "slowOriginDelayMs": 500,
+    "requestDeadlineMs": 2000,
+    "automaticRetries": 0
+  },
+  "limits": {
+    "healthyRequestP99Ms": 500,
+    "faultRequestP99Ms": 2500,
+    "peakFleetOriginAttemptsPerSecond": 120,
+    "originAttemptsPerExternalRead": 1,
+    "queuedOriginCallers": 0,
+    "unexpectedErrors": 0,
+    "wrongNamespaceValues": 0,
+    "forbiddenCachedResponses": 0,
+    "maxStaleMs": 1000,
+    "invalidationDeadlineMs": 500,
+    "invalidationObservationMs": 1000,
+    "safeReadRecoveryMs": 10000,
+    "fallbackCutoverMs": 5000,
+    "shutdownDrainMs": 5000,
+    "localRestartRecoveryMs": 15000
+  },
+  "readContract": {
+    "invalidationMode": "stream",
+    "rejectCachedReadsOnInvalidationLoss": true,
+    "failureRoute": "shared-limited-authoritative-origin",
+    "serveExpired": false,
+    "namespaces": ["m3-service", "m3-service:a"]
+  },
+  "scenarios": [
+    "healthy",
+    "invalidation-loss-data-healthy",
+    "redis-stop-empty-restart",
+    "slow-origin-mixed-routes",
+    "distinct-key-overload",
+    "hot-key-fan-in",
+    "sigterm-active-requests",
+    "route-cutover-cold-recovery",
+    "namespace-isolation"
+  ]
+}
