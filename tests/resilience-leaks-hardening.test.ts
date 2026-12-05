@@ -5,6 +5,7 @@ import { rmSync } from 'node:fs';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { Cluster as RedisCluster, Redis as RedisClient } from 'ioredis';
 import { CacheService } from '../src/cache-service';
+import * as cgroup from '../src/utils/cgroup';
 import { namespaceDomainKey, namespaceKey } from '../src/utils/namespace-key';
 import { EdgeCacheService } from '../src/edge/cache';
 
@@ -156,7 +157,10 @@ describe('Memory Leak, OOM, and Connection Hardening', () => {
     expect(internals.tagVersionCache.has('tag:10249')).toBe(true);
   });
 
-  it('triggers oomProtection eviction when container cgroup RSS ratio exceeds threshold', async () => {
+  it('uses cgroup usage for OOM protection and falls back to RSS when usage is unavailable', async () => {
+    const MiB = 1024 * 1024;
+    vi.spyOn(cgroup, 'readCgroupMemoryLimit').mockReturnValue(768 * MiB);
+    const usage = vi.spyOn(cgroup, 'readCgroupMemoryUsage').mockReturnValue(256 * MiB);
     const cache = track(new CacheService({
       disableDisk: true,
       disableRedis: true,
@@ -170,17 +174,20 @@ describe('Memory Leak, OOM, and Connection Hardening', () => {
       await cache.set(`item:${i}`, { payload: 'x'.repeat(64) }, 60);
     }
 
-    // Simulate a 768 MB container cgroup limit while RSS is 700 MB (~91% > 85%)
-    (cache as unknown as { _cgroupMemoryLimit: number })._cgroupMemoryLimit = 768 * 1024 * 1024;
     vi.spyOn(process, 'memoryUsage').mockReturnValue({
-      rss: 700 * 1024 * 1024,
+      rss: 700 * MiB,
       heapTotal: 256 * 1024 * 1024,
       heapUsed: 128 * 1024 * 1024,
       external: 0,
       arrayBuffers: 0,
     });
 
-    (cache as unknown as { _runOomCheck: () => void })._runOomCheck();
+    const checker = cache as unknown as { _runOomCheck: () => void };
+    checker._runOomCheck();
+    expect(cache.metrics().oom.evictions).toBe(0);
+
+    usage.mockReturnValue(null);
+    checker._runOomCheck();
 
     const m = cache.metrics();
     expect(m.oom.evictions).toBe(1);

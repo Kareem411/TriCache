@@ -136,12 +136,12 @@ describe('WorkerPool — off-main-thread crypto', () => {
     }
   });
 
-  it('CacheService does not create a pool when workerThreads is false/unset', () => {
+  it('CacheService does not create a pool when workerThreads is false/unset', async () => {
     const { svc, diskDir } = makeSvc({ encryptionKey: TEST_KEY_B64 });
     try {
       expect((svc as unknown as { _workerPool: WorkerPool | null })._workerPool).toBeNull();
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
@@ -263,46 +263,46 @@ describe('SmartMemoryCache.evictSetBefore — staleness fence primitive', () => 
 });
 
 describe('backplaneMaxStalenessMs — configuration defaults and opts wiring', () => {
-  it('defaults to 5000 ms when not specified', () => {
+  it('defaults to 5000 ms when not specified', async () => {
     const { svc, diskDir } = makeSvc({ invalidationBackplane: false });
     try {
       const opts = (svc as unknown as { opts: { backplaneMaxStalenessMs: number } }).opts;
       expect(opts.backplaneMaxStalenessMs).toBe(5_000);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
 
-  it('accepts a custom backplaneMaxStalenessMs value', () => {
+  it('accepts a custom backplaneMaxStalenessMs value', async () => {
     const { svc, diskDir } = makeSvc({ invalidationBackplane: false, backplaneMaxStalenessMs: 15_000 });
     try {
       const opts = (svc as unknown as { opts: { backplaneMaxStalenessMs: number } }).opts;
       expect(opts.backplaneMaxStalenessMs).toBe(15_000);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
 
-  it('accepts 0 to disable the fence entirely', () => {
+  it('accepts 0 to disable the fence entirely', async () => {
     const { svc, diskDir } = makeSvc({ invalidationBackplane: false, backplaneMaxStalenessMs: 0 });
     try {
       const opts = (svc as unknown as { opts: { backplaneMaxStalenessMs: number } }).opts;
       expect(opts.backplaneMaxStalenessMs).toBe(0);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
 
-  it('_subDisconnectedAt starts null', () => {
+  it('_subDisconnectedAt starts null', async () => {
     const { svc, diskDir } = makeSvc();
     try {
       const disconnectedAt = (svc as unknown as { _subDisconnectedAt: number | null })._subDisconnectedAt;
       expect(disconnectedAt).toBeNull();
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
@@ -323,24 +323,24 @@ describe('disableDisk — explicit option', () => {
     }
   });
 
-  it('disableDisk: true — metrics().disk.disabled is true', () => {
+  it('disableDisk: true — metrics().disk.disabled is true', async () => {
     const { svc, diskDir } = makeSvc({ disableDisk: true });
     try {
       const m = svc.metrics();
       expect((m.disk as unknown as { disabled: boolean }).disabled).toBe(true);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
 
-  it('disableDisk: false — metrics().disk.disabled is false', () => {
+  it('disableDisk: false — metrics().disk.disabled is false', async () => {
     const { svc, diskDir } = makeSvc({ disableDisk: false });
     try {
       const m = svc.metrics();
       expect((m.disk as unknown as { disabled: boolean }).disabled).toBe(false);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
@@ -388,7 +388,7 @@ describe('serverless auto-detection — environment variable detection', () => {
   ] as const;
 
   for (const envVar of SERVERLESS_VARS) {
-    it(`auto-disables disk when ${envVar} is set`, () => {
+    it(`auto-disables disk when ${envVar} is set`, async () => {
       const original = process.env[envVar];
       process.env[envVar] = 'test-value';
       try {
@@ -397,7 +397,7 @@ describe('serverless auto-detection — environment variable detection', () => {
           const diskDisabled = (svc as unknown as { _diskDisabled: boolean })._diskDisabled;
           expect(diskDisabled).toBe(true);
         } finally {
-          svc.destroy();
+          await svc.destroy();
           try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
         }
       } finally {
@@ -410,7 +410,7 @@ describe('serverless auto-detection — environment variable detection', () => {
     });
   }
 
-  it('disableDisk: false overrides auto-detection even when Lambda env var is set', () => {
+  it('disableDisk: false overrides auto-detection even when Lambda env var is set', async () => {
     const original = process.env['AWS_LAMBDA_FUNCTION_NAME'];
     process.env['AWS_LAMBDA_FUNCTION_NAME'] = 'my-fn';
     try {
@@ -419,7 +419,7 @@ describe('serverless auto-detection — environment variable detection', () => {
         const diskDisabled = (svc as unknown as { _diskDisabled: boolean })._diskDisabled;
         expect(diskDisabled).toBe(false);
       } finally {
-        svc.destroy();
+        await svc.destroy();
         try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
       }
     } finally {
@@ -431,7 +431,7 @@ describe('serverless auto-detection — environment variable detection', () => {
     }
   });
 
-  it('disk remains enabled in a non-serverless environment', () => {
+  it('disk remains enabled in a non-serverless environment', async () => {
     // Ensure none of the serverless vars are set
     const saved: Record<string, string | undefined> = {};
     for (const v of SERVERLESS_VARS) {
@@ -444,7 +444,7 @@ describe('serverless auto-detection — environment variable detection', () => {
         const diskDisabled = (svc as unknown as { _diskDisabled: boolean })._diskDisabled;
         expect(diskDisabled).toBe(false);
       } finally {
-        svc.destroy();
+        await svc.destroy();
         try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
       }
     } finally {
@@ -492,7 +492,7 @@ describe('serverless auto-detection — environment variable detection', () => {
 // the options are correctly stored in the internal opts object.
 
 describe('Redis Cluster options wiring', () => {
-  it('stores redisClusterNodes in opts', () => {
+  it('stores redisClusterNodes in opts', async () => {
     const { svc, diskDir } = makeSvc({
       redisClusterNodes: [
         { host: 'node-1', port: 6379 },
@@ -504,12 +504,12 @@ describe('Redis Cluster options wiring', () => {
       expect(opts.redisClusterNodes).toHaveLength(2);
       expect(opts.redisClusterNodes![0]).toEqual({ host: 'node-1', port: 6379 });
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
 
-  it('_redisDisabled is false when redisClusterNodes is set (even without redisHost)', () => {
+  it('_redisDisabled is false when redisClusterNodes is set (even without redisHost)', async () => {
     const { svc, diskDir } = makeSvc({
       disableRedis:      false,
       redisClusterNodes: [{ host: 'cluster-node', port: 6379 }],
@@ -518,12 +518,12 @@ describe('Redis Cluster options wiring', () => {
       const redisDisabled = (svc as unknown as { _redisDisabled: boolean })._redisDisabled;
       expect(redisDisabled).toBe(false);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
 
-  it('_redisDisabled is true when disableRedis: true even with cluster nodes', () => {
+  it('_redisDisabled is true when disableRedis: true even with cluster nodes', async () => {
     const { svc, diskDir } = makeSvc({
       disableRedis:      true,
       redisClusterNodes: [{ host: 'cluster-node', port: 6379 }],
@@ -532,26 +532,26 @@ describe('Redis Cluster options wiring', () => {
       const redisDisabled = (svc as unknown as { _redisDisabled: boolean })._redisDisabled;
       expect(redisDisabled).toBe(true);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
 
-  it('empty redisClusterNodes array does not activate cluster mode', () => {
+  it('empty redisClusterNodes array does not activate cluster mode', async () => {
     const { svc, diskDir } = makeSvc({ redisClusterNodes: [] });
     try {
       const redisDisabled = (svc as unknown as { _redisDisabled: boolean })._redisDisabled;
       // no host set + empty cluster nodes → still disabled
       expect(redisDisabled).toBe(true);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
 });
 
 describe('Redis Sentinel options wiring', () => {
-  it('stores redisSentinel in opts', () => {
+  it('stores redisSentinel in opts', async () => {
     const { svc, diskDir } = makeSvc({
       redisSentinel: {
         name:      'mymaster',
@@ -563,12 +563,12 @@ describe('Redis Sentinel options wiring', () => {
       expect(opts.redisSentinel?.name).toBe('mymaster');
       expect(opts.redisSentinel?.sentinels).toHaveLength(1);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
 
-  it('_redisDisabled is false when redisSentinel is set', () => {
+  it('_redisDisabled is false when redisSentinel is set', async () => {
     const { svc, diskDir } = makeSvc({
       disableRedis:  false,
       redisSentinel: {
@@ -580,12 +580,12 @@ describe('Redis Sentinel options wiring', () => {
       const redisDisabled = (svc as unknown as { _redisDisabled: boolean })._redisDisabled;
       expect(redisDisabled).toBe(false);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
 
-  it('_redisDisabled is true when disableRedis: true even with sentinel config', () => {
+  it('_redisDisabled is true when disableRedis: true even with sentinel config', async () => {
     const { svc, diskDir } = makeSvc({
       disableRedis:  true,
       redisSentinel: {
@@ -597,12 +597,12 @@ describe('Redis Sentinel options wiring', () => {
       const redisDisabled = (svc as unknown as { _redisDisabled: boolean })._redisDisabled;
       expect(redisDisabled).toBe(true);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
 
-  it('redisSentinel and redisClusterNodes cannot both activate L2 (cluster takes precedence in _redisDisabled logic)', () => {
+  it('redisSentinel and redisClusterNodes cannot both activate L2 (cluster takes precedence in _redisDisabled logic)', async () => {
     // Both set with disableRedis: false — cluster nodes are checked first in the || chain
     const { svc, diskDir } = makeSvc({
       disableRedis:      false,
@@ -617,7 +617,7 @@ describe('Redis Sentinel options wiring', () => {
       const redisDisabled = (svc as unknown as { _redisDisabled: boolean })._redisDisabled;
       expect(redisDisabled).toBe(false);
     } finally {
-      svc.destroy();
+      await svc.destroy();
       try { rmSync(diskDir, { recursive: true, force: true }); } catch {}
     }
   });
