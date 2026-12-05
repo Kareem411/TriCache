@@ -7,6 +7,24 @@ const caches: CacheService[] = [];
 afterEach(async () => { for (const cache of caches.splice(0)) await cache.destroy(); vi.restoreAllMocks(); });
 
 describe('Redis health checks recover the circuit breaker', () => {
+  it('a cancelled old publisher cannot release a newer half-open probe', async () => {
+    const cache = new CacheService({ disableRedis: true, disableDisk: true, invalidationBackplane: false,
+      oomProtection: false, logger, l2CircuitBreakerThreshold: 1, l2CircuitBreakerCooldownMs: 0 });
+    caches.push(cache);
+    const breaker = (cache as any).cb;
+    breaker.onFailure(new Error('first outage'));
+    expect(breaker.isAllowed()).toBe(true);
+    const oldProbe = breaker.probeToken;
+    breaker.onFailure(new Error('second outage'));
+    expect(breaker.isAllowed()).toBe(true);
+    const currentProbe = breaker.probeToken;
+    breaker.releaseProbe(oldProbe);
+    expect(breaker.isAllowed()).toBe(false);
+    breaker.releaseProbe(currentProbe);
+    expect(breaker.isAllowed()).toBe(true);
+    breaker.onSuccess();
+  });
+
   it('recovers under frequent rejected reads without extending the cooldown', async () => {
     let now = 0;
     vi.spyOn(performance, 'now').mockImplementation(() => now);

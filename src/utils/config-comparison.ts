@@ -1,6 +1,6 @@
 // Opaque resources retain identity. Plain configuration containers are copied so
 // mutating the caller's object later cannot rewrite the singleton's baseline.
-const IDENTITY_KEYS = new Set(['redisClient', 'redisSubClient', 'logger', 'tracer', 'meter', 'adapter', 'relay']);
+const IDENTITY_KEYS = new Set(['redisClient', 'redisSubClient', 'originCapacityLimiter', 'logger', 'tracer', 'meter', 'adapter', 'relay']);
 
 export function captureConfiguration(value: unknown, key = '', seen = new WeakMap<object, unknown>()): any {
   if (value === null || typeof value !== 'object' || IDENTITY_KEYS.has(key)) return value;

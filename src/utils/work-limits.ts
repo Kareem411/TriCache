@@ -14,13 +14,18 @@ export function positiveLimit(value: number | undefined, fallback: number, name:
 
 export class WorkLimit {
   private active = 0;
+  private rejected = 0;
   constructor(readonly maximum: number, private readonly name: string) {}
   acquire(weight = 1): () => void {
     if (!Number.isSafeInteger(weight) || weight < 1) throw new RangeError('Work weight must be a positive safe integer');
-    if (weight > this.maximum - this.active) throw new CacheCapacityError(this.name);
+    if (weight > this.maximum - this.active) { this.rejected++; throw new CacheCapacityError(this.name); }
     this.active += weight;
     let released = false;
     return () => { if (!released) { released = true; this.active -= weight; } };
+  }
+
+  metrics(): { active: number; capacity: number; rejected: number } {
+    return { active: this.active, capacity: this.maximum, rejected: this.rejected };
   }
 
   /** Grow one reservation without retaining one release closure per stream chunk. */
@@ -31,7 +36,7 @@ export class WorkLimit {
       grow: (extra: number) => {
         if (released) throw new Error('Cannot grow a released reservation');
         if (!Number.isSafeInteger(extra) || extra < 1) throw new RangeError('Work weight must be a positive safe integer');
-        if (extra > this.maximum - this.active) throw new CacheCapacityError(this.name);
+        if (extra > this.maximum - this.active) { this.rejected++; throw new CacheCapacityError(this.name); }
         this.active += extra;
         weight += extra;
       },

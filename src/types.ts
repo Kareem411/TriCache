@@ -1,6 +1,7 @@
 import type { RemoteSnapshotOptions } from './remote-snapshot';
 import type { CrossRegionRelayOptions } from './cross-region';
 import type { CompressionAlgorithm, CustomCompressor } from './compression';
+import type { OriginCapacityLimiter, OriginCapacityMetrics } from './origin-capacity';
 
 /**
  * tricache — shared types and interfaces
@@ -195,6 +196,14 @@ export interface CacheMetrics {
   /** Milliseconds since the CacheService instance was constructed */
   uptimeMs:  number;
 
+  /** Per-cache admission accounting; active origin work remains reserved until its physical promise settles. */
+  work?: {
+    origin: { active: number; capacity: number; rejected: number };
+    background: { active: number; capacity: number; rejected: number };
+  };
+  /** Process-shared physical origin budget, when an OriginCapacityLimiter is configured. */
+  originCapacity?: OriginCapacityMetrics;
+
   gets: {
     total:             number;
     l1Hits:            number;
@@ -224,6 +233,8 @@ export interface CacheMetrics {
     errors: number;
     /** Times a later `create(ns)` call passed options diverging from the live singleton. */
     singletonDivergences: number;
+    /** Cached reads rejected because strict invalidation protection was active. */
+    invalidationReadRejections?: number;
   };
 
   bloom: {
@@ -249,6 +260,18 @@ export interface CacheMetrics {
   backplane: {
     enabled:  boolean;
     mode:     'pubsub' | 'stream';
+    /** True when cached values are rejected while the invalidation consumer is unavailable. */
+    readProtectionEnabled?: boolean;
+    /** Current strict-read protection state. */
+    readProtectionActive?: boolean;
+    /** Sanitized reason for the current protection state, when active. */
+    readProtectionReason?: string;
+    /** Date.now() timestamp when the current protection state began. */
+    readProtectionSince?: number | null;
+    /** Monotonic elapsed milliseconds while the read gate is closed (zero when open). */
+    readProtectionDurationMs?: number;
+    /** Configured consumer proof deadline when strict protection is enabled. */
+    readProtectionDeadlineMs?: number;
     /** Invalidation messages published to other instances */
     sent:     number;
     /** Invalidation messages received from other instances */
@@ -375,6 +398,8 @@ export type CachePresetType = 'nextjs' | 'microservice' | 'serverless' | 'enterp
  * All fields are optional — sensible defaults are used when omitted.
  */
 export interface CacheOptions {
+  /** Optional process-wide origin budget shared with other caches and direct-origin fallback. */
+  originCapacityLimiter?: OriginCapacityLimiter;
   /** Maximum concurrent origin invocations (batch calls reserve one slot per owned key). Default: 1024. Saturated misses reject; no queue. */
   maxConcurrentFetches?: number;
   /** Maximum concurrent background refreshes, also subject to maxConcurrentFetches. Default: 64. */
@@ -716,6 +741,18 @@ export interface CacheOptions {
   awaitInvalidationBackplane?: boolean;
 
   /**
+   * Reject cached reads while the invalidation consumer is unavailable or has
+   * missed its heartbeat deadline. The caller can catch
+   * `CacheInvalidationUnavailableError` and use an authoritative origin route.
+   * This is opt-in; `false` preserves the default availability-first behavior.
+   * Requires active Redis/invalidation, a supported dedicated subscriber, and a
+   * finite positive `backplaneMaxStalenessMs` detection deadline. Reads/fills
+   * spanning a gate closure reject even if the consumer recovers meanwhile.
+   * Strict startup skips snapshot hydration and discards existing local spill.
+   */
+  rejectCachedReadsOnInvalidationLoss?: boolean;
+
+  /**
    * If `true`, `cache.lock()` operations fail closed (throw an Error) if Redis
    * encounters a connection or runtime error during lock acquisition, preventing
    * split-brain concurrent execution across multiple cluster nodes.
@@ -967,6 +1004,9 @@ export interface CacheOptions {
    *
    * Set to `0` to disable the fence entirely (accept eventual-consistency drift).
    * Default: `5000` (5 seconds).
+   * With `rejectCachedReadsOnInvalidationLoss`, this also bounds silent loss
+   * detection since the send time of the last acknowledged consumer challenge.
+   * Strict mode requires a finite positive value and uses monotonic elapsed time.
    */
   backplaneMaxStalenessMs?: number;
 

@@ -158,3 +158,6 @@ export {
 } from './ipc-telemetry';
 
 export { CacheCapacityError } from './utils/work-limits.js';
+export { CacheInvalidationUnavailableError } from './errors.js';
+export { OriginCapacityLimiter } from './origin-capacity.js';
+export type { OriginCapacityOptions, OriginRunOptions, OriginCapacityMetrics } from './origin-capacity.js';
