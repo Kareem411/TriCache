@@ -18,15 +18,23 @@ spec:
             summary: "TriCache emergency OOM evictions detected on instance {{ $labels.instance }}"
             description: "Node.js heap memory has breached the safe watermark, triggering emergency L1 cache evictions. Consider increasing container memory or lowering l1MaxBytes."
 
-        # Alert 2: L2 Redis Circuit Breaker Tripped / Invalidation Errors
+        # Include half-open probes so a failed probe does not reset the pending timer.
         - alert: TriCacheCircuitBreakerOpen
-          expr: rate(tricache_cross_region_errors_total[2m]) > 5 or rate(tricache_backplane_sent_total[1m]) == 0 and rate(tricache_sets_total[1m]) > 10
+          expr: tricache_l2_circuit_state > 0
           for: 2m
           labels:
             severity: critical
           annotations:
-            summary: "TriCache L2/Backplane degradation or circuit breaker open on {{ $labels.instance }}"
-            description: "Cache operations are falling back to L1/disk due to persistent L2 network errors or cross-region relay failures."
+            summary: "Redis circuit has not closed on {{ $labels.instance }}"
+            description: "The local breaker has stayed open or half-open for two minutes. Check request p99, origin load and Redis connectivity before shifting traffic."
+
+        - alert: TriCacheCrossRegionRelayErrors
+          expr: rate(tricache_cross_region_errors_total[2m]) > 5
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Elevated cross-region relay errors on {{ $labels.instance }}"
 
         # Alert 3: Cache Hit Ratio Degraded
         - alert: TriCacheHitRatioDegraded
@@ -52,3 +60,71 @@ spec:
           annotations:
             summary: "High volume of coalesced cache stampedes on {{ $labels.instance }}"
             description: "Singleflight guard is coalescing over 100 in-flight requests/second. Indicates a thundering herd on popular expiring keys."
+
+        # Inventory must be produced independently of the monitored applications.
+        # `up == 0` alone cannot detect a target removed from service discovery.
+        - alert: TriCacheMonitoringInventoryMissing
+          expr: absent(tricache_target_expected{job="tricache"})
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "TriCache deployment monitoring inventory is absent"
+            description: "Expected-target inventory is missing. Restore the independent deployment inventory before relying on missing-target or missing-series alerts."
+
+        - alert: TriCacheScrapeUnavailable
+          expr: (tricache_target_expected == 1) unless on (job, instance) (up == 1)
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Expected TriCache scrape unavailable on {{ $labels.instance }}"
+            description: "The deployment inventory expects this target, but no successful scrape exists. Check discovery, process health, authentication and network access before interpreting cache panels."
+
+        - alert: TriCacheServiceTelemetryMissing
+          expr: |
+            ((tricache_target_expected == 1) and on (job, instance) (up == 1))
+            unless on (job, instance)
+            (tricache_app_container_memory_bytes
+              and on (job, instance) tricache_origin_active
+              and on (job, instance) tricache_origin_capacity
+              and on (job, instance) tricache_origin_rejections_total)
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Required service telemetry missing on {{ $labels.instance }}"
+            description: "Scraping works, but total container memory or shared physical origin-budget series are absent. Missing data is not healthy zero; verify the service exporter and container instrumentation."
+
+        - alert: TriCacheNamespaceTelemetryMissing
+          expr: |
+            ((tricache_cache_expected == 1) and on (job, instance) (up == 1))
+            unless on (job, instance, namespace)
+            (tricache_gets_total
+              and on (job, instance, namespace) tricache_backplane_read_protection_active
+              and on (job, instance, namespace) tricache_app_request_duration_seconds_count
+              and on (job, instance, namespace) tricache_app_origin_calls_total)
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Required namespace telemetry missing on {{ $labels.instance }} ({{ $labels.namespace }})"
+            description: "The deployment inventory expects this cache namespace, but cache, invalidation, request-duration or physical origin-attempt series are absent. Check exporter wiring and namespace labels."
+
+        - alert: TriCacheInvalidationReadProtectionActive
+          expr: tricache_backplane_read_protection_active > 0
+          for: 30s
+          labels:
+            severity: warning
+          annotations:
+            summary: "Cached reads blocked on {{ $labels.instance }} ({{ $labels.namespace }})"
+            description: "The invalidation consumer has not proved healthy progress. Verify bounded authoritative fallback, origin headroom and consumer recovery before restoring the cache route."
+
+        - alert: TriCacheOriginCapacityRejected
+          expr: rate(tricache_origin_rejections_total[1m]) > 0
+          for: 30s
+          labels:
+            severity: warning
+          annotations:
+            summary: "Physical origin capacity exhausted on {{ $labels.instance }}"
+            description: "The shared fill/bypass budget is rejecting work. Reduce offered load and inspect origin latency; bypassing the cache cannot increase this physical budget."

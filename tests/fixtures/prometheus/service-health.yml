@@ -1,0 +1,155 @@
+rule_files: [rules.yml]
+evaluation_interval: 15s
+tests:
+  - name: absent inventory cannot silently disable coverage
+    interval: 15s
+    input_series: []
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: TriCacheMonitoringInventoryMissing
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: TriCacheMonitoringInventoryMissing
+        exp_alerts:
+          - exp_labels: {job: tricache, severity: critical}
+            exp_annotations:
+              summary: 'TriCache deployment monitoring inventory is absent'
+              description: 'Expected-target inventory is missing. Restore the independent deployment inventory before relying on missing-target or missing-series alerts.'
+
+  - name: failed and removed targets stay visible through independent inventory
+    interval: 15s
+    input_series:
+      - series: 'tricache_target_expected{job="tricache",instance="api-down"}'
+        values: '1+0x16'
+      - series: 'tricache_target_expected{job="tricache",instance="api-removed"}'
+        values: '1+0x16'
+      - series: 'tricache_target_expected{job="tricache",instance="api-healthy"}'
+        values: '1+0x16'
+      - series: 'up{job="tricache",instance="api-down"}'
+        values: '1+0x3 0+0x7 1+0x4'
+      - series: 'up{job="tricache",instance="api-removed"}'
+        values: '1+0x3 stale _ _ _ _ _ _ _ 1+0x4'
+      - series: 'up{job="tricache",instance="api-healthy"}'
+        values: '1+0x16'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: TriCacheScrapeUnavailable
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: TriCacheScrapeUnavailable
+        exp_alerts:
+          - exp_labels: {job: tricache, instance: api-down, severity: critical}
+            exp_annotations:
+              summary: 'Expected TriCache scrape unavailable on api-down'
+              description: 'The deployment inventory expects this target, but no successful scrape exists. Check discovery, process health, authentication and network access before interpreting cache panels.'
+          - exp_labels: {job: tricache, instance: api-removed, severity: critical}
+            exp_annotations:
+              summary: 'Expected TriCache scrape unavailable on api-removed'
+              description: 'The deployment inventory expects this target, but no successful scrape exists. Check discovery, process health, authentication and network access before interpreting cache panels.'
+      - eval_time: 3m
+        alertname: TriCacheScrapeUnavailable
+        exp_alerts: []
+
+  - name: successful scrapes cannot hide missing service or namespace telemetry
+    interval: 15s
+    input_series:
+      - series: 'tricache_target_expected{job="tricache",instance="api-1"}'
+        values: '1+0x12'
+      - series: 'up{job="tricache",instance="api-1"}'
+        values: '1+0x12'
+      - series: 'tricache_cache_expected{job="tricache",instance="api-1",namespace="service"}'
+        values: '1+0x12'
+      - series: 'tricache_cache_expected{job="tricache",instance="api-1",namespace="service:a"}'
+        values: '1+0x12'
+      - series: 'tricache_app_container_memory_bytes{job="tricache",instance="api-1"}'
+        values: '_ _ _ _ _ _ 64000000+0x6'
+      - series: 'tricache_origin_active{job="tricache",instance="api-1"}'
+        values: '0+0x12'
+      - series: 'tricache_origin_capacity{job="tricache",instance="api-1"}'
+        values: '4+0x12'
+      - series: 'tricache_origin_rejections_total{job="tricache",instance="api-1"}'
+        values: '0+0x12'
+      - series: 'tricache_gets_total{job="tricache",instance="api-1",namespace="service"}'
+        values: '10+1x3 0+1x8'
+      - series: 'tricache_backplane_read_protection_active{job="tricache",instance="api-1",namespace="service"}'
+        values: '0+0x12'
+      - series: 'tricache_app_request_duration_seconds_count{job="tricache",instance="api-1",namespace="service"}'
+        values: '10+1x3 0+1x8'
+      - series: 'tricache_app_origin_calls_total{job="tricache",instance="api-1",namespace="service"}'
+        values: '10+1x3 0+1x8'
+      - series: 'tricache_gets_total{job="tricache",instance="api-1",namespace="service:a"}'
+        values: '0+1x12'
+      - series: 'tricache_backplane_read_protection_active{job="tricache",instance="api-1",namespace="service:a"}'
+        values: '0+0x12'
+      - series: 'tricache_app_request_duration_seconds_count{job="tricache",instance="api-1",namespace="service:a"}'
+        values: 'stale _ _ _ _ _ 0+1x6'
+      - series: 'tricache_app_origin_calls_total{job="tricache",instance="api-1",namespace="service:a"}'
+        values: '0+1x12'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: TriCacheServiceTelemetryMissing
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: TriCacheServiceTelemetryMissing
+        exp_alerts:
+          - exp_labels: {job: tricache, instance: api-1, severity: warning}
+            exp_annotations:
+              summary: 'Required service telemetry missing on api-1'
+              description: 'Scraping works, but total container memory or shared physical origin-budget series are absent. Missing data is not healthy zero; verify the service exporter and container instrumentation.'
+      - eval_time: 1m
+        alertname: TriCacheNamespaceTelemetryMissing
+        exp_alerts:
+          - exp_labels: {job: tricache, instance: api-1, namespace: 'service:a', severity: warning}
+            exp_annotations:
+              summary: 'Required namespace telemetry missing on api-1 (service:a)'
+              description: 'The deployment inventory expects this cache namespace, but cache, invalidation, request-duration or physical origin-attempt series are absent. Check exporter wiring and namespace labels.'
+      - eval_time: 2m
+        alertname: TriCacheServiceTelemetryMissing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: TriCacheNamespaceTelemetryMissing
+        exp_alerts: []
+
+  - name: freshness and capacity failures remain distinct across counter resets
+    interval: 15s
+    input_series:
+      - series: 'tricache_backplane_read_protection_active{instance="api-1",namespace="service"}'
+        values: '1+0x5 0+0x14'
+      - series: 'tricache_backplane_read_protection_active{instance="api-2",namespace="service"}'
+        values: '0+0x20'
+      - series: 'tricache_origin_rejections_total{instance="api-1"}'
+        values: '10 11 0 1 2 3 3+0x14'
+      - series: 'tricache_origin_rejections_total{instance="api-2"}'
+        values: '10 10 0 0+0x17'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: TriCacheInvalidationReadProtectionActive
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: TriCacheInvalidationReadProtectionActive
+        exp_alerts:
+          - exp_labels: {instance: api-1, namespace: service, severity: warning}
+            exp_annotations:
+              summary: 'Cached reads blocked on api-1 (service)'
+              description: 'The invalidation consumer has not proved healthy progress. Verify bounded authoritative fallback, origin headroom and consumer recovery before restoring the cache route.'
+      - eval_time: 1m
+        alertname: TriCacheOriginCapacityRejected
+        exp_alerts:
+          - exp_labels: {instance: api-1, severity: warning}
+            exp_annotations:
+              summary: 'Physical origin capacity exhausted on api-1'
+              description: 'The shared fill/bypass budget is rejecting work. Reduce offered load and inspect origin latency; bypassing the cache cannot increase this physical budget.'
+      - eval_time: 3m
+        alertname: TriCacheInvalidationReadProtectionActive
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: TriCacheOriginCapacityRejected
+        exp_alerts: []
+    promql_expr_test:
+      - expr: rate(tricache_origin_rejections_total[1m]) > bool 0
+        eval_time: 1m
+        exp_samples:
+          - labels: '{instance="api-1"}'
+            value: 1
+          - labels: '{instance="api-2"}'
+            value: 0

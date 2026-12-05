@@ -107,48 +107,37 @@ TriCache ships pre-configured production monitoring assets in the repository:
 
 ### Grafana Dashboard JSON (`dashboards/tricache-grafana.json`)
 Import directly into Grafana for instant fleet-wide visibility:
-* **Templated Multi-Tenant Variables**: `$datasource`, `$namespace`, `$service`, and `$pod`.
+* **Selectors**: `$datasource`, `$namespace`, and `$pod` (scrape instance).
 * **Visual Panels**:
   - Real-Time Hit Ratio Breakdown (L1 RAM vs. L1.5 Disk vs. L2 Redis vs. DB Misses)
   - Stampedes Prevented & Singleflight Coalesced Requests
-  - SWR Async Refresh Rates & Background Worker Latency
-  - L1 Heap Usage, OOM Watermark Breaches & Emergency Purges
-  - Cross-Region Invalidation Mesh Health & Deduplication Ratios
-  - Disk Tier Backpressure Queue Depth & Host Low Space Pauses
+   - SWR refresh rate, L1 accounted bytes, and emergency eviction rounds
+   - Backplane traffic, cross-region receive rate, and Redis circuit state by instance
+
+The final row puts service request p99, actual origin traffic and container memory on the same timeline as the breaker. Wire three **application/infrastructure** series or edit the panel queries to match your instrumentation:
+
+| Series expected by the panel | Where to measure it |
+| --- | --- |
+| `tricache_app_request_duration_seconds_bucket` | Classic histogram around the whole request, including error responses and queueing visible to the service. Choose buckets near the service latency objective. |
+| `tricache_app_origin_calls_total` | Increment at the origin client for each attempt, including retries, background refreshes and direct reads during cache bypass. The cache miss counter alone misses bypass traffic. |
+| `tricache_app_container_memory_bytes` | Map total cgroup usage for the application container from the infrastructure exporter. If multiple cache namespaces share the container, do not sum its usage across namespaces. |
+
+Use the same `instance` and `namespace` identities as the cache scrape; `instance` on an infrastructure exporter may otherwise identify the exporter itself. Do not label metrics by cache key or customer ID. Validate the wiring with a known request, a forced staging miss, and a comparison with the platform's container memory view. Missing series display **no data**; they cannot satisfy a pilot gate.
+
+The M3 HTTP service now emits these service-owned counters and histograms through `bench/compare/service-telemetry.mjs`. Durations cover the data API from request dispatch in the server through response completion, including errors and service-visible waiting. Client dispatch backlog is measured separately by the rehearsal controller. Physical attempts include cache fills, authoritative writes and direct fallback. Total cgroup memory and the shared origin budget are exported once per process; cache metrics retain their namespace labels. Operational endpoints such as `/metrics` are excluded from the data API histogram. The bounded `__other__` namespace accounts for unauthenticated or invalid-namespace data API requests without exposing arbitrary input as labels.
+
+Load the shipped missing-data alerts with an **independent desired-deployment inventory**, adapting `dashboards/tricache-inventory.rules.yml` to the actual scrape labels and cache namespaces. `TriCacheScrapeUnavailable` catches failed scrapes and expected targets removed from discovery; `TriCacheServiceTelemetryMissing` and `TriCacheNamespaceTelemetryMissing` catch incomplete exporters even when scrapes succeed. `TriCacheMonitoringInventoryMissing` detects absent inventory. Do not generate desired inventory solely from the monitored app's own metrics. Invalidation read protection and shared capacity rejections have separate alerts and dashboard panels.
+
+Run `node scripts/check-service-observability.mjs` for the actual combined exporter format, inventory rules and alert fixtures, including missing/stale samples, counter resets, pending/firing/recovery and a healthy peer. Every run retains a fresh report. Only the two existing cache-exporter `_ms` naming warnings are allowed for compatibility; new service metrics must pass without warnings. Follow the [M4 operator exercise](./m4-operator-exercise.md) for the independent incident and staging rollback records.
 
 > 💡 **Looking to expose a `/metrics` scrape endpoint?** See the [Prometheus /metrics Scraping Recipe](./metrics-recipe.md) for Express, Fastify, and Next.js App Router endpoint recipes, scrape configs, and a one-command local Docker dev stack.
 
 ### Prometheus Alert Rules (`dashboards/tricache-alerts.yaml`)
-Turnkey `PrometheusRule` manifests ready for Prometheus Operator / VictoriaMetrics:
+The shipped Prometheus Operator manifest includes `TriCacheCircuitBreakerOpen`. It fires when the instance's `tricache_l2_circuit_state` stays above zero for two minutes, including half-open probes. Values are `0` closed, `1` half-open, and `2` open. A closed circuit alone does not prove Redis is reachable. Deploy the updated exporter first; an absent series on an older replica cannot trigger the rule. Check scrape health independently.
 
-```yaml
-groups:
-  - name: tricache.alerts
-    rules:
-      - alert: TriCacheOOMWatermarkBreached
-        expr: tricache_oom_evictions_total > 0
-        for: 2m
-        labels:
-          severity: warning
-        annotations:
-          summary: "TriCache emergency L1 evictions triggered by heap pressure"
+**When paged:** Select the affected instance. Compare application request p99 and actual origin calls/s with the service's limits, even if cache readiness is green: local hits can mask a Redis outage. Use application and container instrumentation for request latency and memory headroom; L1 bytes measure only cache entries. If origin load approaches its limit, pause rollout and protect origin capacity before shifting more traffic. Verify recovery with a fresh shared read from a second instance and watch the breaker close. Cross-region relay errors have their own alert; disk watchdog bypass concerns the spill tier.
 
-      - alert: TriCacheCircuitBreakerOpen
-        expr: tricache_disk_latency_bypass_stage == 3
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: "TriCache disk latency watchdog tripped into full bypass mode"
-
-      - alert: TriCacheHitRatioDegraded
-        expr: tricache_l1_hit_rate < 0.60
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "TriCache hit ratio dropped below 60% over 5 minutes"
-```
+To rehearse locally, run `pnpm build` then `pnpm test:recovery-docker` for a real Redis stop/restart. To test the two-minute alert rule separately, extract the manifest's `spec` into `rules.yml` alongside a temporary copy of `tests/fixtures/prometheus/redis-circuit.yml`, then run `promtool test rules redis-circuit.yml` there. The fixture checks the pending interval, a failed half-open probe, a healthy busy peer, and recovery. Tune paging severity and duration with the service owner.
 
 ---
 
