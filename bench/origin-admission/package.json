@@ -1,0 +1,13 @@
+{
+  "name": "@tricache/origin-admission-study",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "ioredis": "6.0.0",
+    "lz4js": "0.2.0",
+    "msgpackr": "2.1.2",
+    "p-limit": "7.3.3",
+    "zstd-codec": "0.1.5"
+  }
+}

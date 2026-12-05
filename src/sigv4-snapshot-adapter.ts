@@ -10,8 +10,9 @@
  */
 
 import type { IRemoteSnapshotAdapter } from './remote-snapshot';
+import { discardSnapshotResponse, readSnapshotResponse, snapshotRequest, type SnapshotRequestOptions, type SnapshotTransferOptions } from './utils/snapshot-transfer.js';
 
-export interface SigV4SnapshotAdapterOptions {
+export interface SigV4SnapshotAdapterOptions extends SnapshotTransferOptions {
   /** S3 or Cloudflare R2 bucket name */
   bucket: string;
   /** Object key / filename for the snapshot (e.g. 'production-l1.snap') */
@@ -77,8 +78,10 @@ export class SigV4SnapshotAdapter implements IRemoteSnapshotAdapter {
   private readonly sessionToken?: string;
   private readonly forcePathStyle: boolean;
   private readonly fetchImpl: typeof globalThis.fetch;
+  private readonly transfer: SnapshotTransferOptions;
 
   constructor(options: SigV4SnapshotAdapterOptions) {
+    this.transfer = { maxBytes: options.maxBytes, timeoutMs: options.timeoutMs };
     this.bucket = options.bucket;
     this.key = options.key.replace(/^\/+/, '');
     this.region = options.region ?? (options.endpoint?.includes('r2.cloudflarestorage.com') ? 'auto' : 'us-east-1');
@@ -197,37 +200,44 @@ export class SigV4SnapshotAdapter implements IRemoteSnapshotAdapter {
     return { headers: finalHeaders, url };
   }
 
-  async get(): Promise<Buffer | null> {
-    const { headers, url } = await this._buildHeaders('GET');
+  async get(request?: SnapshotRequestOptions): Promise<Buffer | null> {
+    return snapshotRequest(this.transfer, request, async (signal, maxBytes) => {
+      const { headers, url } = await this._buildHeaders('GET');
+      signal.throwIfAborted();
 
-    const res = await this.fetchImpl(url.toString(), {
-      method: 'GET',
-      headers,
+      const res = await this.fetchImpl(url.toString(), {
+        method: 'GET',
+        headers,
+        signal,
+      });
+
+      if (res.status === 404) { discardSnapshotResponse(res); return null; }
+      if (!res.ok) {
+        discardSnapshotResponse(res);
+        throw new Error(`SigV4SnapshotAdapter: GET ${url.pathname} failed with status ${res.status} ${res.statusText}`);
+      }
+
+      return readSnapshotResponse(res, signal, maxBytes);
     });
-
-    if (res.status === 404) return null;
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
-      throw new Error(`SigV4SnapshotAdapter: GET ${url.pathname} failed with status ${res.status} ${res.statusText}: ${errBody}`);
-    }
-
-    const ab = await res.arrayBuffer();
-    return Buffer.from(ab);
   }
 
-  async put(data: Buffer): Promise<void> {
-    const { headers, url } = await this._buildHeaders('PUT', data);
+  async put(data: Buffer, request?: SnapshotRequestOptions): Promise<void> {
+    return snapshotRequest(this.transfer, request, async (signal) => {
+      const { headers, url } = await this._buildHeaders('PUT', data);
+      signal.throwIfAborted();
 
-    const res = await this.fetchImpl(url.toString(), {
-      method: 'PUT',
-      headers,
-      body: data as unknown as BodyInit,
+      const res = await this.fetchImpl(url.toString(), {
+        method: 'PUT',
+        headers,
+        body: data as unknown as BodyInit,
+        signal,
+      });
+
+      discardSnapshotResponse(res);
+      if (!res.ok) {
+        throw new Error(`SigV4SnapshotAdapter: PUT ${url.pathname} failed with status ${res.status} ${res.statusText}`);
+      }
     });
-
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
-      throw new Error(`SigV4SnapshotAdapter: PUT ${url.pathname} failed with status ${res.status} ${res.statusText}: ${errBody}`);
-    }
   }
 }
 

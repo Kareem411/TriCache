@@ -1,0 +1,51 @@
+name: tricache-service-reference
+x-app: &app
+  image: ${TRICACHE_REFERENCE_IMAGE:-tricache-service-reference:local}
+  build:
+    context: ../..
+    dockerfile: examples/production-service/Dockerfile
+  command: [service.mjs]
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  mem_limit: 256m
+  memswap_limit: 256m
+  cpus: 0.5
+  tmpfs: ['/cache:rw,size=16m,uid=1000,gid=1000,mode=0700']
+  stop_grace_period: 7s
+  environment:
+    APP_READ_TOKEN: ${APP_READ_TOKEN:?Set APP_READ_TOKEN}
+    APP_CONTROL_TOKEN: ${APP_CONTROL_TOKEN:?Set APP_CONTROL_TOKEN}
+    METRICS_TOKEN: ${METRICS_TOKEN:?Set METRICS_TOKEN}
+    ORIGIN_TOKEN: ${ORIGIN_TOKEN:?Set ORIGIN_TOKEN}
+  depends_on: [redis, origin]
+services:
+  app-1:
+    <<: *app
+    ports: ['127.0.0.1:${APP1_PORT:-3101}:3000']
+  app-2:
+    <<: *app
+    ports: ['127.0.0.1:${APP2_PORT:-3102}:3000']
+  app-3:
+    <<: *app
+    ports: ['127.0.0.1:${APP3_PORT:-3103}:3000']
+  origin:
+    image: ${TRICACHE_REFERENCE_IMAGE:-tricache-service-reference:local}
+    build:
+      context: ../..
+      dockerfile: examples/production-service/Dockerfile
+    command: [origin.mjs]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.25
+    environment:
+      ORIGIN_TOKEN: ${ORIGIN_TOKEN:?Set ORIGIN_TOKEN}
+  redis:
+    image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    command: [redis-server, --save, '', --appendonly, 'no']
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.25

@@ -5,6 +5,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { CacheService } from '../src/cache-service';
+import { namespaceKey } from '../src/utils/namespace-key';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import fs, { rmSync } from 'fs';
@@ -20,6 +21,7 @@ beforeEach(() => {
   diskDir = tempDir();
   svc = CacheService.reset({
     disableRedis: true,
+    disableDisk: false,
     l1MaxBytes:   20 * 1024 * 1024,
     l1MaxEntries: 500,
     diskCacheDir: diskDir,
@@ -63,9 +65,9 @@ describe('CacheService.get (L1 path)', () => {
 
   it('re-fetches after TTL expiry', async () => {
     const fetch = vi.fn().mockResolvedValue('fresh');
-    await svc.get('ttl-key', fetch, 0); // 0 second TTL
+    await svc.get('ttl-key', fetch, 0.001);
     await new Promise(r => setTimeout(r, 50));
-    await svc.get('ttl-key', fetch, 0);
+    await svc.get('ttl-key', fetch, 0.001);
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
@@ -189,6 +191,27 @@ describe('CacheService.metrics()', () => {
     // Should contain known counters
     expect(text).toContain('tricache_gets_total');
     expect(text).toContain('tricache_l1_hit_rate');
+  });
+
+  it('escapes Prometheus label values and validates the metric prefix', () => {
+    const metrics = svc.metrics();
+    const hostile = { ...metrics, namespace: 'a"b\\c\nd' };
+    const text = CacheService.toPrometheusText(hostile, 'tricache', 'node"1\\x\ny');
+
+    expect(text).toContain('namespace="a\\"b\\\\c\\nd"');
+    expect(text).toContain('instance="node\\"1\\\\x\\ny"');
+    // No raw newline or unescaped quote leaks out of the label block.
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('tricache_')) continue;
+      const labelStart = line.indexOf('{');
+      if (labelStart === -1) continue;
+      const labelEnd = line.indexOf('}', labelStart);
+      expect(line.slice(labelStart, labelEnd).includes('\n')).toBe(false);
+    }
+
+    expect(() => CacheService.toPrometheusText(metrics, 'bad-prefix')).toThrow(/Invalid Prometheus metric prefix/);
+    expect(() => CacheService.toPrometheusText(metrics, '1starts-with-digit')).toThrow(/Invalid Prometheus metric prefix/);
+    expect(CacheService.toPrometheusText(metrics, 'my_app:cache')).toContain('my_app:cache_gets_total');
   });
 
   it('toPrometheusText() includes namespace label when set', async () => {
@@ -380,7 +403,7 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
     expect(svc.has('user:1')).toBe(true);
 
     (svc as unknown as { _handleBackplaneMessage(m: string): void })
-      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: 'user:1', src: PEER_ID }));
+      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: namespaceKey('', 'user:1'), src: PEER_ID }));
 
     expect(svc.has('user:1')).toBe(false);
   });
@@ -388,7 +411,7 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
   it('del message is a no-op for keys not in L1', () => {
     expect(() => {
       (svc as unknown as { _handleBackplaneMessage(m: string): void })
-        ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: 'nonexistent', src: PEER_ID }));
+        ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: namespaceKey('', 'nonexistent'), src: PEER_ID }));
     }).not.toThrow();
   });
 
@@ -398,7 +421,7 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
     await svc.set('other:c', 3, 60);
 
     (svc as unknown as { _handleBackplaneMessage(m: string): void })
-      ._handleBackplaneMessage(JSON.stringify({ op: 'del-glob', key: 'session:*', src: PEER_ID }));
+      ._handleBackplaneMessage(JSON.stringify({ op: 'del-glob', key: namespaceKey('', 'session:*'), src: PEER_ID }));
 
     expect(svc.has('session:a')).toBe(false);
     expect(svc.has('session:b')).toBe(false);
@@ -410,7 +433,7 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
     const ownId = (svc as unknown as { instanceId: string }).instanceId;
 
     (svc as unknown as { _handleBackplaneMessage(m: string): void })
-      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: 'product:1', src: ownId }));
+      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: namespaceKey('', 'product:1'), src: ownId }));
 
     // should still be present — own messages are ignored
     expect(svc.has('product:1')).toBe(true);
@@ -458,6 +481,35 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
     expect(await svc.get('secure:key', async () => 'fallback', 60)).toBe('safe_value');
   });
 
+  it('applies the same tagVersion validation to Pub/Sub and Streams', async () => {
+    const cache = new CacheService({ namespace: `bp-parity-${Date.now()}`, disableRedis: true, disableDisk: true,
+      tagStrategy: 'generational', invalidationBackplane: false, oomProtection: false, compression: 'none' });
+    try {
+      const pubsub = (cache as unknown as { _handleBackplaneMessage(m: string): void });
+      const stream = (cache as unknown as { _processStreamEntry(f: string[]): void });
+
+      // Fractional, negative, and unsafe values are rejected by both transports.
+      for (const tagVersion of [1.5, -1, Number.MAX_SAFE_INTEGER + 1]) {
+        pubsub._handleBackplaneMessage(JSON.stringify({ op: 'tag_incr', key: 'catalog', tagVersion, src: PEER_ID }));
+        stream._processStreamEntry(['op', 'tag_incr', 'key', 'catalog', 'src', PEER_ID, 'tagVersion', String(tagVersion)]);
+        expect(await cache.getTagVersion('catalog'), `tagVersion=${tagVersion}`).toBe(0);
+      }
+
+      // A safe integer is accepted by both and remains monotonic.
+      pubsub._handleBackplaneMessage(JSON.stringify({ op: 'tag_incr', key: 'catalog', tagVersion: 4, src: PEER_ID }));
+      expect(await cache.getTagVersion('catalog')).toBe(4);
+      stream._processStreamEntry(['op', 'tag_incr', 'key', 'catalog', 'src', PEER_ID, 'tagVersion', '9']);
+      expect(await cache.getTagVersion('catalog')).toBe(9);
+
+      // A non-numeric string is rejected identically.
+      stream._processStreamEntry(['op', 'tag_incr', 'key', 'catalog', 'src', PEER_ID, 'tagVersion', '9abc']);
+      pubsub._handleBackplaneMessage(JSON.stringify({ op: 'tag_incr', key: 'catalog', tagVersion: '9abc', src: PEER_ID }));
+      expect(await cache.getTagVersion('catalog')).toBe(9);
+    } finally {
+      await cache.destroy();
+    }
+  });
+
   it('disk.delete is deferred via setImmediate (does not block the event loop)', async () => {
     await svc.set('k', 42, 60);
     const diskSpy = vi.spyOn(
@@ -466,14 +518,14 @@ describe('Invalidation backplane (_handleBackplaneMessage)', () => {
     );
 
     (svc as unknown as { _handleBackplaneMessage(m: string): void })
-      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: 'k', src: PEER_ID }));
+      ._handleBackplaneMessage(JSON.stringify({ op: 'del', key: namespaceKey('', 'k'), src: PEER_ID }));
 
     // disk.delete must NOT have been called synchronously
     expect(diskSpy).not.toHaveBeenCalled();
 
     // after yielding to the event loop it fires
     await new Promise<void>(resolve => setImmediate(resolve));
-    expect(diskSpy).toHaveBeenCalledWith('k', true);
+    expect(diskSpy).toHaveBeenCalledWith(namespaceKey('', 'k'), true);
   });
 });
 

@@ -1,13 +1,19 @@
 import zlib from 'zlib';
-import lz4js from 'lz4js';
-import { ZstdCodec } from 'zstd-codec';
+import { createRequire } from 'node:module';
+import { lz4DecodedSize } from './utils/lz4-size.js';
+
+const requireCompression = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
+type Lz4Codec = typeof import('lz4js')['default'];
+let lz4js: Lz4Codec | undefined;
+function getLz4(): Lz4Codec { return lz4js ??= requireCompression('lz4js'); }
 
 export type CompressionAlgorithm = 'brotli' | 'gzip' | 'zstd' | 'lz4' | 'none';
 
 export interface CustomCompressor {
   name: string;
   compress: (buf: Buffer) => Buffer;
-  decompress: (buf: Buffer) => Buffer;
+  /** Honor maxOutputBytes during allocation; the returned size is also checked. */
+  decompress: (buf: Buffer, maxOutputBytes?: number) => Buffer;
 }
 
 export const PREFIX_COMPRESSED     = 'cmp:v1:';
@@ -17,6 +23,7 @@ export const PREFIX_ENC_COMPRESSED = 'ecp:v1:';
 const COMPRESSION_MAGIC = Buffer.from([0x54, 0x52, 0x43, 0x01]);
 
 let zstdSimple: any = null;
+let zstdGeneric: any = null;
 let zstdInitPromise: Promise<any> | null = null;
 
 /**
@@ -26,22 +33,20 @@ let zstdInitPromise: Promise<any> | null = null;
 export function initZstd(): Promise<any> {
   if (zstdSimple) return Promise.resolve(zstdSimple);
   if (!zstdInitPromise) {
-    zstdInitPromise = new Promise((resolve) => {
+    zstdInitPromise = import('zstd-codec').then(({ ZstdCodec }) => new Promise((resolve) => {
       try {
         ZstdCodec.run((zstd: any) => {
           zstdSimple = new zstd.Simple();
+          zstdGeneric = new zstd.Generic();
           resolve(zstdSimple);
         });
       } catch {
         resolve(null);
       }
-    });
+    })).catch(() => null);
   }
   return zstdInitPromise;
 }
-
-// Auto-start initialization immediately in the background
-initZstd().catch(() => {});
 
 export function isCompressed(buf: Buffer): boolean {
   return buf.length >= 4 && buf[0] === 0x54 && buf[1] === 0x52 && buf[2] === 0x43 && buf[3] === 0x01;
@@ -66,10 +71,11 @@ export function compressBuffer(
     return zlib.gzipSync(buf, { level: 6 });
   }
   if (algorithm === 'lz4') {
-    return Buffer.from(lz4js.compress(buf));
+    return Buffer.from(getLz4().compress(buf));
   }
   if (algorithm === 'zstd') {
     if (!zstdSimple) {
+      void initZstd();
       // If zstd WASM compile has not yet finished, fallback to fast Brotli level 4
       return zlib.brotliCompressSync(buf, {
         params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
@@ -82,13 +88,30 @@ export function compressBuffer(
 
 export const MAX_DECOMPRESS_BYTES = 25 * 1024 * 1024; // 25 MB decompression bomb safety ceiling
 
+function decompressLz4(buf: Buffer): Buffer {
+  const size = lz4DecodedSize(buf, MAX_DECOMPRESS_BYTES);
+  const decoded = Buffer.from(getLz4().decompress(buf, size));
+  if (decoded.length !== size) throw new Error('tricache: corrupt LZ4 decoded size');
+  return decoded;
+}
+
+function decompressZstd(buf: Buffer): Buffer {
+  const size = zstdGeneric?.contentSize(buf);
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error('tricache: Zstandard frame requires a bounded content size');
+  if (size > MAX_DECOMPRESS_BYTES) throw new Error(`tricache: decompressed payload exceeds maximum safety threshold of ${MAX_DECOMPRESS_BYTES} bytes`);
+  const decoded = zstdSimple.decompress(buf);
+  if (!decoded || decoded.length !== size) throw new Error('tricache: corrupt Zstandard decoded size');
+  return Buffer.from(decoded);
+}
+
 export function decompressBuffer(
   buf: Buffer,
   algorithm: CompressionAlgorithm = 'zstd',
   custom?: CustomCompressor,
 ): Buffer {
+  if (buf.length > 32 * 1024 * 1024) throw new Error('tricache: compressed input exceeds maximum safety threshold');
   if (custom) {
-    const res = custom.decompress(buf);
+    const res = custom.decompress(buf, MAX_DECOMPRESS_BYTES);
     if (res.length > MAX_DECOMPRESS_BYTES) {
       throw new Error(`tricache: decompressed payload exceeds maximum safety threshold of ${MAX_DECOMPRESS_BYTES} bytes`);
     }
@@ -106,7 +129,7 @@ export function decompressBuffer(
   if (buf.length >= 4 && buf[0] === 0x28 && buf[1] === 0xb5 && buf[2] === 0x2f && buf[3] === 0xfd) {
     if (zstdSimple) {
       try {
-        return checkSafety(Buffer.from(zstdSimple.decompress(buf)));
+        return checkSafety(decompressZstd(buf));
       } catch (err: any) {
         if (err?.message?.includes('exceeds maximum safety threshold')) throw err;
         /* try recovery */
@@ -117,7 +140,7 @@ export function decompressBuffer(
   // 2. LZ4 frame magic header: 0x04 0x22 0x4D 0x18
   if (buf.length >= 4 && buf[0] === 0x04 && buf[1] === 0x22 && buf[2] === 0x4d && buf[3] === 0x18) {
     try {
-      return checkSafety(Buffer.from(lz4js.decompress(buf)));
+      return checkSafety(decompressLz4(buf));
     } catch (err: any) {
       if (err?.message?.includes('exceeds maximum safety threshold')) throw err;
       /* try recovery */
@@ -143,7 +166,7 @@ export function decompressBuffer(
   // 4. Algorithm-specific attempts
   if (algorithm === 'lz4') {
     try {
-      return checkSafety(Buffer.from(lz4js.decompress(buf)));
+      return checkSafety(decompressLz4(buf));
     } catch (err: any) {
       if (err?.message?.includes('exceeds maximum safety threshold')) throw err;
       /* fallback */
@@ -152,7 +175,7 @@ export function decompressBuffer(
 
   if (algorithm === 'zstd' && zstdSimple) {
     try {
-      return checkSafety(Buffer.from(zstdSimple.decompress(buf)));
+      return checkSafety(decompressZstd(buf));
     } catch (err: any) {
       if (err?.message?.includes('exceeds maximum safety threshold')) throw err;
       /* fallback */
@@ -182,7 +205,7 @@ export function decompressBuffer(
   };
   const tryLz4 = (): Buffer | null => {
     try {
-      return checkSafety(Buffer.from(lz4js.decompress(buf)));
+      return checkSafety(decompressLz4(buf));
     } catch (err: any) {
       if (err?.message?.includes('exceeds maximum safety threshold')) throw err;
       return null;
@@ -191,7 +214,7 @@ export function decompressBuffer(
   const tryZstd = (): Buffer | null => {
     if (!zstdSimple) return null;
     try {
-      return checkSafety(Buffer.from(zstdSimple.decompress(buf)));
+      return checkSafety(decompressZstd(buf));
     } catch (err: any) {
       if (err?.message?.includes('exceeds maximum safety threshold')) throw err;
       return null;

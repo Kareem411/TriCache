@@ -1,6 +1,7 @@
 import { CacheService } from '../cache-service';
 import { CachePriority, consoleLogger } from '../types';
 import type { ILogger } from '../types';
+import { positiveLimit, WorkLimit } from '../utils/work-limits';
 import type {
   CacheHandlerValue,
   NextCacheEntry,
@@ -56,7 +57,7 @@ export function resolveCacheLife(profileOrName?: CacheLifePreset | CacheLifeProf
 /**
  * Drain incoming web ReadableStream into a contiguous Node Buffer.
  */
-async function drainStream(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<Buffer> {
+async function drainStream(stream: ReadableStream<Uint8Array>, maxBytes: number, reserveBytes: (bytes: number) => void): Promise<Buffer> {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -67,6 +68,7 @@ async function drainStream(stream: ReadableStream<Uint8Array>, maxBytes: number)
       if (value) {
         size += value.byteLength;
         if (size > maxBytes) throw new Error('RSC stream exceeds maxStreamBytes');
+        if (value.byteLength > 0) reserveBytes(value.byteLength);
         chunks.push(Uint8Array.from(value));
       }
     }
@@ -101,13 +103,16 @@ export class TriCacheHandler {
   protected readonly cache: CacheService;
   protected readonly logger: ILogger;
   private readonly maxStreamBytes: number;
+  private readonly streamBudget: { bytes: WorkLimit; streams: WorkLimit };
+  private static readonly streamBudgets = new WeakMap<CacheService, { bytes: WorkLimit; streams: WorkLimit }>();
   private readonly pendingSets = new Map<string, { token: symbol; completion: Promise<void> }>();
   private readonly observedTags = new Map<string, { version: number; observedAt: number }>();
 
   constructor(options: NextCacheHandlerOptions = {}) {
     this.logger = options.logger ?? consoleLogger;
-    this.maxStreamBytes = options.maxStreamBytes ?? 16 * 1024 * 1024;
-    if (!Number.isFinite(this.maxStreamBytes) || this.maxStreamBytes <= 0) throw new Error('maxStreamBytes must be finite and positive');
+    this.maxStreamBytes = positiveLimit(options.maxStreamBytes, 16 * 1024 * 1024, 'maxStreamBytes');
+    const maxPendingStreamBytes = positiveLimit(options.maxPendingStreamBytes, 64 * 1024 * 1024, 'maxPendingStreamBytes');
+    const maxConcurrentStreams = positiveLimit(options.maxConcurrentStreams, 16, 'maxConcurrentStreams');
     if (options.tagStrategy && options.tagStrategy !== 'generational') throw new Error('Next.js cache handlers require tagStrategy: generational');
 
     const isBuildPhase =
@@ -123,6 +128,13 @@ export class TriCacheHandler {
       cloneStrategy: options.cloneStrategy ?? 'none',
       disableRedis: isBuildPhase ? true : options.disableRedis,
     });
+    const existing = TriCacheHandler.streamBudgets.get(this.cache);
+    if (existing && (existing.bytes.maximum !== maxPendingStreamBytes || existing.streams.maximum !== maxConcurrentStreams)) {
+      throw new Error('Next handlers sharing one cache must use the same stream admission limits');
+    }
+    this.streamBudget = existing ?? { bytes: new WorkLimit(maxPendingStreamBytes, 'Next buffered stream bytes'),
+      streams: new WorkLimit(maxConcurrentStreams, 'Next concurrent streams') };
+    TriCacheHandler.streamBudgets.set(this.cache, this.streamBudget);
   }
 
   /**
@@ -208,6 +220,8 @@ export class TriCacheHandler {
     let finish!: () => void;
     const completion = new Promise<void>(resolve => { finish = resolve; });
     this.pendingSets.set(cacheKey, { token, completion });
+    const byteReservation = this.streamBudget.bytes.reservation();
+    let releaseStream: (() => void) | undefined;
     try {
     const canCommit = this.cache.captureMutationFence(cacheKey);
     const entry = await pendingEntry;
@@ -224,8 +238,12 @@ export class TriCacheHandler {
 
     if (isStream) {
       try {
-        dataToStore = (await drainStream(dataToStore as ReadableStream<Uint8Array>, this.maxStreamBytes)).toString('base64');
+        releaseStream = this.streamBudget.streams.acquire();
+        dataToStore = (await drainStream(dataToStore as ReadableStream<Uint8Array>, this.maxStreamBytes,
+          bytes => byteReservation.grow(bytes))).toString('base64');
       } catch (streamErr) {
+        const stream = entry.value as ReadableStream<Uint8Array>;
+        if (!stream.locked) void stream.cancel(streamErr).catch(() => {});
         this.logger.debug('Next.js cacheHandler: stream drain failed mid-flight, skipping cache', {
           cacheKey,
           error: (streamErr as Error).message,
@@ -290,6 +308,8 @@ export class TriCacheHandler {
     // before Next could return revalidate:-1 and schedule their replacement.
     await this.cache.set(cacheKey, stored, remaining / 1000, undefined, { tags: [] });
     } finally {
+      byteReservation.release();
+      releaseStream?.();
       finish();
       if (this.pendingSets.get(cacheKey)?.token === token) this.pendingSets.delete(cacheKey);
     }

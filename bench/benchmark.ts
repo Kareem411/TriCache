@@ -302,6 +302,7 @@ function cleanup(...dirs: string[]): void {
 
 // Standalone L1 (pure RAM, no disk spill, no Redis)
 const l1 = new SmartMemoryCache({
+  admissionPolicy: 'adaptive',
   maxBytes:   400 * 1024 * 1024,
   maxEntries: 50_000,
   categories: {
@@ -315,6 +316,7 @@ const benchDir = makeTempDir();
 
 // CacheService instance (Redis disabled — local tiers only)
 const svc = new CacheService({
+  l1AdmissionPolicy:   'adaptive',
   disableRedis:       true,
   oomProtection:      false,  // disable OOM timer to avoid interference
   metricsIntervalMs:  0,      // no background metrics tick
@@ -327,8 +329,8 @@ const svc = new CacheService({
 //  1. Raw L1 throughput
 // ─────────────────────────────────────────────────────────────────────────────
 
-header('L1 SmartMemoryCache — raw throughput');
-note('Single-threaded JS. No await. These numbers are your absolute ceiling.');
+header('L1 SmartMemoryCache (adaptive policy) — raw throughput');
+note('Single-threaded JS, no await. Synthetic local operation timings, not a production throughput ceiling.');
 
 // Pool sizes are powers of 2 so the hot path can use a bitwise AND mask instead of
 // integer modulo. `i % n` requires a full CPU division; `i & MASK` is a single AND

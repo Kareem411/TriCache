@@ -34,7 +34,7 @@ export interface CrossRegionInvalidationEvent {
   tagVersion?: number;
   /** Timestamp when the event was created */
   timestamp: number;
-  /** Optional namespace of the origin cache */
+  /** Exact trimmed namespace of the origin cache. Omitted means the default namespace. */
   namespace?: string;
   /** Optional W3C traceparent header for distributed context propagation */
   traceparent?: string;

@@ -1,4 +1,4 @@
-import type { CacheOptions } from '../index.js';
+import type { CacheOptions } from '../types.js';
 
 export const TRICACHE_SERVICE = 'TRICACHE_SERVICE';
 export const CACHE_MANAGER = 'CACHE_MANAGER';

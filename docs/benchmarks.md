@@ -1,45 +1,97 @@
-# Benchmarks & Cloud Financial ROI
+# Benchmarks & Illustrative Cloud ROI
 
-TriCache is engineered and benchmarked against high-concurrency microservice and edge workloads.
+TriCache includes local microbenchmark runners, compression experiments, and a deterministic cost model. These serve different purposes: measured local operations are not production request benchmarks, and modeled financial results are not measured savings.
+
+> The numerical tables below are historical examples, not current guarantees. Re-run the checked-in runners with pinned package versions and record the hardware, Node.js version, configuration, and workload before publishing new results.
 
 ---
 
 ## In-Memory Warm Read Throughput
 
-Measured via native Node.js benchmarks (`pnpm bench`) with V8 garbage collection exposure on an 8-core machine:
+```bash
+pnpm bench
+pnpm bench:compression
+```
 
-| Cache Engine | Architecture | Throughput (ops/sec) | Latency (ns/op) | Allocation Overhead |
-|:---|:---|:---|:---|:---|
-| **TriCache (L1 RAM)** | **W-TinyLFU + Segmented LRU** | **2,810,000 ops/s** | **356 ns** | **0 bytes (zero-alloc)** |
-| `lru-cache` v11 | Doubly-linked list LRU | 2,150,000 ops/s | 465 ns | Minimal |
-| `@neshca/cache-handler` | In-Memory + Redis Adapter | 820,000 ops/s | 1,219 ns | Medium (wrapper overhead) |
-| `keyv` (in-memory) | Map wrapper | 1,400,000 ops/s | 714 ns | Low |
-| Single-Tier Redis | Local VPC Network Hop | 8,500 ops/s | 1,200,000 ns (1.2 ms) | Network TCP socket |
+- `bench/benchmark.ts` measures standalone L1 operations and local `CacheService` paths with Redis disabled. Its main caches explicitly select the adaptive policy; these results must not be relabeled as W-TinyLFU measurements.
+- `bench:compression` measures codec costs on specific payloads. Its `CacheService` set/get scenario disables Redis and disk; it is not a remote-storage throughput benchmark.
+- Small L1 values can be returned without unpacking or cloning the cached value. `SmartMemoryCache.get()` still returns a fresh metadata object; this is not an allocation-free cache-read guarantee.
+- Percentiles in the local runner are distributions of **batch-average operation times**, not individual HTTP-request p95/p99 latency.
 
-Warm in-memory reads in TriCache run at **2.81 million ops/sec**, bypassing V8 deserialization by referencing hot cached JS primitives.
+The previous competitor throughput table has been withdrawn; its numbers are not baselines for the comparison suite below. See the [historical benchmark archive](https://github.com/Kareem411/TriCache/blob/main/BENCHMARKS.md) for older local results.
+
+For a qualitative scorecard and the scope-limited interpretation of the historical competitor run, see [When to choose TriCache — competitive assessment](./when-to-choose.md#competitive-assessment-november-30-2026). The November 16 comparison is not a benchmark of the later `2.0.0` worktree.
+
+## Reproducible Linux Comparisons
+
+The [November 29 candidate report](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-29-candidate-improvements.md) keeps the frozen starting candidate separate from later resource-safety changes and final measurements. The seven-backend 2 KiB and 32 KiB matrices retain 42 trials each, including six ineligible churn comparisons in each matrix. Corrected overlay adds 18 eligible trials, with its failed initial attempt/smoke preserved. The 18-record outage study exited 1 with a timing-invalid capture and one control request error; spill did not pass its screen. Spill's median healthy p99/CPU costs remain material, the larger workload has substantial dispatch backlog, and no superiority claim follows.
+
+`bench/tag-refresh/PROTOCOL.md` defines a separate comparison of concurrent tagged L1 reads through the public cache API. It checks actual Redis metadata commands, request latency and Node CPU/RSS before and after tag-refresh coalescing. Results are in `bench/results-examples/2026-11-19-tag-refresh-coalescing.md`. The script is `pnpm bench:tag-refresh --control <baseline/dist/index.js> --candidate <candidate/dist/index.js>`. Its synthetic bursts characterize a specific metadata path; competitor performance and fleet behavior require separate comparisons.
+
+The repository's `bench/results-examples/2026-11-21-origin-admission.md` records an
+origin-admission prototype compared with an application-level p-limit control.
+Its frozen 45-trial run was inconclusive because six captures missed timing
+gates. The custom wrapper did not justify a native cache feature. The report
+retains every request, rejection and failed capture; it does not establish
+production performance or customer adoption.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+pnpm bench:compare:smoke
+pnpm bench:compare
+```
+
+Docker must be running. The comparison runs real HTTP/Redis/filesystem operations in fresh Linux containers, with pinned images, identical CPU/container-memory/heap ceilings, seeded request traces, and individual-request timings. The origin is a disclosed synthetic HTTP service, not a database.
+
+Backends include TriCache RAM+Redis, optional spill, and a two-tier control that reallocates the spill target to RAM; BentoCache; cache-manager with official Keyv stores; node-redis client-side caching; and pinned lru-cache plus Redis. The last two use disclosed benchmark-owned coordination wrappers. Dependencies live in a private benchmark workspace rather than TriCache's runtime dependencies. `--spill-storage=tmpfs|overlay` labels storage explicitly; neither proves physical SSD/NVMe performance.
+
+Freshness and singleflight probes, response checksums, actual Redis command counts, process/cgroup memory, CPU, queued/service latency, and disk-drain time are retained. Smoke runs and configurations failing the selected freshness/resource contract are not eligible speed comparisons. The suite is single-replica, with immutable payloads and no SWR, compression, encryption, or library backplanes: it does not evaluate framework/fleet behavior or production ROI.
+
+The methodology and artifact guide is at `bench/compare/README.md`. Each run writes a new UUID directory under `bench/results/` with exact traces, per-request samples, all trial rows, eligibility reasons, and paired differences. The command reports incomplete trials as failures.
+
+In the exploratory pressure snapshot, spill reduced Redis commands and raised tail latency and CPU. The expanded-RAM two-tier control made no measured Redis commands. The repository report includes all repetitions in `bench/results-examples/2026-11-16-pressure.md`.
+
+The write-churn experiment records stale responses, the resulting per-process invalidation fence, post-fix checks, and spill latency and CPU regressions. See `bench/results-examples/2026-11-16-churn.md` in the repository.
+
+For bottleneck diagnosis, add `--cpu-profile`. This captures the warmed measurement/drain phase in `cpu-N.cpuprofile`, with sampled self/inclusive summaries. A local inspector session is used without opening a debug port. Profiled trials are explicitly excluded from speed comparisons because profiling changes CPU/memory overhead; use a separate unprofiled run to evaluate an optimization.
+
+The spill filesystem fast-path experiment improved median CPU and p99 on the tested pressure and churn traces. See all unprofiled before/after trials, including individual regressions, in `bench/results-examples/2026-11-16-spill-fastpath.md`.
+
+## Public production-trace policy screening
+
+`pnpm bench:public-trace` compares LRU, W-TinyLFU, SIEVE, and S3-FIFO at four byte capacities on bounded windows from Twitter clusters 52 and 37. It reports read and byte miss ratios under explicit write and expiry assumptions. The repository includes setup and model details in `bench/public-trace/README.md` and results for all 48 cells in `bench/results-examples/2026-11-19-public-trace-baseline.md`. [Twitter cache-trace](https://github.com/twitter/cache-trace) · [libCacheSim](https://github.com/1a1a11a/libCacheSim)
+
+`pnpm bench:public-trace:l1` runs the projections through TriCache's own `SmartMemoryCache` with disk spill disabled. Its W-TinyLFU window is sized by entry count. The protocol is in `bench/public-trace/L1.md`. The report in `bench/results-examples/2026-11-19-public-trace-l1.md` covers misses, oversize rejections, Node process CPU, and memory.
+
+The benchmark-only S3-FIFO comparison uses the same `SmartMemoryCache` storage, codec, entry ceiling and packed-byte budget for all three Node modes. The protocol is in `bench/public-trace/S3-FIFO.md` and the no-go report is in `bench/results-examples/2026-11-19-public-trace-s3fifo.md`.
+
+`pnpm bench:public-trace:admission` traces the switch between byte-driven eviction and the full-main W-TinyLFU gate. The diagnosis and benchmark-only sketch ablation are in `bench/results-examples/2026-11-19-wtinylfu-admission.md`.
+
+`pnpm bench:public-trace:calibrate-admission` checks, with unchanged W-TinyLFU, whether fresh public traces actually bind at the entry limit and exercise the admission gate while remaining below the byte limit. The predeclared cluster 12/40 calibration selected cluster 12. The subsequent frozen held-out test of conservative sketch updates failed its acceptance screen; see `bench/results-examples/2026-11-19-entry-bound-admission.md`. Both conservative updates and S3-FIFO remain benchmark-only; production cache behavior is unchanged.
 
 ---
 
 ## Tier Latency Hierarchy
 
-![Caching Tiers Latency Hierarchy](/docs/Caching_tiers_latency_performanc…_20260910193637.jpeg)
+The tiers have different cost characteristics, not fixed latency bounds:
 
-::: details Latency Hierarchy Overview
 ```
-┌─────────────────────────────────────────────────────────────┐
-│  Tier 1: L1 RAM (W-TinyLFU)                ~350 ns          │
-│  Tier 1.5: /dev/shm (tmpfs off-heap RAM)   ~20 µs           │
-│  Tier 2: L2 Redis (Network VPC)            ~1,200 µs (1.2ms)│
-│  Tier 3: Database / Upstream API           ~50,000 µs (50ms)│
-└─────────────────────────────────────────────────────────────┘
+L1 RAM          → local lookup, admission, and optional read cloning
+L1.5 spill      → filesystem lookup, decoding, and optional crypto/compression
+L2 Redis        → commands, network latency, and optional crypto/compression
+Origin DB/API   → application-specific computation and I/O
 ```
-:::
+
+`/dev/shm` files remain charged to container memory. Disk reads and SQLite operations are synchronous; deferred writes and a latency watchdog do not guarantee an unblocked event loop. Compare total container memory and CPU budgets, not just the L1 packed-byte limit.
 
 ---
 
 ## Cloud ROI & Adversarial Simulation
 
-To evaluate real-world infrastructure impact without theoretical bias, TriCache includes a deterministic cloud simulation based on an adversarial Zipfian workload ($N = 10,000$ keys, skew $s = 0.99$, 100,000 requests, 15% novel cold-tail misses, 5% writes, 2KB payloads, seeded via Mulberry32 `0xDEADBEEF`).
+`bench/cloud-roi-simulation.ts` is a seeded **Set-based model**, not an execution of TriCache, Redis, or a filesystem. It uses a Zipfian key distribution ($N = 10,000$, skew $s = 0.99$, 100,000 requests, 15% novel cold-tail reads, 5% writes, and assumed 2KB payloads).
+
+The model assumes fixed tier latencies, FIFO-like local eviction, 1,500 L1 entries, and 4,000 spill entries. It does not simulate TTLs, concurrent singleflight, SWR, W-TinyLFU, invalidation traffic, serialization, compression, watchdogs, or additional application CPU/memory costs. A deterministic seed makes the model reproducible; it does not remove these assumptions.
 
 Run the simulation locally:
 
@@ -47,14 +99,14 @@ Run the simulation locally:
 pnpm bench:roi
 ```
 
-### 1. Operational Throughput & Tier Distribution
+### 1. Modeled Tier Distribution & Command Counts
 
-![Operational Throughput & Tier Distribution](/docs/Redis_performance_metrics_compar…_20260910193847.jpeg)
+![Illustrative modeled tier distribution](/docs/Redis_performance_metrics_compar…_20260910193847.jpeg)
 
 ::: details Throughput & Tier Distribution Data
 ```
 +--------------------------+---------------------+---------------------+
-| Metric                   | Single-Tier Redis   | TriCache 3-Tier     |
+| Metric                   | Single-Tier Model   | Three-Tier Model    |
 +--------------------------+---------------------+---------------------+
 | L1 RAM Hits              | 0 (0.0%)            | 48,455 (48.5%)      |
 | L1.5 /dev/shm Disk Hits  | 0 (0.0%)            | 14,004 (14.0%)      |
@@ -66,14 +118,14 @@ pnpm bench:roi
 ```
 :::
 
-### 2. Latency Percentile Compression
+### 2. Assumed Latency Distributions
 
-![Latency Percentile Compression](/docs/Redis_and_TriCache_performance_c…_20260910194005.jpeg)
+![Illustrative assumed latency distribution](/docs/Redis_and_TriCache_performance_c…_20260910194005.jpeg)
 
 ::: details Percentile Compression Data
 ```
 +--------------------------+---------------------+---------------------+
-| Percentile               | Single-Tier Redis   | TriCache 3-Tier     |
+| Percentile               | Single-Tier Model   | Three-Tier Model    |
 +--------------------------+---------------------+---------------------+
 | p50 (Median)             | 1.50 ms             | 0.08 ms (18.7x)     |
 | p95                      | 51.50 ms            | 50.00 ms            |
@@ -82,14 +134,16 @@ pnpm bench:roi
 ```
 :::
 
-### 3. AWS Infrastructure Financial Savings (100M req/day fleet)
+### 3. Illustrative AWS Costs (100M req/day)
 
-![AWS Infrastructure Financial Savings](/docs/Cloud_infrastructure_cost_compar…_20260910194142.jpeg)
+The calculation **assumes** that three `r6g.xlarge` nodes can be replaced by two `r6g.large` nodes. This downsizing is not derived from a capacity test. The instance rates and transfer charges are illustrative assumptions, not current pricing guidance; added pod RAM/CPU, tmpfs usage, and operational costs are excluded.
+
+![Illustrative costs with assumed Redis downsizing](/docs/Cloud_infrastructure_cost_compar…_20260910194142.jpeg)
 
 ::: details Financial Savings Breakdown
 ```
 +-------------------------------------+------------------+------------------+
-| Cloud Infrastructure Line Item      | Single-Tier      | TriCache 3-Tier  |
+| Cloud Infrastructure Line Item      | 1-Tier Model     | 3-Tier Model     |
 +-------------------------------------+------------------+------------------+
 | AWS ElastiCache Cluster Instance    | 3x r6g.xlarge    | 2x r6g.large     |
 | ElastiCache Annual Instance Cost    | $10,459.44       | $3,486.48        |
@@ -98,19 +152,21 @@ pnpm bench:roi
 +-------------------------------------+------------------+------------------+
 | TOTAL ANNUAL CLOUD INFRASTRUCTURE   | $11,146.09       | $3,744.25        |
 +-------------------------------------+------------------+------------------+
-| NET ANNUAL SAVINGS WITH TRICACHE    | ->               | $7,401.83        |
+| MODELED ANNUAL SAVINGS (ASSUMED)    | ->               | $7,401.83        |
 +-------------------------------------+------------------+------------------+
 ```
 :::
 
-### Executive Takeaway
-TriCache absorbs **51.2% of Redis command volume** directly in local RAM and `/dev/shm`, dropping median latency by **18.7×** and saving **$7,401.83/year per cluster** while protecting upstream databases from stampedes.
+### Model Takeaway
+Under the chosen assumptions, local tiers avoid **51.2% of modeled Redis commands** and the assumed cluster downsizing yields **$7,401.83/year** in modeled savings. Database-miss counts are unchanged; modeled p95/p99 change only from 51.5ms to 50ms. These results do not establish production savings, stampede protection, feasible downsizing, or an advantage over an existing two-tier cache.
+
+Before making deployment claims, compare TriCache with and without spill, plus other memory/Redis caches, using equal resource and freshness budgets. Measure individual request latency, container memory, CPU, all Redis commands, and correctness during cold starts, pressure, and failures. Report regressions as well as improvements.
 
 ---
 
 ## Granular Micro-Benchmarks
 
-Data collected via `pnpm bench` under Node.js $\ge 22$:
+The following are historical local samples. They have not been remeasured for the current implementation and do not establish allocation counts or production performance.
 
 ### 1. Bloom Filter Probe Cost
 The WASM Bloom filter is $O(k=7)$ per probe. Definite misses abort without accessing the V8 Map:
@@ -147,11 +203,11 @@ The WASM Bloom filter is $O(k=7)$ per probe. Definite misses abort without acces
 | `cache.keys()` | 26,600 ops/s | 37.53 µs | No `[key, entry]` tuple allocation |
 | `cache.values()` | 35,500 ops/s | 28.19 µs | Direct `yield*` delegation |
 | `cache.entries()` | 24,000 ops/s | 41.73 µs | Stripped namespace keys |
-| `cache.scan(fn)` | **210,000 ops/s** | **4.76 µs** | Zero-alloc direct index scan |
+| `cache.scan(fn)` | **210,000 ops/s** | **4.76 µs** | Callback-based L1 scan |
 
 ### 5. Transparent Compression Engines (Redis & Disk Tier)
 
-TriCache defaults to WebAssembly Zstandard (`zstd`) for payloads exceeding 1 KB (`compressionThresholdBytes: 1024`). Measured across 102 KB JSON catalog payloads:
+TriCache defaults to WebAssembly Zstandard (`zstd`) for payloads exceeding 1 KB (`compressionThresholdBytes: 1024`), unless a preset overrides it. The historical 102 KB JSON catalog sample below is highly compressible; its reduction ratio and CPU costs must not be generalized to all payloads above the threshold.
 
 | Algorithm | Stored Size | Reduction | Compression Speed | Compression Latency | Decompression Speed |
 |:---|:---:|:---:|:---:|:---:|:---:|
@@ -159,4 +215,3 @@ TriCache defaults to WebAssembly Zstandard (`zstd`) for payloads exceeding 1 KB 
 | `lz4` | 10,906 B | -89.6% | 4,247 ops/s | 235.5 µs | 2,704 ops/s |
 | `brotli` | 4,471 B | -95.7% | 2,180 ops/s | 458.8 µs | 6,522 ops/s |
 | `gzip` | 5,272 B | -95.0% | 1,365 ops/s | 732.8 µs | 6,749 ops/s |
-

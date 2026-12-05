@@ -21,6 +21,8 @@ import os                from 'os';
 import { CacheCodec, defaultCodec } from './codec.js';
 import type { DiskCacheEntry, ILogger, DiskBackpressureStats } from './types.js';
 import type { CacheEncryption }        from './encryption.js';
+import { encodeNamespaceSegment } from './utils/namespace-key.js';
+import { isWriteRevision } from './utils/write-revision.js';
 import {
   compressWithHeader,
   decompressWithHeader,
@@ -44,6 +46,7 @@ export class BoundedDiskQueue {
   private consecutiveFailures = 0;
   private circuitState: 'closed' | 'open' | 'half-open' = 'closed';
   private lastStateChangeMonotonic = performance.now();
+  private readonly idleWaiters = new Set<() => void>();
 
   constructor(
     private readonly maxConcurrent: number = Math.min(4, Math.max(1, Math.floor((os?.availableParallelism?.() ?? 4) / 4))),
@@ -71,6 +74,30 @@ export class BoundedDiskQueue {
     // Transfer the reservation so newly arriving calls cannot steal a queued slot.
     if (next) next(true);
     else this.active--;
+    if (this.active === 0 && this.queue.length === 0) {
+      for (const resolve of this.idleWaiters) resolve();
+      this.idleWaiters.clear();
+    }
+  }
+
+  /** Wait for physical work, not caller promises that may already have timed out. */
+  async drain(timeoutMs = 8_000): Promise<boolean> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error('Drain timeout must be finite and non-negative');
+    if (this.active === 0 && this.queue.length === 0) return true;
+    return new Promise<boolean>(resolve => {
+      let settled = false;
+      const finish = (idle: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.idleWaiters.delete(onIdle);
+        resolve(idle);
+      };
+      const onIdle = () => finish(true);
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      this.idleWaiters.add(onIdle);
+      if (this.active === 0 && this.queue.length === 0) onIdle();
+    });
   }
 
   public async schedule<T>(task: () => Promise<T>): Promise<T | null> {
@@ -157,6 +184,19 @@ export class BoundedDiskQueue {
     };
   }
 
+  /** Resolve when every admitted physical task, including timed-out callers, settles. */
+  public whenIdle(): Promise<void> {
+    if (this.active === 0 && this.queue.length === 0) return Promise.resolve();
+    return new Promise(resolve => {
+      const onIdle = () => {
+        this.idleWaiters.delete(onIdle);
+        resolve();
+      };
+      this.idleWaiters.add(onIdle);
+      if (this.active === 0 && this.queue.length === 0) onIdle();
+    });
+  }
+
   public reset(): void {
     this.consecutiveFailures = 0;
     this.circuitState = 'closed';
@@ -227,7 +267,7 @@ const DISK_TIER_VERSION = 1;
  */
 export function resolveDefaultDiskDir(namespace?: string, logger?: ILogger): { dir: string; isShm: boolean } {
   const ns = namespace?.trim() ?? '';
-  const nsDir = ns ? `tricache-disk-${ns}` : 'tricache-disk';
+  const nsDir = `tricache-disk-v3-${encodeNamespaceSegment(ns)}`;
 
   if (process.platform === 'linux') {
     const shmPath = '/dev/shm';
@@ -297,9 +337,12 @@ export class DiskTier {
   private reservedFiles = 0;
   private saveSequence = 0;
   private epoch = 0;
-  private readonly pendingSaves = new Map<string, { token: symbol; setAt: number }>();
+  private readonly pendingSaves = new Map<string, { token: symbol; setAt: number; revision?: string }>();
   private closed = false;
   private readonly invalidatedKeys = new Set<string>();
+  /** Hash buckets are bounded to 256; successful creation can be reused between spills. */
+  private readonly readyBuckets = new Set<string>();
+  private readonly pendingBuckets = new Map<string, Promise<void>>();
   /** Next bucket index (0–255) for the staggered janitor wheel. */
   private _nextJanitorBucket = 0;
 
@@ -347,6 +390,21 @@ export class DiskTier {
     } catch (err) {
       this.opts.logger.warn('DiskTier: cannot create cache dir', { dir: this.opts.dir, error: (err as Error).message });
     }
+  }
+
+  private ensureBucket(hash: string): Promise<void> {
+    const bucket = hash.slice(0, 2);
+    if (this.readyBuckets.has(bucket)) return Promise.resolve();
+    const pending = this.pendingBuckets.get(bucket);
+    if (pending) return pending;
+    const creation = Promise.resolve().then(async () => {
+      await fs.promises.mkdir(path.join(this.opts.dir, bucket), { recursive: true });
+      if (!this.closed) this.readyBuckets.add(bucket);
+    }).finally(() => {
+      if (this.pendingBuckets.get(bucket) === creation) this.pendingBuckets.delete(bucket);
+    });
+    this.pendingBuckets.set(bucket, creation);
+    return creation;
   }
 
   /**
@@ -461,12 +519,18 @@ export class DiskTier {
    *
    * 12 hex digits ≈ 6 bytes ≈ year 10889 max.  Padded so length is always 77 chars.
    */
-  private hashToWritePath(hash: string, expiresAt: number, setAt?: number): string {
+  private hashToWritePath(hash: string, expiresAt: number, setAt?: number, revision?: string): string {
     const expiry = Math.floor(expiresAt).toString(16).padStart(12, '0');
     if (setAt === undefined) return path.join(this.opts.dir, hash.slice(0, 2), `${hash}_${expiry}`);
     const written = Math.floor(setAt).toString(16).padStart(12, '0');
     const sequence = (++this.saveSequence).toString(16).padStart(12, '0');
-    return path.join(this.opts.dir, hash.slice(0, 2), `${hash}_${expiry}_${written}_${sequence}_${crypto.randomBytes(6).toString('hex')}`);
+    const identity = revision ? this.revisionSuffix(revision) : '';
+    return path.join(this.opts.dir, hash.slice(0, 2), `${hash}_${expiry}_${written}_${sequence}_${crypto.randomBytes(6).toString('hex')}${identity}`);
+  }
+
+  /** Fixed, path-safe suffix lets cleanup select a revision without decoding its payload. */
+  private revisionSuffix(revision: string): string {
+    return `_r${crypto.createHash('sha256').update(revision).digest('hex')}`;
   }
 
   private findFilePaths(hash: string): string[] {
@@ -558,9 +622,9 @@ export class DiskTier {
    * magic + plaintext expiresAt live in the outer 16-byte header written by `save`).
    * Returns the buffer unchanged when no encryption instance is configured.
    */
-  private encryptV2(data: Buffer): Buffer {
+  private encryptV2(data: Buffer, key: string): Buffer {
     if (!this.opts.encryption) return data;
-    return this.opts.encryption.encryptBuffer(data);
+    return this.opts.encryption.encryptBuffer(data, JSON.stringify(['tricache-disk-v2', key]));
   }
 
   /**
@@ -569,9 +633,9 @@ export class DiskTier {
    * CacheEncryption blob (IV|TAG|CT for GCM, IV|CT for CTR, key⊕data for XOR);
    * without one the payload is raw msgpack.
    */
-  private decryptV2(inner: Buffer): Buffer {
+  private decryptV2(inner: Buffer, key: string): Buffer {
     if (!this.opts.encryption) return inner;
-    return this.opts.encryption.decryptBuffer(inner);
+    return this.opts.encryption.decryptBuffer(inner, JSON.stringify(['tricache-disk-v2', key]));
   }
 
   // ── Public API ────────────────────────────────────────────────────────────
@@ -579,19 +643,20 @@ export class DiskTier {
   /**
    * Spill an evicted L1 entry to disk.
    *
-   * Returns a Promise that resolves when the file is durably written. Callers
+   * Returns after the queue caller completes or times out; this is not an fsync
+   * durability guarantee. drain() separately waits for physical work. Callers
    * that treat the spill as fire-and-forget should do:
    *   `void disk.save(key, entry)`
    *
    * Implementation notes:
-   *  - pack() + AES-256-GCM encrypt run synchronously — both are pure CPU,
-   *    sub-millisecond for entries up to diskEntryMaxBytes, and do not block
-   *    on any external resource.
-   *  - The actual write syscall (mkdir + writeFile) is async via fs.promises,
-   *    so the Node.js event loop is never stalled waiting for disk I/O.
+   *  - Serialization/compression/encryption run synchronously; CPU cost depends
+   *    on payload shape and size. Index and version-cleanup work can also block.
+   *  - Staging writes and rename use fs.promises. Bucket creation is coalesced,
+   *    and failed staging cleanup has one owner in the physical task's finally.
    */
   async save(key: string, entry: DiskCacheEntry): Promise<void> {
     if (this.closed || this.diskQueue.isSaturated) return;
+    if (entry.revision !== undefined && !isWriteRevision(entry.revision)) return;
     if (this.isForbidden(key)) return;
     if (entry.expiresAt <= Date.now()) return;
 
@@ -642,7 +707,7 @@ export class DiskTier {
       const header = Buffer.allocUnsafe(V2_HEADER_LEN);
       DISK_MAGIC_V2.copy(header, 0);
       header.writeBigUInt64LE(BigInt(Math.floor(entry.expiresAt)), 8);
-      final = Buffer.concat([header, this.encryptV2(toEncrypt)]);
+      final = Buffer.concat([header, this.encryptV2(toEncrypt, key)]);
       if (final.length > this.opts.entryMaxBytes || this.diskUsageBytes + this.reservedBytes + final.length > this.opts.maxBytes) return;
     } catch (err) {
       this.opts.logger.debug('DiskTier: pack/encrypt failed', { key: key.slice(0, 50), error: (err as Error).message });
@@ -653,11 +718,11 @@ export class DiskTier {
     const hash     = this.keyToHash(key);
     const setAt = entry.setAt ?? Date.now();
     if ((this.pendingSaves.get(key)?.setAt ?? 0) > setAt) return;
-    const filePath = this.hashToWritePath(hash, entry.expiresAt, setAt);
+    const filePath = this.hashToWritePath(hash, entry.expiresAt, setAt, entry.revision);
     const tmpPath  = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     const token = Symbol(key);
     const epoch = this.epoch;
-    this.pendingSaves.set(key, { token, setAt });
+    this.pendingSaves.set(key, { token, setAt, revision: entry.revision });
     const current = () => !this.closed && this.epoch === epoch && this.pendingSaves.get(key)?.token === token;
     let started = false;
     let released = false;
@@ -680,12 +745,25 @@ export class DiskTier {
 
     const result = await this.diskQueue.schedule(async () => {
       started = true;
+      let cleanupTemporary = false;
       try {
         if (!current()) return false;
         const previous = this.findFilePath(hash);
         if (previous && this.fileWrittenAt(previous) > setAt) return false;
-        await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-        await fs.promises.writeFile(tmpPath, final, { mode: 0o600 });
+        await this.ensureBucket(hash);
+        if (!current()) return false;
+        cleanupTemporary = true; // A failed write can still leave a partial staging file.
+        try {
+          await fs.promises.writeFile(tmpPath, final, { mode: 0o600 });
+        } catch (writeError: unknown) {
+          // Another process/operator may remove a known bucket. Retry once after
+          // invalidating its cached readiness; do not retry other filesystem errors.
+          if ((writeError as { code?: string })?.code !== 'ENOENT' || !current()) throw writeError;
+          this.readyBuckets.delete(hash.slice(0, 2));
+          await this.ensureBucket(hash);
+          if (!current()) return false;
+          await fs.promises.writeFile(tmpPath, final, { mode: 0o600 });
+        }
         if (!current()) return false;
 
         // Atomic rename with micro-retry loop for Windows NTFS handle release
@@ -700,6 +778,7 @@ export class DiskTier {
             throw renameErr;
           }
         }
+        cleanupTemporary = false; // Successful rename consumed the staging path.
 
         if (!current()) {
           try { await fs.promises.unlink(filePath); } catch { /* already removed */ }
@@ -723,12 +802,13 @@ export class DiskTier {
         this.opts.logger.debug('DiskTier: entry saved', { key: key.slice(0, 50), bytes: final.length });
         return true;
       } catch (err) {
-        try { await fs.promises.unlink(tmpPath); } catch { /* ignore if already gone/failed */ }
         if (accounted) this.removeFile(filePath);
         this.opts.logger.debug('DiskTier: save failed', { key: key.slice(0, 50), error: (err as Error).message });
         throw err;
       } finally {
-        try { await fs.promises.unlink(tmpPath); } catch { /* renamed, removed, or never created */ }
+        if (cleanupTemporary) {
+          try { await fs.promises.unlink(tmpPath); } catch { /* removed, partially created, or never created */ }
+        }
         releaseReservation();
         if (this.invalidatedKeys.has(key) && !this.pendingSaves.has(key)) this.delete(key, true);
       }
@@ -793,6 +873,7 @@ export class DiskTier {
       if (stat.size > this.opts.entryMaxBytes) {
         fs.unlinkSync(filePath);
         this.diskUsageBytes -= Math.min(this.diskUsageBytes, stat.size);
+        this.fileCount = Math.max(0, this.fileCount - 1);
         if (this._db) this._stmtDelete!.run(hash);
         return null;
       }
@@ -801,28 +882,7 @@ export class DiskTier {
       // Delete immediately — entry will be promoted back to L1
       for (const storedPath of this.findFilePaths(hash)) this.removeFile(storedPath);
       if (this._db) this._stmtDelete!.run(hash);
-
-      let decrypted: Buffer;
-      if (raw.length >= V2_HEADER_LEN && raw.subarray(0, 8).equals(DISK_MAGIC_V2)) {
-        // V2/V3: quick expiry guard from plaintext header before paying decrypt cost
-        const expiresAt = Number(raw.readBigUInt64LE(8));
-        if (expiresAt <= Date.now()) return null;
-        try { decrypted = this.decryptV2(raw.subarray(V2_HEADER_LEN)); } catch { return null; }
-      } else {
-        // V1 / legacy unencrypted — backward compat
-        try { decrypted = this.decrypt(raw); } catch { return null; }
-      }
-
-      const uncompressed = decompressWithHeader(decrypted, this.opts.compression ?? 'brotli');
-      const payload = this.codec.decode(uncompressed) as DiskPayload;
-      if (!payload || payload.version !== DISK_TIER_VERSION || payload.key !== key) return null;
-      if (payload.entry.expiresAt <= Date.now()) return null;
-
-      const entry = payload.entry;
-      if (entry.data instanceof Uint8Array) entry.data = Buffer.from(entry.data);
-
-      this.opts.logger.debug('DiskTier: hit (→L1)', { key: key.slice(0, 50), ageMs: Date.now() - payload.writtenAt });
-      return entry;
+      return this.decodeLoadedPayload(key, raw);
     } catch (err) {
       if (this._db) try { this._stmtDelete!.run(hash); } catch { /* ok */ }
       this.opts.logger.debug('DiskTier: load failed', { key: key.slice(0, 50), error: (err as Error).message });
@@ -830,10 +890,152 @@ export class DiskTier {
     }
   }
 
+  /**
+   * Async variant of load() for the SQLite-indexed path.
+   *
+   * Disk hits sit directly on the request path in front of Redis. The sync
+   * load() above blocks the event loop for readdir/stat/read/unlink; under
+   * concurrent pressure those small stalls add up to tail latency. This
+   * variant keeps the same consume-on-read and validation semantics but uses
+   * fs.promises, and only removes the indexed file instead of scanning the
+   * whole bucket. Superseded files remain unreachable through the index and
+   * are removed by the existing expiry janitor.
+   *
+   * File-only mode (no node:sqlite) falls back to the synchronous path.
+   */
+  async loadAsync(key: string): Promise<DiskCacheEntry | null> {
+    if (this.invalidatedKeys.has(key) || this.closed) return null;
+    if (this.isForbidden(key)) return null;
+    this.ensureDir();
+    if (!this.dirReady) return null;
+    if (!this._db) return this.load(key);
+
+    const hash = this.keyToHash(key);
+    let row: { file_path: string; expires_at: number } | undefined;
+    try {
+      row = this._stmtSelect!.get(hash) as { file_path: string; expires_at: number } | undefined;
+    } catch { return null; }
+    if (!row) return null;
+
+    if (row.expires_at <= Date.now()) {
+      if (this.deleteIndexRowIfCurrent(hash, row.file_path)) {
+        try {
+          const stat = await fs.promises.stat(row.file_path);
+          await fs.promises.unlink(row.file_path);
+          this.diskUsageBytes = Math.max(0, this.diskUsageBytes - stat.size);
+          this.fileCount = Math.max(0, this.fileCount - 1);
+        } catch { /* already gone */ }
+      }
+      return null;
+    }
+
+    let raw: Buffer;
+    try {
+      // Match the synchronous loader's admission check before allocating the payload.
+      const stat = await fs.promises.stat(row.file_path);
+      if (stat.size > this.opts.entryMaxBytes) {
+        if (this.deleteIndexRowIfCurrent(hash, row.file_path)) {
+          try {
+            await fs.promises.unlink(row.file_path);
+            this.diskUsageBytes = Math.max(0, this.diskUsageBytes - stat.size);
+            this.fileCount = Math.max(0, this.fileCount - 1);
+          } catch { /* already removed by another path */ }
+        }
+        return null;
+      }
+      raw = await fs.promises.readFile(row.file_path);
+    } catch {
+      // A newer spill may have replaced the row while readFile() ran. Only
+      // remove the row when it still describes the file that failed to read.
+      this.deleteIndexRowIfCurrent(hash, row.file_path);
+      return null;
+    }
+
+    // Consume the indexed file. Only the caller that still owns the row removes
+    // the file and adjusts accounting; a newer spill may have replaced it while
+    // readFile() ran, and that newer entry must remain readable.
+    if (this.deleteIndexRowIfCurrent(hash, row.file_path)) {
+      try {
+        await fs.promises.unlink(row.file_path);
+        this.diskUsageBytes = Math.max(0, this.diskUsageBytes - raw.length);
+        this.fileCount = Math.max(0, this.fileCount - 1);
+      } catch { /* already removed by another path */ }
+    }
+
+    // Recheck in case the file grew after stat() or the limit changed while reading.
+    if (raw.length > this.opts.entryMaxBytes) return null;
+
+    try {
+      return this.decodeLoadedPayload(key, raw);
+    } catch (err) {
+      this.opts.logger.debug('DiskTier: load failed', { key: key.slice(0, 50), error: (err as Error).message });
+      return null;
+    }
+  }
+
+  /**
+   * Delete the index row for `hash` only if it still points at `filePath`.
+   * The check and delete are synchronous, so a newer spill cannot slip between
+   * them. Returns true when this caller removed the row.
+   */
+  private deleteIndexRowIfCurrent(hash: string, filePath: string): boolean {
+    try {
+      const latest = this._stmtSelect!.get(hash) as { file_path: string } | undefined;
+      if (latest?.file_path !== filePath) return false;
+      this._stmtDelete!.run(hash);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Decode and validate a raw disk payload. Callers own file cleanup. */
+  private decodeLoadedPayload(key: string, raw: Buffer): DiskCacheEntry | null {
+    let decrypted: Buffer;
+    if (raw.length >= V2_HEADER_LEN && raw.subarray(0, 8).equals(DISK_MAGIC_V2)) {
+      // V2/V3: quick expiry guard from plaintext header before paying decrypt cost
+      const expiresAt = Number(raw.readBigUInt64LE(8));
+      if (expiresAt <= Date.now()) return null;
+      try { decrypted = this.decryptV2(raw.subarray(V2_HEADER_LEN), key); } catch { return null; }
+    } else {
+      // V1 / legacy unencrypted — backward compat
+      try { decrypted = this.decrypt(raw); } catch { return null; }
+    }
+
+    const uncompressed = decompressWithHeader(decrypted, this.opts.compression ?? 'brotli');
+    const payload = this.codec.decode(uncompressed) as DiskPayload;
+    if (!payload || payload.version !== DISK_TIER_VERSION || payload.key !== key) return null;
+    if (payload.entry.revision !== undefined && !isWriteRevision(payload.entry.revision)) return null;
+    if (payload.entry.expiresAt <= Date.now()) return null;
+
+    const entry = payload.entry;
+    if (entry.data instanceof Uint8Array) entry.data = Buffer.from(entry.data);
+
+    this.opts.logger.debug('DiskTier: hit (→L1)', { key: key.slice(0, 50), ageMs: Date.now() - payload.writtenAt });
+    return entry;
+  }
+
   /** Synchronously fence queued/running saves while leaving filesystem cleanup deferred. */
   invalidate(key: string): void {
     this.pendingSaves.delete(key);
     this.invalidatedKeys.add(key);
+  }
+
+  /** Cancel and remove only the observed write; newer pending or stored spills survive. */
+  deleteIfRevision(key: string, revision: string): void {
+    if (this.closed || !isWriteRevision(revision)) return;
+    if (this.pendingSaves.get(key)?.revision === revision) this.pendingSaves.delete(key);
+    const hash = this.keyToHash(key);
+    const suffix = this.revisionSuffix(revision);
+    const files = new Set(this.findFilePaths(hash));
+    if (this._db) {
+      const row = this._stmtSelect!.get(hash) as { file_path: string } | undefined;
+      if (row?.file_path.endsWith(suffix)) {
+        files.add(row.file_path);
+        this._stmtDelete!.run(hash);
+      }
+    }
+    for (const file of files) if (file.endsWith(suffix)) this.removeFile(file);
   }
 
   /** Delete all versions; deferred cleanup must not cancel a newer save. */
@@ -1199,20 +1401,28 @@ export class DiskTier {
         while (!this.closed && this.diskUsageBytes > targetBytes) {
           const rows = this._stmtPruneChunk.all() as Array<{ key_hash: string; file_path: string; size: number }>;
           if (!rows || rows.length === 0) break;
+          let progress = 0;
 
           for (const row of rows) {
+            let removed = false;
             try {
               fs.unlinkSync(row.file_path);
-            } catch { /* already gone */ }
+              removed = true;
+            } catch (error) {
+              // Only ENOENT proves the indexed file no longer occupies storage.
+              if ((error as { code?: string }).code !== 'ENOENT') continue;
+            }
+            try { this._stmtDelete!.run(row.key_hash); }
+            catch { continue; } // Keep conservative accounting if index cleanup fails.
             this.diskUsageBytes -= Math.min(this.diskUsageBytes, row.size);
             this.fileCount = Math.max(0, this.fileCount - 1);
-            this._entriesPruned++;
-            prunedInThisRound++;
-            try { this._stmtDelete!.run(row.key_hash); } catch { /* ok */ }
+            progress++;
+            if (removed) { this._entriesPruned++; prunedInThisRound++; }
 
             if (this.diskUsageBytes <= targetBytes) break;
           }
 
+          if (progress === 0) break; // Permission/read-only errors must not create a retry loop.
           if (this.diskUsageBytes > targetBytes) {
             await new Promise<void>(resolve => setImmediate(resolve));
           }
@@ -1222,6 +1432,7 @@ export class DiskTier {
           const files = this.walkCacheFiles();
           if (files.length === 0) break;
           const chunk = files.slice(0, 500);
+          let progress = 0;
 
           for (const filePath of chunk) {
             try {
@@ -1231,11 +1442,13 @@ export class DiskTier {
               this.fileCount = Math.max(0, this.fileCount - 1);
               this._entriesPruned++;
               prunedInThisRound++;
+              progress++;
             } catch { /* already gone */ }
 
             if (this.diskUsageBytes <= targetBytes) break;
           }
 
+          if (progress === 0) break;
           if (this.diskUsageBytes > targetBytes) {
             await new Promise<void>(resolve => setImmediate(resolve));
           }
@@ -1309,6 +1522,31 @@ export class DiskTier {
     return this.diskQueue;
   }
 
+  /** Wait for admitted physical spill tasks, including work past its caller timeout. */
+  async drain(timeoutMs = 8_000): Promise<boolean> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error('Drain timeout must be finite and non-negative');
+    const deadline = performance.now() + timeoutMs;
+    while (true) {
+      const remaining = Math.max(0, deadline - performance.now());
+      if (!await this.diskQueue.drain(remaining)) return false;
+      // Slot release precedes save() reservation cleanup in its continuation.
+      if (this.pendingSaves.size === 0 && this.diskQueue.getStats().activeWrites === 0 &&
+          this.diskQueue.getStats().pendingWrites === 0) return true;
+      if (performance.now() >= deadline) return false;
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  }
+
+  /** Wait unboundedly for physical writes and their reservation cleanup before closing the index. */
+  async whenIdle(): Promise<void> {
+    while (true) {
+      await this.diskQueue.whenIdle();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (this.pendingSaves.size === 0 && this.pendingBuckets.size === 0 &&
+          this.diskQueue.getStats().activeWrites === 0 && this.diskQueue.getStats().pendingWrites === 0) return;
+    }
+  }
+
   /** Whether a SQLite metadata index is active ('sqlite') or the disk is scanned directly ('file-only'). */
   get indexMode(): 'sqlite' | 'file-only' {
     return this._db ? 'sqlite' : 'file-only';
@@ -1320,6 +1558,8 @@ export class DiskTier {
     this.epoch++;
     this.pendingSaves.clear();
     this.invalidatedKeys.clear();
+    this.readyBuckets.clear();
+    this.pendingBuckets.clear();
     if (this._db) {
       try { this._db.close(); } catch { /* ok */ }
       this._db = this._stmtInsert = this._stmtSelect = this._stmtDelete =

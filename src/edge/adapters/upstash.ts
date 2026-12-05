@@ -7,9 +7,11 @@ import type { IEdgeRemoteStorage, UpstashRedisOptions } from '../types';
  * Communicates over HTTPS REST with zero native socket dependencies.
  */
 export class UpstashRedisAdapter implements IEdgeRemoteStorage {
+  readonly tagConsistency = 'atomic' as const;
   private readonly baseUrl: string;
   private readonly token: string;
   private readonly customFetch: typeof globalThis.fetch;
+  private readonly dangerouslyFlushDatabase: boolean;
 
   constructor(options: UpstashRedisOptions) {
     if (!options?.url || !options?.token) {
@@ -18,6 +20,7 @@ export class UpstashRedisAdapter implements IEdgeRemoteStorage {
     this.baseUrl = options.url.replace(/\/+$/, '');
     this.token = options.token;
     this.customFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.dangerouslyFlushDatabase = options.dangerouslyFlushDatabase ?? false;
   }
 
   private async _executeCommand<T = unknown>(command: unknown[]): Promise<T> {
@@ -107,32 +110,45 @@ export class UpstashRedisAdapter implements IEdgeRemoteStorage {
     }
   }
 
+  async *scanKeys(prefix: string): AsyncIterable<string> {
+    const pattern = prefix.replaceAll('\\', '\\\\').replaceAll('*', '\\*')
+      .replaceAll('?', '\\?').replaceAll('[', '\\[').replaceAll(']', '\\]') + '*';
+    let cursor = '0';
+    do {
+      const result = await this._executeCommand<[string, string[]]>(['SCAN', cursor, 'MATCH', pattern, 'COUNT', 256]);
+      if (!Array.isArray(result) || !Array.isArray(result[1])) throw new Error('Invalid Upstash SCAN response');
+      cursor = String(result[0]);
+      for (const key of result[1]) if (key.startsWith(prefix)) yield key;
+    } while (cursor !== '0');
+  }
+
   async clear(prefix?: string): Promise<void> {
-    if (prefix) {
-      const pattern = prefix.endsWith('*') ? prefix : `${prefix}*`;
-      const keys = await this._executeCommand<string[]>(['KEYS', pattern]);
-      if (Array.isArray(keys) && keys.length > 0) {
-        await this._executeCommand(['DEL', ...keys]);
-      }
-    } else {
+    if (!prefix) {
+      if (!this.dangerouslyFlushDatabase) throw new Error('Unscoped Upstash clear requires dangerouslyFlushDatabase: true');
       await this._executeCommand(['FLUSHDB']);
+      return;
     }
+    let keys: string[] = [];
+    for await (const key of this.scanKeys(prefix)) {
+      keys.push(key);
+      if (keys.length === 256) { await this._executeCommand(['DEL', ...keys]); keys = []; }
+    }
+    if (keys.length) await this._executeCommand(['DEL', ...keys]);
   }
 
   async incrementTagVersion(tag: string): Promise<number> {
-    const res = await this._executeCommand<number>(['INCR', `tag_ver:${tag}`]);
+    const res = await this._executeCommand<number>(['INCR', tag]);
     return typeof res === 'number' ? res : 1;
   }
 
   async getTagVersion(tag: string): Promise<number> {
-    const res = await this._executeCommand<string | null>(['GET', `tag_ver:${tag}`]);
+    const res = await this._executeCommand<string | null>(['GET', tag]);
     return res ? parseInt(res, 10) || 1 : 1;
   }
 
   async batchGetTagVersions(tags: string[]): Promise<Record<string, number>> {
     if (tags.length === 0) return {};
-    const keys = tags.map(t => `tag_ver:${t}`);
-    const res = await this.mget(keys);
+    const res = await this.mget(tags);
     const result: Record<string, number> = {};
     for (let i = 0; i < tags.length; i++) {
       const raw = res[i];

@@ -78,7 +78,13 @@ export function buildDeterministicKey(req: any, options?: KeyDerivationOptions):
     }
   }
 
+  // Forwarded headers require an application-owned trusted-proxy policy.
+  const authority = readHttpHeader(req.headers, ':authority') ?? readHttpHeader(req.headers, 'host');
+  if (authority != null && (typeof authority !== 'string' || /[\s/\\?#@]/.test(authority))) {
+    throw new TypeError('HTTP cache authority must be a single valid host header');
+  }
   let key = `http:${method}:${path}`;
+  if (authority) key += `|host:${encodeURIComponent(authority.toLowerCase())}`;
   if (queryString) {
     key += `?${queryString}`;
   }

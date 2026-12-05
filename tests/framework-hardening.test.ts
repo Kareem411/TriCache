@@ -11,6 +11,7 @@ import { createExpressMiddleware } from '../src/http/express.js';
 import { cacheMiddleware } from '../src/hono/index.js';
 import type { ICacheMeter, ICacheTracer } from '../src/types.js';
 import { MemoryRedis } from './helpers/memory-redis.js';
+import { namespaceKey } from '../src/utils/namespace-key.js';
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 const caches: CacheService[] = [];
@@ -140,10 +141,10 @@ describe('Native Next.js CacheHandler contract', () => {
 describe('Edge cache production hardening', () => {
   it('does not use an isolate-local Bloom filter to reject peer-written remote keys', async () => {
     const { storage, data, calls } = remote();
-    data.set('external', JSON.stringify('peer-value'));
+    data.set(namespaceKey('', 'external'), JSON.stringify('peer-value'));
     const cache = new EdgeCacheService({ remoteStorage: storage, bloomFilter: true });
     expect(await cache.get('external')).toBe('peer-value');
-    expect(calls).toContain('get external');
+    expect(calls).toContain(`get ${namespaceKey('', 'external')}`);
   });
 
   it('only trusts Bloom negatives after an explicit complete-keyset opt-in', async () => {

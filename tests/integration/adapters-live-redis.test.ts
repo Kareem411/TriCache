@@ -2,7 +2,7 @@
  * LIVE-Redis integration tests.
  *
  * These exercise the real ioredis → RESP paths that every other suite stubs
- * out: hash envelopes {d, t, tv}, SET NX EX + Lua release, pub/sub delivery,
+ * out: hash envelopes {d, t, r, tv}, SET NX EX + Lua release, pub/sub delivery,
  * SCAN-based warming, and the adapters' L2 round-trips.
  *
  * Skipped automatically when no Redis is reachable (local dev without Docker,
@@ -11,9 +11,11 @@
  */
 import { describe, it, expect } from 'vitest';
 import { CacheService } from '../../src/cache-service.js';
+import { CacheCodec } from '../../src/codec.js';
 import { withTriCache } from '../../src/prisma/index.js';
 import { withCache } from '../../src/drizzle/index.js';
 import { NS, makeSvc, probe, redisUp, waitFor } from './redis-fixture.js';
+import { namespaceKey } from '../../src/utils/namespace-key.js';
 
 const d = redisUp ? describe : describe.skip;
 
@@ -24,11 +26,13 @@ d('LIVE Redis — core three-tier behavior', () => {
     cache = makeSvc({ tagStrategy: 'generational' });
     await cache.set('live:user:1', { name: 'Layla', roles: ['admin'] }, 120, undefined, { tags: ['users'] });
 
-    const raw = await probe!.hGetAll(`${NS}:live:user:1`);
-    expect(Object.keys(raw).sort()).toEqual(['d', 'e', 't', 'tags', 'tv']);
+    const raw = await probe!.hGetAll(namespaceKey(NS, 'live:user:1'));
+    expect(Object.keys(raw).sort()).toEqual(['d', 'e', 'r', 't', 'tags', 'tv']);
     expect(Number(raw.e)).toBeGreaterThan(Date.now());
-    expect(JSON.parse(raw.d)).toEqual({ name: 'Layla', roles: ['admin'] });
+    expect(raw.d).toMatch(/^mpk:v1:/);
+    expect(new CacheCodec().decode(Buffer.from(raw.d.slice('mpk:v1:'.length), 'base64'))).toEqual({ name: 'Layla', roles: ['admin'] });
     expect(Number.isInteger(Number(raw.t))).toBe(true);
+    expect(raw.r).toEqual(expect.any(String));
     expect(JSON.parse(raw.tv)).toHaveProperty('users');
 
     // Fresh instance, cold L1 — must come back from real Redis
@@ -44,10 +48,10 @@ d('LIVE Redis — core three-tier behavior', () => {
   it('delete() removes the key cluster-wide; next get() refetches', async () => {
     cache = makeSvc();
     await cache.set('live:del:1', { v: 'x' }, 60);
-    expect(await probe!.exists(`${NS}:live:del:1`)).toBe(1);
+    expect(await probe!.exists(namespaceKey(NS, 'live:del:1'))).toBe(1);
 
     await cache.delete('live:del:1');
-    expect(await probe!.exists(`${NS}:live:del:1`)).toBe(0);
+    expect(await probe!.exists(namespaceKey(NS, 'live:del:1'))).toBe(0);
 
     let fetches = 0;
     const got = await cache.get('live:del:1', async () => { fetches++; return { v: 'fresh' }; }, 60);

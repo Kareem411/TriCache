@@ -26,6 +26,12 @@ function makeEntry(value: string, ttlMs = 60_000): SmartCacheEntry {
   };
 }
 
+async function saveForInspection(tier: DiskTier, key: string, entry: SmartCacheEntry): Promise<void> {
+  await tier.save(key, entry);
+  // save() bounds caller latency; drain() waits for the physical file and index.
+  expect(await tier.drain()).toBe(true);
+}
+
 describe('DiskTier', () => {
   let dir: string;
   let disk: DiskTier;
@@ -35,7 +41,11 @@ describe('DiskTier', () => {
     disk = new DiskTier({ dir, maxBytes: 10 * 1024 * 1024, entryMaxBytes: 1024 * 1024, forbiddenPrefixes: [], logger: consoleLogger });
   });
 
-  afterEach(() => { try { rmSync(dir, { recursive: true, force: true }); } catch {} });
+  afterEach(async () => {
+    expect(await disk.drain()).toBe(true);
+    disk.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  });
 
   it('returns null for a key not on disk', () => {
     expect(disk.load('ghost')).toBeNull();
@@ -43,28 +53,95 @@ describe('DiskTier', () => {
 
   it('persists and reloads a value', async () => {
     const entry = makeEntry('hello world');
-    await disk.save('key1', entry);
+    await saveForInspection(disk, 'key1', entry);
     const loaded = disk.load('key1');
     expect(loaded).not.toBeNull();
     expect(unpack(loaded!.data as Buffer)).toBe('hello world');
   });
 
+  it('loadAsync persists, reloads and consumes a value', async () => {
+    await saveForInspection(disk, 'async-key', makeEntry('async hello'));
+    const loaded = await disk.loadAsync('async-key');
+    expect(loaded).not.toBeNull();
+    expect(unpack(loaded!.data as Buffer)).toBe('async hello');
+    // A disk hit is promoted back to L1, so the file must not be served twice.
+    expect(await disk.loadAsync('async-key')).toBeNull();
+    expect(disk.stats.files).toBe(0);
+  });
+
+  it('loadAsync returns null for a missing key', async () => {
+    expect(await disk.loadAsync('async-ghost')).toBeNull();
+  });
+
+  it('loadAsync returns null and removes an expired entry', async () => {
+    await saveForInspection(disk, 'async-expired', makeEntry('gone', 1));
+    await new Promise(r => setTimeout(r, 20));
+    expect(await disk.loadAsync('async-expired')).toBeNull();
+    expect(disk.stats.files).toBe(0);
+  });
+
+  it.each([true, false])('loadAsync rejects oversized files before reading their payload (SQLite allowed: %s)', async sqlite => {
+    if (!sqlite) (disk as unknown as { _initSqlite(): void })._initSqlite = () => {};
+    await saveForInspection(disk, 'async-oversize', makeEntry('too large'));
+    (disk as unknown as { opts: { entryMaxBytes: number } }).opts.entryMaxBytes = 1;
+    const readSpy = vi.spyOn(fs.promises, 'readFile');
+    const readSyncSpy = vi.spyOn(fs, 'readFileSync');
+    try {
+      expect(await disk.loadAsync('async-oversize')).toBeNull();
+      expect(readSpy).not.toHaveBeenCalled();
+      expect(readSyncSpy).not.toHaveBeenCalled();
+      expect(disk.stats.files).toBe(0);
+      expect(disk.stats.sizeKB).toBe(0);
+      expect(await disk.loadAsync('async-oversize')).toBeNull();
+    } finally {
+      readSpy.mockRestore();
+      readSyncSpy.mockRestore();
+    }
+  });
+
+  it('loadAsync does not delete a newer spill when the indexed file vanishes', async () => {
+    await saveForInspection(disk, 'async-race', makeEntry('old'));
+    if (disk.indexMode !== 'sqlite') return;
+    const hash = (disk as unknown as { keyToHash(key: string): string }).keyToHash('async-race');
+    const stalePath = (disk as unknown as {
+      _stmtSelect: { get(hash: string): { file_path: string } | undefined };
+    })._stmtSelect.get(hash)!.file_path;
+
+    const originalReadFile = fs.promises.readFile.bind(fs.promises);
+    const readSpy = vi.spyOn(fs.promises, 'readFile').mockImplementation((async (...args: unknown[]) => {
+      if (args[0] === stalePath) {
+        // Replace the entry after loadAsync has selected the stale row.
+        await saveForInspection(disk, 'async-race', makeEntry('new'));
+      }
+      return (originalReadFile as (...a: unknown[]) => Promise<Buffer>)(...args);
+    }) as typeof fs.promises.readFile);
+    try {
+      expect(await disk.loadAsync('async-race')).toBeNull();
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    const loaded = await disk.loadAsync('async-race');
+    expect(loaded).not.toBeNull();
+    expect(unpack(loaded!.data as Buffer)).toBe('new');
+  });
+
   it('returns null for an expired entry', async () => {
     const entry = makeEntry('expired', 1); // 1 ms TTL
-    await disk.save('exp-key', entry);
+    await saveForInspection(disk, 'exp-key', entry);
     await new Promise(r => setTimeout(r, 20));
     expect(disk.load('exp-key')).toBeNull();
   });
 
   it('deletes a key from disk', async () => {
-    await disk.save('to-del', makeEntry('bye'));
+    await saveForInspection(disk, 'to-del', makeEntry('bye'));
     disk.delete('to-del');
     expect(disk.load('to-del')).toBeNull();
   });
 
   it('purgeExpired removes only expired entries (verifies by file count)', async () => {
-    await disk.save('live', makeEntry('ok', 60_000));
-    await disk.save('will-expire', makeEntry('bye', 500)); // 500ms TTL
+    await saveForInspection(disk, 'live', makeEntry('ok', 60_000));
+    await saveForInspection(disk, 'will-expire', makeEntry('bye', 500)); // 500ms TTL
     // Use disk.stats.files — counts across 2-level sharded subdirs correctly
     const beforeFiles = disk.stats.files;
     expect(beforeFiles).toBe(2);
@@ -80,7 +157,7 @@ describe('DiskTier', () => {
   });
 
   it('survives a second DiskTier instance pointing at the same directory', async () => {
-    await disk.save('shared-key', makeEntry('shared-value'));
+    await saveForInspection(disk, 'shared-key', makeEntry('shared-value'));
     // load() consumes the file (promotes to L1), so use a second instance to read it before consuming
     const disk2 = new DiskTier({ dir, maxBytes: 10 * 1024 * 1024, entryMaxBytes: 1024 * 1024, forbiddenPrefixes: [], logger: consoleLogger });
     expect(unpack(disk2.load('shared-key')!.data as Buffer)).toBe('shared-value');
@@ -90,21 +167,21 @@ describe('DiskTier', () => {
     const keyBase64 = Buffer.from('00'.repeat(32), 'hex').toString('base64');
     const enc = new CacheEncryption(keyBase64, consoleLogger, 'aes-256-gcm');
     const diskTier = new DiskTier({ dir: tempDir(), maxBytes: 10 * 1024 * 1024, entryMaxBytes: 1024 * 1024, forbiddenPrefixes: [], encryption: enc, logger: consoleLogger });
-    await diskTier.save('secret', makeEntry('sensitive-data'));
+    await saveForInspection(diskTier, 'secret', makeEntry('sensitive-data'));
     expect(unpack(diskTier.load('secret')!.data as Buffer)).toBe('sensitive-data');
   });
 
   it('stats reflects stored files', async () => {
-    await disk.save('s1', makeEntry('a'));
-    await disk.save('s2', makeEntry('b'));
+    await saveForInspection(disk, 's1', makeEntry('a'));
+    await saveForInspection(disk, 's2', makeEntry('b'));
     // stats.files = file count on disk; stats.sizeKB tracks usage bytes (rounds to KB)
     expect(disk.stats.files).toBe(2);
     expect(disk.stats.maxKB).toBeGreaterThan(0);
   });
 
   it('handles fs.statSync errors during ensureUsageCounted gracefully', async () => {
-    await disk.save('file-a', makeEntry('payload-a'));
-    await disk.save('file-b', makeEntry('payload-b'));
+    await saveForInspection(disk, 'file-a', makeEntry('payload-a'));
+    await saveForInspection(disk, 'file-b', makeEntry('payload-b'));
 
     // Create a new DiskTier instance on the same directory
     const freshDisk = new DiskTier({
@@ -148,8 +225,8 @@ describe('DiskTier', () => {
     });
 
     it('removes expired entries across a full 256-bucket cycle', async () => {
-      await disk.save('expire-me', makeEntry('gone',  20));       // 20 ms TTL
-      await disk.save('keep-me',   makeEntry('here',  60_000));  // 60s TTL
+      await saveForInspection(disk, 'expire-me', makeEntry('gone',  20));       // 20 ms TTL
+      await saveForInspection(disk, 'keep-me',   makeEntry('here',  60_000));  // 60s TTL
       expect(disk.stats.files).toBe(2);
 
       await new Promise(r => setTimeout(r, 50)); // let TTL expire
@@ -164,8 +241,8 @@ describe('DiskTier', () => {
     });
 
     it('does not remove live entries', async () => {
-      await disk.save('live1', makeEntry('a', 60_000));
-      await disk.save('live2', makeEntry('b', 60_000));
+      await saveForInspection(disk, 'live1', makeEntry('a', 60_000));
+      await saveForInspection(disk, 'live2', makeEntry('b', 60_000));
 
       let purged = 0;
       for (let i = 0; i < 256; i++) purged += disk.purgeNextBucket();
@@ -175,7 +252,7 @@ describe('DiskTier', () => {
     });
 
     it('keeps fileCount and diskUsageBytes consistent after purge', async () => {
-      await disk.save('exp', makeEntry('x', 1));
+      await saveForInspection(disk, 'exp', makeEntry('x', 1));
       await new Promise(r => setTimeout(r, 30));
       for (let i = 0; i < 256; i++) disk.purgeNextBucket();
       expect(disk.stats.files).toBe(0);
@@ -189,7 +266,7 @@ describe('DiskTier', () => {
     });
 
     it('cleans up orphaned .tmp files older than 5 minutes during purgeNextBucket', async () => {
-      await disk.save('some-key', makeEntry('live-data', 60_000));
+      await saveForInspection(disk, 'some-key', makeEntry('live-data', 60_000));
       // Artificially create a stale .tmp file in the bucket directory
       const bucket0 = join(dir, '00');
       fs.mkdirSync(bucket0, { recursive: true });
@@ -220,6 +297,39 @@ describe('DiskTier', () => {
   // ── Corruption & Decryption Error Handling ─────────────────────────────────
 
   describe('corruption and decryption resilience', () => {
+    it('waits for physical completion before inspecting a spill whose caller timed out', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let started!: () => void;
+      let release!: () => void;
+      const writing = new Promise<void>(resolve => { started = resolve; });
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      const write = fs.promises.writeFile.bind(fs.promises);
+      const writeSpy = vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (...args) => {
+        started();
+        await blocked;
+        return write(...args);
+      });
+      let inspected = false;
+      const inspection = saveForInspection(disk, 'slow-spill', makeEntry('complete'))
+        .then(() => { inspected = true; });
+      try {
+        await writing;
+        await vi.advanceTimersByTimeAsync(501);
+        expect(disk.backpressure.getStats()).toMatchObject({ activeWrites: 1, spillsDropped: 1 });
+        expect(inspected).toBe(false);
+      } finally {
+        release();
+        try { await inspection; }
+        finally {
+          vi.useRealTimers();
+          await disk.drain();
+          writeSpy.mockRestore();
+        }
+      }
+      expect(inspected).toBe(true);
+      expect(unpack(disk.load('slow-spill')!.data as Buffer)).toBe('complete');
+    });
+
     it('returns null safely when encrypted payload is corrupted or tampered', async () => {
       const keyBase64 = Buffer.from('01'.repeat(32), 'hex').toString('base64');
       const enc = new CacheEncryption(keyBase64, consoleLogger, 'aes-256-gcm');
@@ -233,7 +343,7 @@ describe('DiskTier', () => {
       });
 
       try {
-        await encDisk.save('tamper-test', makeEntry('secret value'));
+        await saveForInspection(encDisk, 'tamper-test', makeEntry('secret value'));
 
         // Locate the created file on disk
         const hash = (encDisk as any).keyToHash('tamper-test');
@@ -249,12 +359,13 @@ describe('DiskTier', () => {
         const loaded = encDisk.load('tamper-test');
         expect(loaded).toBeNull();
       } finally {
+        encDisk.close();
         try { rmSync((encDisk as any).opts.dir, { recursive: true, force: true }); } catch {}
       }
     });
 
     it('returns null safely when file contains truncated or malformed payload', async () => {
-      await disk.save('malformed-key', makeEntry('valid value'));
+      await saveForInspection(disk, 'malformed-key', makeEntry('valid value'));
       const hash = (disk as any).keyToHash('malformed-key');
       const filePath = (disk as any).findFilePath(hash);
       expect(filePath).not.toBeNull();
@@ -266,8 +377,11 @@ describe('DiskTier', () => {
     });
 
     it('returns null safely if entry key in payload does not match expected key', async () => {
+      // A renamed file must reach payload validation rather than miss the SQLite index.
+      (disk as unknown as { _initSqlite(): void })._initSqlite = () => {};
       // Save under 'original-key'
-      await disk.save('original-key', makeEntry('hello'));
+      await saveForInspection(disk, 'original-key', makeEntry('hello'));
+      expect(disk.indexMode).toBe('file-only');
       const origHash = (disk as any).keyToHash('original-key');
       const origPath = (disk as any).findFilePath(origHash);
       expect(origPath).not.toBeNull();
@@ -279,7 +393,13 @@ describe('DiskTier', () => {
       fs.renameSync(origPath!, diffPath);
 
       // Loading 'different-key' should reject because payload.key !== key
-      expect(disk.load('different-key')).toBeNull();
+      const readSpy = vi.spyOn(fs, 'readFileSync');
+      try {
+        expect(disk.load('different-key')).toBeNull();
+        expect(readSpy).toHaveBeenCalledWith(diffPath);
+      } finally {
+        readSpy.mockRestore();
+      }
     });
   });
 });

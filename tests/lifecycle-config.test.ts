@@ -105,7 +105,7 @@ describe('Shutdown lifecycle & config precedence', () => {
   });
 
   it('options getter never exposes raw encryption key material', () => {
-    const secretKey = Buffer.from('super-secret-key-bytes-32-bytes!!').toString('base64');
+    const secretKey = Buffer.alloc(32, 7).toString('base64');
     cache = new CacheService({
       namespace: `redact-${Date.now()}`,
       disableRedis: true,

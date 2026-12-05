@@ -29,6 +29,7 @@ import { dirname, join } from 'path';
 import os from 'os';
 import type { EncryptionMode } from './encryption.js';
 import type { CompressionAlgorithm } from './compression.js';
+import { positiveLimit, WorkLimit } from './utils/work-limits.js';
 
 // Locate the serialize-worker entry point.
 // Production: tsup emits compile .js files as flat siblings → use .js path.
@@ -70,10 +71,15 @@ export interface WorkerPoolOptions {
   mode:           EncryptionMode;
   prevKeyBase64?: string;
   prevMode?:      EncryptionMode;
+  allowLegacyPlaintextRead?: boolean;
   compression?:   CompressionAlgorithm;
   compressionThresholdBytes?: number;
   /** Number of worker threads. Default: min(4, availableCPUs). */
   size?:          number;
+  /** Bound all outstanding tasks, including retiring workers during key rotation. Default: 256. */
+  maxPendingTasks?: number;
+  /** Outstanding input/context byte admission, shared across rotations. Default: 64 MiB. Not an RSS ceiling. */
+  maxPendingBytes?: number;
 }
 
 type PendingEntry = { resolve: (v: string) => void; reject: (e: Error) => void };
@@ -105,6 +111,8 @@ export function getTransferableArrayBuffer(buf: Buffer | Uint8Array): ArrayBuffe
 }
 
 export class WorkerPool {
+  private readonly limit: WorkLimit;
+  private readonly byteLimit: WorkLimit;
   private workers:  Worker[] = [];
   private pending:  Map<number, PendingEntry>[] = [];
   private _nextId            = 0;
@@ -112,6 +120,8 @@ export class WorkerPool {
   private _available         = false;
 
   constructor(opts: WorkerPoolOptions) {
+    this.limit = new WorkLimit(positiveLimit(opts.maxPendingTasks, 256, 'maxPendingTasks'), 'worker tasks');
+    this.byteLimit = new WorkLimit(positiveLimit(opts.maxPendingBytes, 64 * 1024 * 1024, 'maxPendingBytes'), 'worker input bytes');
     try {
       const { workers, pending } = this._spawnWorkers(opts);
       this.workers = workers;
@@ -132,6 +142,7 @@ export class WorkerPool {
       mode:          opts.mode,
       prevKeyBase64: opts.prevKeyBase64 ?? '',
       prevMode:      opts.prevMode,
+      allowLegacyPlaintextRead: opts.allowLegacyPlaintextRead,
       compression:   opts.compression ?? 'none',
       compressionThresholdBytes: opts.compressionThresholdBytes ?? 1024,
     };
@@ -234,25 +245,35 @@ export class WorkerPool {
   get isAvailable(): boolean { return this._available; }
 
   /** Encrypt a string or buffer in a worker thread. Returns the encrypted envelope string. */
-  encrypt(payload: string | Buffer | Uint8Array): Promise<string> {
-    return this._dispatch('encrypt', payload);
+  encrypt(payload: string | Buffer | Uint8Array, context?: string): Promise<string> {
+    return this._dispatch('encrypt', payload, context);
   }
 
   /** Decrypt an encrypted envelope string or buffer in a worker thread. Returns the original JSON string. */
-  decrypt(payload: string | Buffer | Uint8Array): Promise<string> {
-    return this._dispatch('decrypt', payload);
+  decrypt(payload: string | Buffer | Uint8Array, context?: string): Promise<string> {
+    return this._dispatch('decrypt', payload, context);
   }
 
-  private _dispatch(type: 'encrypt' | 'decrypt', payload: string | Buffer | Uint8Array): Promise<string> {
+  private _dispatch(type: 'encrypt' | 'decrypt', payload: string | Buffer | Uint8Array, context?: string): Promise<string> {
     if (!this._available || this.workers.length === 0) {
       return Promise.reject(new Error('WorkerPool is not available'));
     }
+    let release: () => void;
+    try { release = this.limit.acquire(); }
+    catch (error) { return Promise.reject(error); }
+    let releaseBytes: () => void;
+    try {
+      const stringBytes = (value: string) => Math.max(Buffer.byteLength(value, 'utf8'), value.length * 2);
+      const bytes = (typeof payload === 'string' ? stringBytes(payload) : payload.byteLength) + (context ? stringBytes(context) : 0);
+      releaseBytes = this.byteLimit.acquire(Math.max(1, bytes));
+    } catch (error) { release(); return Promise.reject(error); }
     const id      = this._nextId++;
     const idx     = this._robin;
     const worker  = this.workers[idx];
     const pending = this.pending[idx];
     this._robin   = (this._robin + 1) % this.workers.length;
 
+    return new Promise<string>((resolve, reject) => {
     let transferable: ArrayBuffer | null = null;
     let dataToSend: string | Uint8Array = typeof payload === 'string' ? payload : payload;
 
@@ -271,18 +292,17 @@ export class WorkerPool {
 
     const transferList = transferable ? [transferable] : [];
 
-    return new Promise<string>((resolve, reject) => {
       pending.set(id, { resolve, reject });
       // Re-ref the worker while this request is in flight so the event loop
       // stays alive even in short-lived scripts (benchmarks, CLI tools).
       worker.ref();
-      try { worker.postMessage({ id, type, payload: dataToSend }, transferList); }
+      try { worker.postMessage({ id, type, payload: dataToSend, context }, transferList); }
       catch (error) {
         pending.delete(id);
         if (pending.size === 0) worker.unref();
         reject(error);
       }
-    });
+    }).finally(() => { release(); releaseBytes(); });
   }
 
   /** Terminate all worker threads. In-flight promises are rejected. */

@@ -100,6 +100,10 @@ export interface NextCacheHandlerOptions extends CacheOptions {
   isBuildPhase?: boolean;
   /** Maximum buffered RSC stream size. Default: 16 MiB. */
   maxStreamBytes?: number;
+  /** Aggregate buffered input stream bytes per shared cache instance. Default: 64 MiB. Excludes encoded copies and caller-owned streams. */
+  maxPendingStreamBytes?: number;
+  /** Concurrent stream materializations per shared cache instance. Default: 16. Overflow skips caching and cancels that input stream. */
+  maxConcurrentStreams?: number;
 }
 
 /**

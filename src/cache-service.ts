@@ -61,6 +61,12 @@ import { TierLatencyWatchdog } from './latency-watchdog';
 import { resolveAutonomousL1MaxBytes, readCgroupMemoryLimit, readCgroupMemoryUsage } from './utils/cgroup';
 import { redactDiagnostics } from './utils/diagnostics';
 import { redisHashSlot } from './utils/redis-slot';
+import { isWriteRevision } from './utils/write-revision.js';
+import { CacheCapacityError, DependencyBudget, positiveLimit, WorkLimit } from './utils/work-limits.js';
+import { CacheInvalidationUnavailableError } from './errors.js';
+import { OriginCapacityLimiter } from './origin-capacity.js';
+import { captureConfiguration, sameConfiguration } from './utils/config-comparison.js';
+import { encodeNamespaceSegment, namespaceBackplaneChannel, namespaceDomainPrefix, namespaceKeyPrefix, namespaceSingletonKey, namespaceStreamKey } from './utils/namespace-key.js';
 import { withDeadline } from './utils/deadline';
 import { AutoPipeliner, readRedisValue } from './adapters/auto-pipeliner';
 import { IpcTelemetryServer } from './ipc-telemetry.js';
@@ -83,8 +89,9 @@ import {
 // ─── Lua scripts ─────────────────────────────────────────────────────────────
 
 const LUA_COMPARE_AND_DELETE = `
-local currentTs = redis.call('HGET', KEYS[1], 't')
-if currentTs and currentTs == ARGV[1] then
+if redis.call('TYPE', KEYS[1]).ok ~= 'hash' then return 0 end
+local currentRevision = redis.call('HGET', KEYS[1], 'r')
+if currentRevision and currentRevision == ARGV[1] then
   return redis.call('DEL', KEYS[1])
 end
 return 0
@@ -114,15 +121,41 @@ redis.call('SET', KEYS[1], next)
 return next
 `;
 
+// One tag key per script keeps registration safe for Redis Cluster slots.
+const LUA_REGISTER_TAG = `
+local existed = redis.call('EXISTS', KEYS[1])
+redis.call('SADD', KEYS[1], ARGV[1])
+local ttl = redis.call('PTTL', KEYS[1])
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local deadline = tonumber(ARGV[2])
+if existed == 0 or (ttl >= 0 and now + ttl < deadline) then
+  redis.call('PEXPIREAT', KEYS[1], deadline)
+end
+return 1
+`;
+
 const LUA_TOUCH_CACHE_ENTRY = `
 local kind = redis.call('TYPE', KEYS[1]).ok
 if kind == 'hash' then
-  if redis.call('HGET', KEYS[1], 't') ~= ARGV[1] then return 0 end
+  if redis.call('HGET', KEYS[1], 'r') ~= ARGV[1] then return 0 end
   redis.call('HSET', KEYS[1], 'e', ARGV[2])
+  if ARGV[4] and ARGV[4] ~= '' then redis.call('HSET', KEYS[1], 'd', ARGV[4]) end
 elseif kind ~= 'string' then
   return 0
 end
 return redis.call('PEXPIRE', KEYS[1], ARGV[3])
+`;
+
+// Positive TTL requests a fixed window, including repair of persistent counters.
+// A zero TTL leaves existing expiry untouched and creates permanent counters.
+const LUA_INCREMENT_COUNTER = `
+local count = redis.call('INCR', KEYS[1])
+local ttlMs = tonumber(ARGV[1])
+if ttlMs > 0 and redis.call('PTTL', KEYS[1]) == -1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return count
 `;
 
 interface RedisCacheEntry<T> {
@@ -131,18 +164,30 @@ interface RedisCacheEntry<T> {
   tags?: string[];
   dependsOn?: string[];
   setAt?: number;
+  revision?: string;
   expiresAt?: number;
   staleAt?: number;
   stale: boolean;
 }
 
+interface DependencyCascade {
+  keys: string[];
+  finish: () => void;
+}
+
 // ─── Snapshot constants ───────────────────────────────────────────────────────
 
-const SNAPSHOT_VERSION         = 1;
+const SNAPSHOT_VERSION         = 3;
 const DEFAULT_SNAPSHOT_MAX_AGE = 2 * 60 * 60 * 1000; // 2 hours
 /** ttl 0 ("indefinite", per the NestJS store contract) maps to a 1-year expiry. */
-const INDEFINITE_TTL_SECONDS   = 31_536_000;
+export const INDEFINITE_TTL_SECONDS = 31_536_000;
+/** Keep discovery metadata beyond the latest known hard entry deadline. */
+const TAG_REGISTRY_GRACE_MS    = 3_600_000;
+/** Versioned Redis plaintext envelope, inside optional compression/encryption. */
+const PREFIX_MSGPACK = 'mpk:v1:';
 const SNAPSHOT_MAX_FILE_BYTES  = 220 * 1024 * 1024;   // 220 MB guard
+/** Sentinel for an invalid tag-version payload shared by Pub/Sub and Streams. */
+const INVALID_TAG_VERSION = Symbol('invalid-tag-version');
 
 // ─── Default category limits ──────────────────────────────────────────────────
 
@@ -153,9 +198,6 @@ const DEFAULT_CATEGORY_LIMITS: Record<string, CategoryLimit> = {
 // ─── Default forbidden prefixes ───────────────────────────────────────────────
 
 const DEFAULT_FORBIDDEN_PREFIXES = ['auth:', 'session:', 'mfa:', 'rate_limit:'] as const;
-
-// ─── Default counter TTL ──────────────────────────────────────────────────────
-const DEFAULT_COUNTER_TTL_SECONDS = 60;
 
 // ─── Glob regex cache (bounded LRU, max 256 compiled patterns) ───────────────
 const GLOB_REGEX_CACHE_MAX = 256;
@@ -189,6 +231,9 @@ function getGlobRegex(pattern: string): RegExp {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const enum CBState { CLOSED, OPEN, HALF_OPEN }
+class RedisCircuitOpenError extends Error {
+  constructor() { super('tricache: L2 circuit breaker is open'); }
+}
 
 class L2CircuitBreaker {
   private state      = CBState.CLOSED;
@@ -196,6 +241,7 @@ class L2CircuitBreaker {
   private openedAt   = performance.now();
   /** True while the single permitted HALF_OPEN probe is in flight. */
   private probing    = false;
+  private probeSequence = 0;
   constructor(
     private readonly threshold:  number,
     private readonly cooldownMs: number,
@@ -212,6 +258,7 @@ class L2CircuitBreaker {
     if (this.state === CBState.HALF_OPEN) {
       if (this.probing) return false; // a probe is already in flight
       this.probing = true;
+      this.probeSequence++;
       return true;                    // this caller is the one permitted probe
     }
     // OPEN: check if cooldown elapsed using monotonic clock (immune to NTP drift / leap seconds).
@@ -220,9 +267,19 @@ class L2CircuitBreaker {
     if (now - this.openedAt >= this.cooldownMs) {
       this.state   = CBState.HALF_OPEN;
       this.probing = true;
+      this.probeSequence++;
       return true; // probe
     }
     return false;
+  }
+
+  get probeToken(): number | null {
+    return this.state === CBState.HALF_OPEN && this.probing ? this.probeSequence : null;
+  }
+
+  /** A cancelled publisher may release only the probe it actually acquired. */
+  releaseProbe(token: number | null): void {
+    if (token !== null && token === this.probeToken) this.probing = false;
   }
 
   /** Call on Redis success. */
@@ -233,7 +290,11 @@ class L2CircuitBreaker {
   }
 
   /** Call on Redis failure. */
-  onFailure(): void {
+  onFailure(error?: unknown): void {
+    if (error instanceof RedisCircuitOpenError) return;
+    // An open circuit already rejected work. Rejections (and late failures from
+    // older requests) must not postpone its next recovery opportunity.
+    if (this.state === CBState.OPEN) return;
     this.failures++;
     this.probing = false;
     if (this.state === CBState.HALF_OPEN || this.failures >= this.threshold) {
@@ -292,6 +353,11 @@ interface LatencyMeta {
   dirty: boolean;  // true when a new sample was written since last p95 computation
 }
 
+/** Fetch durations and internal TTL bounds are milliseconds; the multiplier is dimensionless. */
+function resolveAdaptiveTtlMs(p95Ms: number, multiplier: number, minMs: number, maxMs: number): number {
+  return Math.max(minMs, Math.min(maxMs, Math.round(p95Ms * multiplier)));
+}
+
 class LatencyTracker {
   private readonly samples: number;
   private readonly maxKeys: number;
@@ -329,7 +395,7 @@ class LatencyTracker {
 
   /**
    * Recomputes the p95 for the given key into `m.p95` and clears `m.dirty`.
-   * Uses the shared scratch buffer — no heap allocation.
+   * Reuses the scratch storage; subarray views still allocate small wrapper objects.
    */
   private _computeP95(buf: Float64Array, m: LatencyMeta): void {
     const n = m.count;
@@ -360,12 +426,12 @@ class LatencyTracker {
    * Keys with < 5 samples are excluded (not enough data for a reliable p95).
    *
    * Only dirty keys (those with new samples since the last call) pay the sort
-   * cost. Keys whose p95 is already cached are O(1) reads — so repeated
-   * metrics() calls with no intervening fetches are essentially free.
+   * cost. Cached p95 reads are O(1), but the snapshot still allocates, scans
+   * tracked keys, and sorts the rankings.
    */
   snapshot(
     prefixLen: number,
-    multiplierSec: number,
+    multiplier: number,
     minMs: number,
     maxMs: number,
   ): Array<{ key: string; p95Ms: number; adaptedTtlSec: number }> {
@@ -375,7 +441,7 @@ class LatencyTracker {
       if (m.count < 5) continue;
       if (m.dirty) this._computeP95(buf, m); // sort only when new sample arrived
       const p95       = m.p95;
-      const adaptedMs = Math.max(minMs, Math.min(maxMs, Math.round(p95 * multiplierSec * 1_000)));
+      const adaptedMs = resolveAdaptiveTtlMs(p95, multiplier, minMs, maxMs);
       out.push({
         key:           prefixLen > 0 ? key.slice(prefixLen) : key,
         p95Ms:         Math.round(p95),
@@ -384,6 +450,19 @@ class LatencyTracker {
     }
     return out.sort((a, b) => b.p95Ms - a.p95Ms).slice(0, 20);
   }
+}
+
+/**
+ * Escape a Prometheus label value per the text exposition format:
+ * backslash, double quote, and newline are escaped; other characters pass through.
+ * @see https://prometheus.io/docs/instrumenting/exposition_formats/
+ */
+function isGlobLineTerminator(value: string): boolean {
+  return value === '\n' || value === '\r' || value === '\u2028' || value === '\u2029';
+}
+
+function escapePrometheusLabel(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
 }
 
 function inferPriority(cacheKey: string): CachePriority {
@@ -396,9 +475,6 @@ function inferPriority(cacheKey: string): CachePriority {
 // ─────────────────────────────────────────────────────────────────────────────
 //  CacheService
 // ─────────────────────────────────────────────────────────────────────────────
-
-// globalThis key — allows reuse across hot reloads (Next.js, ts-node watch, etc.)
-const GLOBAL_KEY = '__tricache_instance__';
 
 // ── Union type for single-node, Cluster, Sentinel, and pluggable Redis drivers ──
 type AnyRedisClient = RedisClient | RedisCluster | IRedisDriver | any;
@@ -512,6 +588,14 @@ export function deepMergeOptions(base: CacheOptions, overrides?: Partial<CacheOp
 }
 
 export class CacheService {
+  private readonly _originWork: WorkLimit;
+  private readonly _backgroundWork: WorkLimit;
+  private readonly _originCapacityLimiter: OriginCapacityLimiter | undefined;
+  private readonly _dependencyBudget: DependencyBudget;
+  private readonly _dependencyReleases = new Map<string, () => void>();
+  private readonly _dependencyExpirations = new Map<string, number>();
+  private readonly _lifecycle = new AbortController();
+  private readonly _singletonConfig: Record<string, unknown>;
   private readonly logger:     ILogger;
   private readonly enc:        CacheEncryption;
   private readonly codec:      CacheCodec;
@@ -522,6 +606,12 @@ export class CacheService {
   /** Worker pool for off-main-thread AES-GCM (null when workerThreads is false or unavailable). */
   private _workerPool: WorkerPool | null = null;
   private readonly opts: {
+    originCapacityLimiter: OriginCapacityLimiter | undefined;
+    maxConcurrentFetches: number;
+    maxBackgroundRefreshes: number;
+    maxDependencyEdges: number;
+    workerMaxPendingTasks: number;
+    workerMaxPendingBytes: number;
     namespace: string;
     logger: ILogger; l1MaxBytes: number; l1MaxEntries: number;
     categoryLimits: Record<string, CategoryLimit>;
@@ -531,6 +621,7 @@ export class CacheService {
     encryptionKey: string | undefined; encryptionMode: 'aes-256-gcm' | 'aes-128-gcm' | 'aes-128-ctr' | 'xor' | undefined; snapshotPath: string; snapshotMaxAgeMs: number;
     invalidationBackplane: boolean;
     awaitInvalidationBackplane: boolean;
+    rejectCachedReadsOnInvalidationLoss: boolean;
     lockFailClosed: boolean;
     oomProtection: boolean; oomHeapThreshold: number;
     oomCheckIntervalMs: number; oomEvictPercent: number;
@@ -600,6 +691,11 @@ export class CacheService {
   };
   /** Pre-computed once — opts.namespace never changes after construction. */
   private readonly _namespace:      string;
+  private readonly _namespacePrefix: string;
+  private readonly _dataPrefix: string;
+  private readonly _tagSetPrefix: string;
+  private readonly _tagVersionPrefix: string;
+  private readonly _lockPrefix: string;
   private readonly prefixLen:       number;
   /** Pre-computed once — disableRedis and redisHost never change after construction. */
   private readonly _redisDisabled:  boolean;
@@ -614,6 +710,8 @@ export class CacheService {
   private readonly keyTags     = new Map<string, { tags: string[]; expiresAt: number }>();
   /** tag → { version, lastSyncedAt } for generational tag invalidation (bounded to 10,000 entries) */
   private readonly tagVersions = new Map<string, { version: number; lastSyncedAt: number; refreshEpoch?: number }>();
+  /** Share active generation reads only; retain at most the tag-cache ceiling. */
+  private readonly _tagVersionRefreshes = new Map<string, { epoch: number; fence: number; startedAt: number; promise: Promise<number> }>();
   private _tagRefreshEpoch = 0;
   /**
    * Dependency index: source glob pattern → Set of namespaced dependent keys.
@@ -622,6 +720,8 @@ export class CacheService {
   private readonly dependencyIndex = new Map<string, Set<string>>();
   /** Reverse index of namespaced dependent key → source glob patterns */
   private readonly keyDependencies = new Map<string, string[]>();
+  /** Active writers retain their dependency edges even before admission or after eviction. */
+  private readonly _pendingDependencies = new Set<{ key: string; patterns: string[]; epoch: string }>();
   private readonly _cgroupMemoryLimit: number;
   private redis:               AnyRedisClient | null = null;
   private redisConnecting:     Promise<AnyRedisClient> | null = null;
@@ -647,13 +747,30 @@ export class CacheService {
   private _lastStreamId = '$';
   private _restoredSnapshot = false;
   private _backplaneAvailable = false;
+  private _backplaneUnavailableReason = 'initializing';
+  private _backplaneUnavailableSince: number | null = Date.now();
+  private _backplaneStateSince = performance.now();
+  private _lastBackplaneHeartbeatAt = 0;
+  private _backplaneHeartbeatInterval: ReturnType<typeof setInterval> | null = null;
+  private _backplaneHeartbeat: { nonce: string; epoch: number; sentAt: number } | null = null;
+  private _heartbeatPublishInFlight = false;
+  private _backplaneSubscriptionReady = false;
+  private _backplaneTransportEpoch = 0;
+  private _retryBackplaneSubscription: (() => Promise<void>) | null = null;
+  private _preparedBackplaneClient: AnyRedisClient | null = null;
+  private _invalidationReadEpoch = 0;
   private _otelCleanup: (() => void) | null = null;
   private _streamRecovering = false;
   private readonly _backplaneDisposers: Array<() => void> = [];
   private _destroyed = false;
   private readonly _pendingDiskDeletes = new Set<string>();
+  /** Active invalidations fence cold Redis reads until their asynchronous deletion settles. */
+  private readonly _pendingRedisInvalidations = new Set<{ key: string; isPattern: boolean }>();
   private _globalEpoch = 0;
   private _pendingSpillCount = 0;
+  private readonly _pendingSpills = new Set<{ key: string; revision?: string; cancelled: boolean }>();
+  /** Strict reads trust only revisions spilled in this consumer epoch; bounded independently of disk size. */
+  private readonly _protectedSpillRevisions = new Map<string, string>();
   private _suppressSpills = false;
   private _diskCleanupScheduled = false;
   private readonly _keyMutationEpochs = new Map<string, number>();
@@ -696,6 +813,21 @@ export class CacheService {
     }
   }
 
+  private _beginRedisInvalidation(key: string, isPattern: boolean): () => void {
+    if (this._redisDisabled || this.opts.l2WriteMode !== 'read-write') return () => {};
+    const invalidation = { key, isPattern };
+    this._pendingRedisInvalidations.add(invalidation);
+    // Distinct tokens keep overlapping invalidations fenced until every operation settles.
+    return () => { this._pendingRedisInvalidations.delete(invalidation); };
+  }
+
+  private _isRedisReadInvalidated(key: string): boolean {
+    for (const invalidation of this._pendingRedisInvalidations) {
+      if (invalidation.isPattern ? this._matchesGlob(key, invalidation.key) : key === invalidation.key) return true;
+    }
+    return false;
+  }
+
   private _bumpKeyMutation(namespacedKey: string): number {
     const next = (this._keyMutationEpochs.get(namespacedKey) ?? 0) + 1;
     this._keyMutationEpochs.set(namespacedKey, next);
@@ -725,6 +857,7 @@ export class CacheService {
   refreshTagVersions(): void {
     this._assertActive('refreshTagVersions');
     this._tagRefreshEpoch++;
+    this._tagVersionRefreshes.clear();
   }
 
   private _fenceInvalidation(): void {
@@ -733,6 +866,7 @@ export class CacheService {
   }
 
   private _invalidateDiskKey(key: string): void {
+    this._protectedSpillRevisions.delete(key);
     if (this._diskDisabled) return;
     this.disk.invalidate(key);
     this._pendingDiskDeletes.add(key);
@@ -755,9 +889,21 @@ export class CacheService {
     });
   }
 
-  private _registerDependencies(key: string, patterns?: string[]): void {
+  private _reserveDependencies(key: string, patterns: string[]): () => void {
+    try { return this._dependencyBudget.reserve(key, patterns); }
+    catch (error) {
+      if (!(error instanceof CacheCapacityError)) throw error;
+      this._sweepExpiredMetadata();
+      return this._dependencyBudget.reserve(key, patterns);
+    }
+  }
+
+  private _registerDependencies(key: string, patterns?: string[], expiresAt = Infinity): void {
+    const release = this._reserveDependencies(key, patterns ?? []);
     this._removeKeyDependencies(key);
-    if (!patterns?.length) return;
+    if (!patterns?.length) { release(); return; }
+    this._dependencyReleases.set(key, release);
+    this._dependencyExpirations.set(key, expiresAt);
     const namespaced = [...new Set(patterns.map(pattern => this.nk(pattern)))];
     for (const pattern of namespaced) {
       const dependents = this.dependencyIndex.get(pattern) ?? new Set<string>();
@@ -765,6 +911,19 @@ export class CacheService {
       this.dependencyIndex.set(pattern, dependents);
     }
     this.keyDependencies.set(key, namespaced);
+  }
+
+  private _trackPendingDependencies(key: string, patterns?: string[], bumpMutation = false): () => void {
+    if (!patterns?.length) {
+      if (bumpMutation) this._bumpKeyMutation(key);
+      return () => {};
+    }
+    const release = this._reserveDependencies(key, patterns);
+    if (bumpMutation) this._bumpKeyMutation(key);
+    const registration = { key, patterns: [...new Set(patterns.map(pattern => this.nk(pattern)))],
+      epoch: this._getKeyMutationEpoch(key) };
+    this._pendingDependencies.add(registration);
+    return () => { this._pendingDependencies.delete(registration); release(); };
   }
 
   private _rememberTags(key: string, tags: string[], expiresAt: number): void {
@@ -777,7 +936,7 @@ export class CacheService {
     }
     const unique = [...new Set(tags)];
     for (const tag of unique) {
-      const tagKey = this.nk(`_tag_:${tag}`);
+      const tagKey = this.tagIndexKey(tag);
       const members = this.tagIndex.get(tagKey) ?? new Set<string>();
       members.add(key);
       this.tagIndex.set(tagKey, members);
@@ -785,16 +944,23 @@ export class CacheService {
     this.keyTags.set(key, { tags: unique, expiresAt });
   }
 
-  private _restoreEntryMetadata(key: string, entry: { tags?: string[]; dependsOn?: string[]; expiresAt: number }): void {
-    if (entry.tags?.length) this._rememberTags(key, entry.tags, entry.expiresAt);
-    if (entry.dependsOn?.length) this._registerDependencies(key, entry.dependsOn);
+  private _restoreEntryMetadata(key: string, entry: { tags?: string[]; dependsOn?: string[]; expiresAt: number }): boolean {
+    try {
+      if (entry.dependsOn?.length) this._registerDependencies(key, entry.dependsOn, entry.expiresAt);
+      if (entry.tags?.length) this._rememberTags(key, entry.tags, entry.expiresAt);
+      return true;
+    } catch (error) {
+      this.l1.delete(key);
+      if (!(error instanceof CacheCapacityError)) throw error;
+      return false;
+    }
   }
 
   private _removeKeyTags(namespacedKey: string): void {
     const entry = this.keyTags.get(namespacedKey);
     if (!entry) return;
     for (const tag of entry.tags) {
-      const tagKey = this.nk(`_tag_:${tag}`);
+      const tagKey = this.tagIndexKey(tag);
       const members = this.tagIndex.get(tagKey);
       if (members) {
         members.delete(namespacedKey);
@@ -805,6 +971,9 @@ export class CacheService {
   }
 
   private _removeKeyDependencies(namespacedKey: string): void {
+    this._dependencyReleases.get(namespacedKey)?.();
+    this._dependencyReleases.delete(namespacedKey);
+    this._dependencyExpirations.delete(namespacedKey);
     const patterns = this.keyDependencies.get(namespacedKey);
     if (patterns) {
       for (const pat of patterns) {
@@ -820,6 +989,49 @@ export class CacheService {
         deps.delete(namespacedKey);
         if (deps.size === 0) this.dependencyIndex.delete(pat);
       }
+    }
+  }
+
+  private _clearDependencyMetadata(): void {
+    for (const release of this._dependencyReleases.values()) release();
+    this._dependencyReleases.clear();
+    this._dependencyExpirations.clear();
+    this.dependencyIndex.clear();
+    this.keyDependencies.clear();
+  }
+
+  private _notifyReadObserver(key: string, tier?: 'l1' | 'disk' | 'l2'): void {
+    try {
+      const result = tier ? this.opts.onHit?.(key, tier) : this.opts.onMiss?.(key);
+      void Promise.resolve(result).catch(() => {});
+    } catch { /* observers cannot change read results */ }
+  }
+
+  private async _runOrigin<T>(fetch: (signal?: AbortSignal) => Promise<T>, weight = 1): Promise<T> {
+    this._assertActive('origin fetch');
+    const release = this._originWork.acquire(weight);
+    const limiter = this._originCapacityLimiter;
+    if (!limiter) {
+      try { return await fetch(); }
+      finally { release(); }
+    }
+
+    let started = false;
+    try {
+      return await limiter.run(signal => {
+        started = true;
+        let physical: Promise<T>;
+        try { physical = fetch(signal); }
+        catch (error) { release(); throw error; }
+        // Caller cancellation (including cache destruction) stops waiting, but
+        // local and shared physical-work accounting release only on settlement.
+        return Promise.resolve(physical).finally(release);
+      }, { signal: this._lifecycle.signal, weight });
+    } catch (error) {
+      // A shared-budget rejection occurs before invoking the loader. If the
+      // loader started, its physical promise owns the local reservation now.
+      if (!started) release();
+      throw error;
     }
   }
 
@@ -850,6 +1062,9 @@ export class CacheService {
 
   private _sweepExpiredMetadata(): void {
     const now = Date.now();
+    for (const [key, expiresAt] of this._dependencyExpirations) {
+      if (expiresAt <= now) this._removeKeyDependencies(key);
+    }
     for (const [k, c] of this._l1Counters) {
       if (c.expiresAt <= now) this._l1Counters.delete(k);
     }
@@ -904,6 +1119,7 @@ export class CacheService {
     streamEntriesReceived: 0,
     streamReplays:    0,
     streamGaps:       0,
+    invalidationReadRejections: 0,
     oomEvictions:     0,
     oomLastAt:        null as number | null,
     /** Times `increment()` hit a Redis error (fail-open by default, or fail-closed re-throw). */
@@ -930,6 +1146,41 @@ export class CacheService {
   // ── Constructor (use CacheService.create() for the recommended singleton) ──
 
   constructor(options: CacheOptions = {}) {
+    // Validate strict custom drivers before creating disk/worker/timer resources.
+    if (options.rejectCachedReadsOnInvalidationLoss) {
+      const deadline = options.backplaneMaxStalenessMs ?? 5_000;
+      if (!Number.isFinite(deadline) || deadline <= 0) {
+        throw new TypeError('rejectCachedReadsOnInvalidationLoss requires a finite positive backplaneMaxStalenessMs');
+      }
+      const explicitRedis = Boolean(options.redisClient || options.redisHost || options.redisClusterNodes?.length || options.redisSentinel);
+      const redisDisabled = options.disableRedis ?? (!explicitRedis && process.env.NODE_ENV !== 'production');
+      const redisConfigured = Boolean(options.redisClient || (options.redisHost ?? process.env.REDIS_HOST) || options.redisClusterNodes?.length || options.redisSentinel);
+      if (redisDisabled || !redisConfigured || options.invalidationBackplane === false) {
+        throw new TypeError('rejectCachedReadsOnInvalidationLoss requires active Redis and an invalidation backplane');
+      }
+      const sharded = Boolean(options.useShardedPubSub && options.redisClusterNodes?.length);
+      const publisher = options.redisClient;
+      const publish = options.backplaneMode === 'stream' ? 'xadd' : sharded ? 'spublish' : 'publish';
+      if (publisher && typeof publisher[publish] !== 'function') {
+        throw new TypeError(`rejectCachedReadsOnInvalidationLoss requires a Redis driver supporting ${publish}`);
+      }
+      if (publisher || options.redisSubClient) {
+        const sub = options.redisSubClient ?? publisher?.duplicate?.();
+        const methods = ['on', 'removeListener', 'disconnect', ...(options.backplaneMode === 'stream'
+          ? ['xread', 'xrange', 'xrevrange'] : [sharded ? 'ssubscribe' : 'subscribe'])];
+        if (!sub || sub === publisher || methods.some(method => typeof sub[method] !== 'function')) {
+          if (sub && sub !== publisher && !options.redisSubClient) sub.disconnect?.();
+          throw new TypeError(`rejectCachedReadsOnInvalidationLoss requires a distinct invalidation subscriber supporting ${methods.join(', ')}`);
+        }
+        this._preparedBackplaneClient = sub;
+      }
+    }
+    positiveLimit(options.workerMaxPendingTasks, 256, 'workerMaxPendingTasks');
+    positiveLimit(options.workerMaxPendingBytes, 64 * 1024 * 1024, 'workerMaxPendingBytes');
+    this._originCapacityLimiter = options.originCapacityLimiter;
+    this._originWork = new WorkLimit(positiveLimit(options.maxConcurrentFetches, 1024, 'maxConcurrentFetches'), 'origin work');
+    this._backgroundWork = new WorkLimit(positiveLimit(options.maxBackgroundRefreshes, 64, 'maxBackgroundRefreshes'), 'background refreshes');
+    this._dependencyBudget = new DependencyBudget(positiveLimit(options.maxDependencyEdges, 100_000, 'maxDependencyEdges'));
     const logger = options.logger ?? consoleLogger;
     this.logger  = logger;
     this._cgroupMemoryLimit = readCgroupMemoryLimit();
@@ -945,18 +1196,26 @@ export class CacheService {
       options.encryptionMode,
       options.previousEncryptionKey,
       options.previousEncryptionMode,
-      { strictKeyValidation: options.strictKeyValidation ?? false },
+      { strictKeyValidation: options.strictKeyValidation ?? true,
+        allowLegacyPlaintextRead: options.allowLegacyPlaintextRead ?? false },
     );
 
-    // When a namespace is active, scope the forbidden prefixes so that
-    // auth/session keys like `org_abc:auth:token` are still protected.
+    const namespacePrefix = namespaceKeyPrefix(ns);
+    const dataPrefix = namespaceDomainPrefix(ns, 'data');
+
+    // Snapshot policies operate on stored keys, so scope bare prefixes to the
+    // same collision-free namespace keyspace used by all storage tiers.
     const rawForbidden = options.forbiddenSnapshotPrefixes ?? [...DEFAULT_FORBIDDEN_PREFIXES];
-    const forbiddenPrefixes = ns
-      ? rawForbidden.map(p => `${ns}:${p}`)
-      : rawForbidden;
+    const forbiddenPrefixes = rawForbidden.map(prefix => `${dataPrefix}${prefix}`);
 
     // Normalised options with defaults
     this.opts = {
+      originCapacityLimiter: options.originCapacityLimiter,
+      maxConcurrentFetches: this._originWork.maximum,
+      maxBackgroundRefreshes: this._backgroundWork.maximum,
+      maxDependencyEdges: options.maxDependencyEdges ?? 100_000,
+      workerMaxPendingTasks: options.workerMaxPendingTasks ?? 256,
+      workerMaxPendingBytes: options.workerMaxPendingBytes ?? 64 * 1024 * 1024,
       namespace:                ns,
       logger,
       l1MaxBytes:               options.l1MaxBytes   ?? resolveAutonomousL1MaxBytes(),
@@ -987,10 +1246,11 @@ export class CacheService {
       encryptionKey:            encKeyRaw,
       encryptionMode:           options.encryptionMode,
       snapshotPath:             options.snapshotPath ?? path.join(
-        os.tmpdir(), ns ? `tricache-snapshot-${ns}.msgpack` : 'tricache-snapshot.msgpack'),
+        os.tmpdir(), `tricache-snapshot-v3-${encodeNamespaceSegment(ns)}.msgpack`),
       snapshotMaxAgeMs:         options.snapshotMaxAgeMs ?? DEFAULT_SNAPSHOT_MAX_AGE,
       invalidationBackplane:    options.invalidationBackplane ?? true,
       awaitInvalidationBackplane: options.awaitInvalidationBackplane ?? false,
+      rejectCachedReadsOnInvalidationLoss: options.rejectCachedReadsOnInvalidationLoss ?? false,
       lockFailClosed:           options.lockFailClosed ?? false,
       oomProtection:            options.oomProtection      ?? true,
       oomHeapThreshold:         options.oomHeapThreshold   ?? 0.85,
@@ -1048,14 +1308,16 @@ export class CacheService {
       diskCircuitBreakerThreshold: options.diskCircuitBreakerThreshold,
       diskCircuitBreakerCooldownMs: options.diskCircuitBreakerCooldownMs,
       redisCommandTimeoutMs:    options.redisCommandTimeoutMs,
-      clockSkewToleranceMs:     options.clockSkewToleranceMs ?? 250,
+      clockSkewToleranceMs:     Number.isFinite(options.clockSkewToleranceMs)
+        ? Math.max(0, options.clockSkewToleranceMs as number)
+        : 250,
       l1AdmissionPolicy:        options.l1AdmissionPolicy,
       diskLatencyWatchdog:      options.diskLatencyWatchdog ?? true,
       diskLatencyBypassRatio:   options.diskLatencyBypassRatio ?? 1.5,
       diskLatencyBypassMinMs:   options.diskLatencyBypassMinMs ?? 10,
       diskLatencyBypassCooldownMs: options.diskLatencyBypassCooldownMs ?? 30_000,
       failReadinessOnDegraded:  options.failReadinessOnDegraded ?? false,
-      autoPipeline:             options.autoPipeline ?? false,
+      autoPipeline:             options.autoPipeline ?? true,
       maxPipelineBatchSize:     options.maxPipelineBatchSize ?? 100,
       enableIpc:                options.enableIpc ?? false,
       ipcSocketPath:            options.ipcSocketPath,
@@ -1096,6 +1358,28 @@ export class CacheService {
     }
     this._diskDisabled = diskDisabled;
 
+    this._singletonConfig = captureConfiguration({
+      ...options, ...this.opts,
+      disableDisk: diskDisabled, disableRedis: this.opts.disableRedis,
+      forbiddenSnapshotPrefixes: rawForbidden,
+      encryptionMode: options.encryptionMode ?? 'aes-256-gcm',
+      strictKeyValidation: options.strictKeyValidation ?? true,
+      allowLegacyPlaintextRead: options.allowLegacyPlaintextRead ?? false,
+      l1AdmissionPolicy: options.l1AdmissionPolicy ?? 'adaptive',
+      l2CircuitBreakerThreshold: cbThreshold, l2CircuitBreakerCooldownMs: cbCooldownMs,
+      adaptiveTtlMin: this.opts.adaptiveTtlMinMs / 1000,
+      adaptiveTtlMax: this.opts.adaptiveTtlMaxMs / 1000,
+      adaptiveTtlSamples: options.adaptiveTtlSamples ?? 32,
+      adaptiveTtlMaxKeys: options.adaptiveTtlMaxKeys ?? 5_000,
+      redisProtocol: options.redisProtocol ?? 3,
+      redisCommandTimeoutMs: options.redisCommandTimeoutMs ?? 2500,
+      diskMaxConcurrentWrites: options.diskMaxConcurrentWrites ?? Math.min(4, Math.max(1, Math.floor((os.availableParallelism?.() ?? 4) / 4))),
+      diskMaxPendingWrites: options.diskMaxPendingWrites ?? 512,
+      diskWriteTimeoutMs: options.diskWriteTimeoutMs ?? 500,
+      diskCircuitBreakerThreshold: options.diskCircuitBreakerThreshold ?? 5,
+      diskCircuitBreakerCooldownMs: options.diskCircuitBreakerCooldownMs ?? 5000,
+    });
+
     // L1.5 disk tier (always constructed for metrics shape; ops are no-ops when disabled)
     this.disk = new DiskTier({
       dir:               this.opts.diskCacheDir,
@@ -1115,7 +1399,12 @@ export class CacheService {
     });
 
     this._namespace     = ns;
-    this.prefixLen      = ns ? ns.length + 1 : 0;
+    this._namespacePrefix = namespacePrefix;
+    this._dataPrefix = dataPrefix;
+    this._tagSetPrefix = namespaceDomainPrefix(ns, 'tag-set');
+    this._tagVersionPrefix = namespaceDomainPrefix(ns, 'tag-version');
+    this._lockPrefix = namespaceDomainPrefix(ns, 'lock');
+    this.prefixLen      = this._dataPrefix.length;
     // disableRedis takes unconditional precedence; otherwise, L2 is active when
     // at least one of host / cluster nodes / sentinel is configured.
     this._redisDisabled = this.opts.disableRedis
@@ -1137,13 +1426,16 @@ export class CacheService {
       maxBytes:   this.opts.l1MaxBytes,
       maxEntries: this.opts.l1MaxEntries,
       categories: this.opts.categoryLimits,
+      keyPrefixLength: this.prefixLen,
       evictionWatermark: this.opts.l1EvictionWatermark,
       admissionPolicy: this.opts.l1AdmissionPolicy,
       codec:      this.codec,
       diskSpill: (key: string, entry: SmartCacheEntry) => {
-        if (this._diskDisabled || this._suppressSpills) return;
+        if (this._diskDisabled || this._suppressSpills || !this._cachedReadAllowed()) return;
         if (this._pendingSpillCount >= (this.opts.diskMaxPendingWrites ?? 512)) return;
         const epoch = this._getKeyMutationEpoch(key);
+        const spill = { key, revision: entry.revision, cancelled: false };
+        this._pendingSpills.add(spill);
         this._pendingSpillCount++;
         // Defer disk.save() entirely to the next event-loop tick so the synchronous
         // preamble inside save() (SHA-256 keyToPath + msgpackr pack) does not block
@@ -1151,17 +1443,29 @@ export class CacheService {
         // backplane handler already does for remote invalidations.
         setImmediate(() => {
           this._pendingSpillCount--;
-          if (!this._destroyed && this._getKeyMutationEpoch(key) === epoch) void this.disk.save(key, entry as unknown as DiskCacheEntry);
+          this._pendingSpills.delete(spill);
+          if (!spill.cancelled && !this._destroyed && this._cachedReadAllowed() && this._getKeyMutationEpoch(key) === epoch) {
+            if (this._strictInvalidationReadProtectionEnabled()) {
+              if (!entry.revision) return;
+              this._protectedSpillRevisions.delete(key);
+              if (this._protectedSpillRevisions.size >= 50_000) {
+                this._protectedSpillRevisions.delete(this._protectedSpillRevisions.keys().next().value!);
+              }
+              this._protectedSpillRevisions.set(key, entry.revision);
+            }
+            void this.disk.save(key, entry as unknown as DiskCacheEntry);
+          }
         });
       },
       onEviction: (key: string, reason: EvictionReason) => {
         this._handleL1Eviction(key, reason);
-        options.onEviction?.(key, reason);
+        try { void Promise.resolve(options.onEviction?.(key, reason)).catch(() => {}); } catch { /* observers cannot break eviction */ }
       },
       logger,
     });
 
     // Load snapshot once per process
+    if (this._strictInvalidationReadProtectionEnabled() && !this._diskDisabled) this.disk.clear();
     if (!this.snapshotLoaded) {
       this.snapshotLoaded = true;
       if (!this._diskDisabled) this.loadSnapshot(); // Fix 3: skip in ephemeral environments
@@ -1183,9 +1487,12 @@ export class CacheService {
           mode:          encRef.mode as never,
           prevKeyBase64: encRef.prevKeyBase64,
           prevMode:      encRef.prevMode as never,
+          allowLegacyPlaintextRead: encRef.allowLegacyPlaintextRead,
           compression:   this.opts.compression,
           compressionThresholdBytes: this.opts.compressionThresholdBytes,
           size:          this.opts.workerPoolSize || undefined,
+          maxPendingTasks: options.workerMaxPendingTasks,
+          maxPendingBytes: this.opts.workerMaxPendingBytes,
         });
         if (this._workerPool.isAvailable) {
           logger.info('tricache: worker-thread encryption pool active', {
@@ -1231,7 +1538,7 @@ export class CacheService {
     // Metrics callback
     if (this.opts.onMetrics && this.opts.metricsIntervalMs > 0) {
       this.metricsInterval = setInterval(() => {
-        try { this.opts.onMetrics!(this.metrics()); } catch { /* never crash process */ }
+        try { void Promise.resolve(this.opts.onMetrics!(this.metrics())).catch(() => {}); } catch { /* never crash process */ }
       }, this.opts.metricsIntervalMs);
       if (this.metricsInterval.unref) this.metricsInterval.unref();
     }
@@ -1246,10 +1553,14 @@ export class CacheService {
 
     // Backplane: assign instance ID + channel + streamKey, then subscribe
     this.instanceId         = crypto.randomBytes(8).toString('hex');
-    this.backplaneChannel   = `tricache:inv${ns ? ':' + ns : ''}`;
-    this.backplaneStreamKey = options.backplaneStreamKey ?? `tricache:stream:{${ns || 'default'}}`;
+    this.backplaneChannel   = namespaceBackplaneChannel(ns);
+    this.backplaneStreamKey = namespaceStreamKey(ns, options.backplaneStreamKey);
     const startBackplane = () => withDeadline(this.initBackplane(), this.opts.redisCommandTimeoutMs ?? 2500, 'Backplane initialization')
-      .catch(error => this.logger.warn('Backplane initialization failed; continuing with local degradation', { error: (error as Error).message }));
+      .catch(error => {
+        if (this._destroyed) return;
+        this._setBackplaneUnavailable('initialization_failed');
+        this.logger.warn('Backplane initialization failed; continuing with local degradation', { error: (error as Error).message });
+      });
 
     // Auto-warm from remote snapshot or L2 if configured; ready() waits for completion.
     const startupPromises: Promise<void>[] = [];
@@ -1259,14 +1570,18 @@ export class CacheService {
     if (this.opts.remoteSnapshot) {
       startupPromises.push(this.loadRemoteSnapshot().then(() => undefined));
     }
-    if (this.opts.warmKeys) {
+    if (this.opts.warmKeys && !this._strictInvalidationReadProtectionEnabled()) {
       startupPromises.push(this.warmFromL2(this.opts.warmKeys).then(() => undefined));
     }
     // Hydrate before replaying a snapshot's stream cursor; otherwise replay could
     // run first and a late snapshot download could restore already-invalidated data.
     const backplaneReady = this.opts.remoteSnapshot || this.opts.warmKeys
       ? Promise.all(startupPromises).then(startBackplane) : startBackplane();
-    this._readyPromise = Promise.all([...startupPromises, backplaneReady]).then(() => undefined);
+    this._readyPromise = Promise.all([...startupPromises, backplaneReady]).then(async () => {
+      if (this.opts.warmKeys && this._strictInvalidationReadProtectionEnabled() && this._cachedReadAllowed()) {
+        await this.warmFromL2(this.opts.warmKeys);
+      }
+    });
 
     // Native OpenTelemetry metrics integration
     if (this.opts.meter) {
@@ -1346,6 +1661,8 @@ export class CacheService {
         tagStrategy: 'generational',
         backplaneMode: 'stream',
         strictSingleton: true,
+        strictKeyValidation: true,
+        lockFailClosed: true,
         failClosed: true,
         oomProtection: true,
         oomHeapThreshold: 0.80,
@@ -1383,7 +1700,7 @@ export class CacheService {
 
     // Singleton already exists for this namespace — detect & surface divergence.
     const existing = g[key] as CacheService;
-    const diff = CacheService.optionsDiff(options ?? {}, existing.opts);
+    const diff = CacheService.optionsDiff(options ?? {}, existing._singletonConfig);
     if (diff.length > 0) {
       existing.bumpSingletonDivergence();
       const msg = `tricache: singleton already initialised for namespace '${existing.options.namespace || '(default)'}' — ignoring divergent options: ${diff.join(', ')}`;
@@ -1400,26 +1717,16 @@ export class CacheService {
    * meaningful configuration divergence worth flagging (security/correctness
    * relevant — not cosmetic, e.g. log level).
    */
-  private static readonly DIVERGENT_KEYS: Array<keyof CacheOptions> = [
-    'redisHost', 'redisPort', 'redisTls', 'disableRedis',
-    'redisClusterNodes', 'redisSentinel', 'encryptionKey', 'encryptionMode',
-    'l1MaxBytes', 'l1MaxEntries', 'namespace', 'frozen', 'adaptiveTtl',
-    'l2WriteMode', 'instanceName', 'invalidationBackplane', 'awaitInvalidationBackplane', 'lockFailClosed',
-    'tagStrategy', 'cloneStrategy', 'compression', 'backplaneMode', 'redisProtocol', 'failClosed',
-  ];
-
   /** Returns the names of options that differ between `a` and the live `b`. */
   private static optionsDiff(a: CacheOptions, b: Record<string, unknown>): string[] {
     const out: string[] = [];
-    for (const k of CacheService.DIVERGENT_KEYS) {
-      const av = a[k];
+    for (const k of Object.keys(a) as Array<keyof CacheOptions>) {
+      let av = a[k];
       const bv = (b as Record<string, unknown>)[k as string];
       // Treat undefined (not passed) as "no opinion" — only flag explicit conflicts.
       if (av === undefined) continue;
-      const same =
-        JSON.stringify(av) === JSON.stringify(bv) ||
-        (k === 'encryptionKey' && av === bv);
-      if (!same) out.push(String(k));
+      if (k === 'namespace' && typeof av === 'string') av = av.trim();
+      if (!sameConfiguration(av, bv, k)) out.push(String(k));
     }
     return out;
   }
@@ -1437,6 +1744,12 @@ export class CacheService {
       logger:              { debug: o.logger.debug.bind(o.logger), info: o.logger.info.bind(o.logger), warn: o.logger.warn.bind(o.logger), error: o.logger.error.bind(o.logger) },
       l1MaxBytes:          o.l1MaxBytes,
       l1MaxEntries:        o.l1MaxEntries,
+      maxConcurrentFetches: o.maxConcurrentFetches,
+      maxBackgroundRefreshes: o.maxBackgroundRefreshes,
+      originCapacityLimiter: o.originCapacityLimiter,
+      maxDependencyEdges: o.maxDependencyEdges,
+      workerMaxPendingTasks: o.workerMaxPendingTasks,
+      workerMaxPendingBytes: o.workerMaxPendingBytes,
       redisHost:           o.redisHost,
       redisPort:           o.redisPort,
       redisTls:            o.redisTls,
@@ -1455,6 +1768,9 @@ export class CacheService {
       awaitInvalidationBackplane: o.awaitInvalidationBackplane,
       lockFailClosed:      o.lockFailClosed,
       strictSingleton:     o.strictSingleton,
+      // Nonsecret timing configuration. Framework adapters read the effective
+      // value here instead of re-deriving defaults from their own inputs.
+      clockSkewToleranceMs: o.clockSkewToleranceMs,
       remoteSnapshot:      redactDiagnostics(o.remoteSnapshot),
       crossRegion:         redactDiagnostics(o.crossRegion),
     } as CacheOptions;
@@ -1485,25 +1801,59 @@ export class CacheService {
   /** Derive the globalThis key for a given set of options. */
   private static globalKey(options?: { namespace?: string }): string {
     const ns = options?.namespace?.trim() ?? '';
-    return ns ? `__tricache_${ns}__` : GLOBAL_KEY;
+    return namespaceSingletonKey(ns);
   }
 
   // ── Redis connection ──────────────────────────────────────────────────────
 
   /**
-   * Prepend the configured namespace to a raw cache key.
-   * Returns the key unchanged when namespace is empty.
+   * Encode the namespace, data domain, and raw key as an unambiguous v3 key.
    *
-   * This is the only place the namespace prefix is applied — callers always
-   * receive and provide un-prefixed keys in the public API.
+   * Callers always receive and provide logical keys in the public API.
    */
   private nk(key: string): string {
-    return this._namespace ? `${this._namespace}:${key}` : key;
+    return `${this._dataPrefix}${key}`;
   }
 
-  /** Strip the instance namespace prefix from a namespaced key (inverse of `nk`). */
-  private unnk(key: string): string {
-    return this._namespace ? key.slice(this._namespace.length + 1) : key;
+  private tagIndexKey(tag: string): string {
+    return `${this._tagSetPrefix}${tag}`;
+  }
+
+  private tagIndexPrefix(): string {
+    return this._tagSetPrefix;
+  }
+
+  private tagVersionKey(tag: string): string {
+    return `${this._tagVersionPrefix}${tag}`;
+  }
+
+  private tagVersionPrefix(): string {
+    return this._tagVersionPrefix;
+  }
+
+  private lockKey(key: string): string {
+    return `${this._lockPrefix}${key}`;
+  }
+
+  private undk(key: string): string {
+    return key.startsWith(this._dataPrefix) ? key.slice(this._dataPrefix.length) : key;
+  }
+
+  /**
+   * Validate a snapshot write timestamp before age/skew arithmetic.
+   *
+   * NaN and non-numeric values previously made every comparison false, so a
+   * malformed timestamp skipped both the future-skew and maximum-age gates.
+   * Missing or invalid values are rejected outright rather than treated as 0.
+   */
+  private _snapshotWrittenAt(value: unknown, label: string): number | null {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      this.logger.warn(`${label} rejected: writtenAt is not a finite non-negative number`, {
+        writtenAtType: typeof value,
+      });
+      return null;
+    }
+    return value;
   }
 
   /** Apply TTL jitter: multiply ttlMs by (1 ± jitterFactor). */
@@ -1536,6 +1886,7 @@ export class CacheService {
   }
 
   private createDedicatedRedisClient(): AnyRedisClient {
+    if (this._preparedBackplaneClient) return this._preparedBackplaneClient;
     if (this.opts.redisSubClient) {
       return this.opts.redisSubClient;
     }
@@ -1586,12 +1937,197 @@ export class CacheService {
   }
 
   private _listenBackplane(client: AnyRedisClient, event: string, listener: (...args: any[]) => void): void {
+    if (this._destroyed) return;
     client.on?.(event, listener);
     this._backplaneDisposers.push(() => client.removeListener?.(event, listener));
   }
 
+  private _strictInvalidationReadProtectionEnabled(): boolean {
+    return this.opts.rejectCachedReadsOnInvalidationLoss && this.opts.invalidationBackplane && !this._redisDisabled;
+  }
+
+  private _setBackplaneUnavailable(reason: string): void {
+    if (this._destroyed && reason !== 'destroyed') return;
+    const wasAvailable = this._backplaneAvailable;
+    this._backplaneAvailable = false;
+    this._backplaneUnavailableReason = reason;
+    this._backplaneHeartbeat = null;
+    if (this._backplaneUnavailableSince === null) {
+      this._backplaneUnavailableSince = Date.now();
+      this._backplaneStateSince = performance.now();
+    }
+    if (this._strictInvalidationReadProtectionEnabled() && wasAvailable) {
+      this._invalidationReadEpoch++;
+      this._flushLocalCacheAfterInvalidationRecovery();
+    }
+  }
+
+  private _flushLocalCacheAfterInvalidationRecovery(): void {
+    this._fenceInvalidation();
+    for (const spill of this._pendingSpills) spill.cancelled = true;
+    this._protectedSpillRevisions.clear();
+    this._suppressSpills = true;
+    try { this.l1.clear(); }
+    finally { this._suppressSpills = false; }
+    if (!this._diskDisabled) {
+      try { this.disk.clear(); }
+      catch (error) { this.logger.debug('Backplane recovery: disk cleanup failed', { error: (error as Error).message }); }
+    }
+    this.tagIndex.clear();
+    this.keyTags.clear();
+    this.tagVersions.clear();
+    this._tagRefreshEpoch++;
+    this._tagVersionRefreshes.clear();
+    this._l1Counters.clear();
+    this._clearDependencyMetadata();
+    this._pendingDiskDeletes.clear();
+    this._patternTombstones.length = 0;
+    this._diskInvalidatedBefore = Date.now();
+  }
+
+  private _setBackplaneAvailable(): void {
+    if (this._destroyed) return;
+    if (this._strictInvalidationReadProtectionEnabled() && !this._backplaneAvailable) {
+      this._flushLocalCacheAfterInvalidationRecovery();
+    }
+    this._backplaneAvailable = true;
+    this._backplaneUnavailableReason = '';
+    this._backplaneUnavailableSince = null;
+    this._backplaneStateSince = performance.now();
+  }
+
+  private _rejectCachedRead(): never {
+    this.counters.invalidationReadRejections++;
+    throw new CacheInvalidationUnavailableError(
+      this._backplaneUnavailableReason || 'read_crossed_invalidation_loss',
+      this._backplaneUnavailableSince,
+    );
+  }
+
+  private _ensureCachedReadAllowed(epoch?: number): void {
+    if (!this._strictInvalidationReadProtectionEnabled()) return;
+    if (!this._cachedReadAllowed(epoch)) this._rejectCachedRead();
+  }
+
+  /** Shared admission/commit/response fence. Health checks must also evaluate elapsed deadlines. */
+  private _cachedReadAllowed(epoch?: number): boolean {
+    if (!this._strictInvalidationReadProtectionEnabled()) return true;
+    this._checkBackplaneDeadline();
+    return !this._destroyed && this._backplaneAvailable && (epoch === undefined || epoch === this._invalidationReadEpoch);
+  }
+
+  private _checkBackplaneDeadline(): void {
+    if (this._strictInvalidationReadProtectionEnabled() && this._backplaneAvailable &&
+        performance.now() - this._lastBackplaneHeartbeatAt >= this.opts.backplaneMaxStalenessMs) {
+      this._setBackplaneUnavailable('heartbeat_timeout');
+    }
+  }
+
+  private _startBackplaneHeartbeat(): void {
+    if (this._destroyed || !this._strictInvalidationReadProtectionEnabled() || this._backplaneHeartbeatInterval) return;
+    const deadline = this.opts.backplaneMaxStalenessMs;
+    const interval = Math.max(1, Math.min(1_000, Math.floor(deadline / 3)));
+    this._backplaneHeartbeatInterval = setInterval(() => {
+      if (this._destroyed) return;
+      this._checkBackplaneDeadline();
+      if (!this._backplaneSubscriptionReady) void this._retryBackplaneSubscription?.();
+      void this._publishBackplaneHeartbeat();
+    }, interval);
+    if (this._backplaneHeartbeatInterval.unref) this._backplaneHeartbeatInterval.unref();
+  }
+
+  private async _publishBackplaneHeartbeat(): Promise<void> {
+    if (this._destroyed || !this._strictInvalidationReadProtectionEnabled() || !this._backplaneSubscriptionReady || this._heartbeatPublishInFlight) return;
+    const now = performance.now();
+    if (this._backplaneHeartbeat && now - this._backplaneHeartbeat.sentAt < this.opts.backplaneMaxStalenessMs) return;
+    const probe = { nonce: crypto.randomUUID(), epoch: this._invalidationReadEpoch, sentAt: now };
+    this._backplaneHeartbeat = probe;
+    this._heartbeatPublishInFlight = true;
+    let probeToken: number | null = null;
+    try {
+      const client = await this.getRedis(token => { probeToken = token; });
+      if (this._destroyed || this._backplaneHeartbeat !== probe) {
+        this.cb.releaseProbe(probeToken);
+        return;
+      }
+      if (this.opts.backplaneMode === 'stream') {
+        await (client as any).xadd(this.backplaneStreamKey, 'MAXLEN', '~', String(this.opts.backplaneStreamMaxLen), '*',
+          'op', 'heartbeat', 'key', '', 'src', this.instanceId, 'nonce', probe.nonce);
+      } else {
+        const payload = JSON.stringify({ op: 'heartbeat', key: '', src: this.instanceId, nonce: probe.nonce });
+        const isClusterSharded = Boolean(this.opts.useShardedPubSub && this.opts.redisClusterNodes?.length);
+        if (isClusterSharded && typeof (client as any).spublish === 'function') await (client as any).spublish(this.backplaneChannel, payload);
+        else await client.publish(this.backplaneChannel, payload);
+      }
+      this.cb.onSuccess();
+    } catch (error) {
+      this.cb.onFailure(error);
+      if (!this._destroyed && this._backplaneHeartbeat === probe) this._setBackplaneUnavailable('heartbeat_publish_failed');
+      this.logger.debug('Backplane heartbeat failed', { error: (error as Error).message });
+    } finally {
+      this._heartbeatPublishInFlight = false;
+    }
+  }
+
+  private _acceptBackplaneHeartbeat(src: unknown, nonce: unknown): void {
+    if (!this._strictInvalidationReadProtectionEnabled() || this._destroyed || !this._backplaneSubscriptionReady) return;
+    // Evaluate expiry before accepting a delayed callback after an event-loop pause.
+    this._checkBackplaneDeadline();
+    const probe = this._backplaneHeartbeat;
+    if (src !== this.instanceId || !probe || nonce !== probe.nonce || probe.epoch !== this._invalidationReadEpoch ||
+        performance.now() - probe.sentAt >= this.opts.backplaneMaxStalenessMs) return;
+    this._backplaneHeartbeat = null;
+    this._lastBackplaneHeartbeatAt = probe.sentAt;
+    this._setBackplaneAvailable();
+  }
+
+  private _protectedConsumerDisconnected(reason: string): void {
+    this._backplaneTransportEpoch++;
+    this._backplaneSubscriptionReady = false;
+    this._setBackplaneUnavailable(reason);
+  }
+
+  private async _initProtectedPubSub(sub: AnyRedisClient): Promise<void> {
+    const sharded = Boolean(this.opts.useShardedPubSub && this.opts.redisClusterNodes?.length);
+    let subscribing: Promise<void> | null = null;
+    const subscribe = (): Promise<void> => {
+      if (this._destroyed || this._backplaneSubscriptionReady) return Promise.resolve();
+      if (subscribing) return subscribing;
+      const epoch = this._backplaneTransportEpoch;
+      const work = Promise.resolve().then(async () => {
+        if (typeof sub.connect === 'function' && (sub.isOpen === false || sub.status === 'wait')) await sub.connect();
+        if (this._destroyed || epoch !== this._backplaneTransportEpoch) return;
+        if (sharded) await (sub as any).ssubscribe(this.backplaneChannel);
+        else await sub.subscribe(this.backplaneChannel);
+        if (this._destroyed || epoch !== this._backplaneTransportEpoch) return;
+        this._backplaneSubscriptionReady = true;
+        await this._publishBackplaneHeartbeat();
+      }).catch(error => {
+        if (!this._destroyed && epoch === this._backplaneTransportEpoch) this._setBackplaneUnavailable('subscription_failed');
+        this.logger.debug('Backplane subscription failed', { error: (error as Error).message });
+      }).finally(() => { if (subscribing === work) subscribing = null; });
+      subscribing = work;
+      return work;
+    };
+    for (const event of ['close', 'end', 'reconnecting']) {
+      this._listenBackplane(sub, event, () => this._protectedConsumerDisconnected('subscriber_disconnected'));
+    }
+    this._listenBackplane(sub, 'error', () => this._protectedConsumerDisconnected('subscriber_error'));
+    this._listenBackplane(sub, 'ready', () => {
+      // A new ready event can precede automatic resubscription in Redis drivers.
+      if (this._backplaneSubscriptionReady) this._protectedConsumerDisconnected('subscriber_reconnecting');
+      void subscribe();
+    });
+    this._listenBackplane(sub, sharded ? 'smessage' : 'message', (channel: string, message: string) => {
+      if (channel === this.backplaneChannel && this._backplaneSubscriptionReady && !this._destroyed) this._handleBackplaneMessage(message);
+    });
+    this._retryBackplaneSubscription = subscribe;
+    this._startBackplaneHeartbeat();
+    await subscribe();
+  }
+
   private async initBackplane(): Promise<void> {
-    if (!this.opts.invalidationBackplane || this._redisDisabled) return;
+    if (this._destroyed || !this.opts.invalidationBackplane || this._redisDisabled) return;
 
     if (this.opts.backplaneMode === 'stream') {
       if (this.streamClient) return;
@@ -1603,6 +2139,10 @@ export class CacheService {
 
     const sub = this.createDedicatedRedisClient();
     this.subClient = sub;
+    if (this._strictInvalidationReadProtectionEnabled()) {
+      await this._initProtectedPubSub(sub);
+      return;
+    }
 
     this._listenBackplane(sub, 'error', (e: Error) => {
       this._checkAndLogResp3Hint(e);
@@ -1611,7 +2151,7 @@ export class CacheService {
 
     // ── Staleness fence — track disconnect time ──────────────────────
     this._listenBackplane(sub, 'close', () => {
-      this._backplaneAvailable = false;
+      this._setBackplaneUnavailable('subscriber_disconnected');
       if (this._subDisconnectedAt === null) {
         this._subDisconnectedAt = Date.now();
         this.logger.debug('Backplane: subscriber disconnected', { at: this._subDisconnectedAt });
@@ -1630,7 +2170,7 @@ export class CacheService {
         }
         this._subDisconnectedAt = null;
       }
-      if (!this._destroyed) this._backplaneAvailable = true;
+      this._setBackplaneAvailable();
     });
 
     const isClusterSharded = Boolean(this.opts.useShardedPubSub && this.opts.redisClusterNodes?.length);
@@ -1657,41 +2197,55 @@ export class CacheService {
         }));
     }
 
-    if (!this._destroyed) this._backplaneAvailable = true;
+    this._setBackplaneAvailable();
   }
 
   private _resetAfterStreamGap(): void {
     this.counters.streamGaps++;
+    this._setBackplaneUnavailable('stream_gap');
     this._fenceInvalidation();
     this.l1.clear();
     this.tagIndex.clear();
     this.keyTags.clear();
     this.tagVersions.clear();
-    this.dependencyIndex.clear();
-    this.keyDependencies.clear();
+    this._clearDependencyMetadata();
     this._diskInvalidatedBefore = Math.max(this._diskInvalidatedBefore, Date.now());
     this._addPatternTombstone(this.nk('*'));
     this._lastStreamId = '0-0';
   }
 
   private async _startStreamConsumer(): Promise<void> {
+    if (this._destroyed) return;
+    const strict = this._strictInvalidationReadProtectionEnabled();
+    let initialized = false;
     this._streamRecovering ||= this._lastStreamId !== '$' && this._lastStreamId !== '0-0';
     const sub = this.streamClient ?? this.createDedicatedRedisClient();
     this.streamClient = sub;
     if (typeof sub.xread !== 'function') throw new Error('backplaneMode: stream requires a driver supporting XREAD');
 
     if (typeof (sub as any).on === 'function') {
-      this._listenBackplane(sub, 'error', (e: Error) =>
-        this.logger.debug('Backplane stream consumer error', { error: e.message }));
+      this._listenBackplane(sub, 'error', (e: Error) => {
+        if (strict) { initialized = false; this._protectedConsumerDisconnected('subscriber_error'); }
+        this.logger.debug('Backplane stream consumer error', { error: e.message });
+      });
 
       this._listenBackplane(sub, 'close', () => {
+        if (strict) { initialized = false; this._protectedConsumerDisconnected('subscriber_disconnected'); }
         this._streamRecovering = true;
-        this._backplaneAvailable = false;
+        if (!strict) this._setBackplaneUnavailable('subscriber_disconnected');
         if (this._subDisconnectedAt === null) {
           this._subDisconnectedAt = Date.now();
           this.logger.debug('Backplane stream: consumer disconnected', { at: this._subDisconnectedAt });
         }
       });
+
+      if (strict) for (const event of ['end', 'reconnecting']) {
+        this._listenBackplane(sub, event, () => {
+          initialized = false;
+          this._streamRecovering = true;
+          this._protectedConsumerDisconnected('subscriber_disconnected');
+        });
+      }
 
       this._listenBackplane(sub, 'ready', () => {
         if (this._subDisconnectedAt !== null) {
@@ -1705,13 +2259,22 @@ export class CacheService {
       if (this._lastStreamId === '$' || this._lastStreamId === '0-0' || typeof sub.xrange !== 'function') return;
       const first = await sub.xrange(this.backplaneStreamKey, '-', '+', 'COUNT', 1);
       const firstId = first?.[0]?.[0] as string | undefined;
-      if (!firstId) return;
+      if (!firstId) { if (strict) this._resetAfterStreamGap(); return; }
       const [firstMs, firstSequence] = firstId.split('-').map(BigInt);
       const [lastMs, lastSequence] = this._lastStreamId.split('-').map(BigInt);
-      if (firstMs > lastMs || (firstMs === lastMs && firstSequence > lastSequence)) this._resetAfterStreamGap();
+      if (firstMs > lastMs || (firstMs === lastMs && firstSequence > lastSequence)) {
+        this._resetAfterStreamGap();
+        return;
+      }
+      if (strict) {
+        const latest = await sub.xrevrange(this.backplaneStreamKey, '+', '-', 'COUNT', 1);
+        const [latestMs, latestSequence] = (latest?.[0]?.[0] ?? '0-0').split('-').map(BigInt);
+        if (latestMs < lastMs || (latestMs === lastMs && latestSequence < lastSequence)) this._resetAfterStreamGap();
+      }
     };
     const apply = (response: Array<[string, Array<[string, string[]]>]> | null) => {
       if (this._destroyed || !response) return;
+      const heartbeats: Array<[unknown, unknown]> = [];
       if (this._streamRecovering && response.some(([, entries]) => entries.length > 0)) {
         this.counters.streamReplays++;
         this._streamRecovering = false;
@@ -1720,12 +2283,14 @@ export class CacheService {
         for (const [id, fields] of entries) {
           this._lastStreamId = id;
           this.counters.streamEntriesReceived++;
-          this._processStreamEntry(fields);
+          this._processStreamEntry(fields, (src, nonce) => heartbeats.push([src, nonce]));
         }
       }
+      // Replay must finish applying the entire response before any proof reopens reads.
+      for (const [src, nonce] of heartbeats) this._acceptBackplaneHeartbeat(src, nonce);
     };
-    let initialized = false;
     const initialize = async () => {
+      const transportEpoch = this._backplaneTransportEpoch;
       if (typeof sub.connect === 'function' && (sub.isOpen === false || sub.status === 'wait')) await sub.connect();
       if (this._destroyed) return;
       if (this._lastStreamId === '$') {
@@ -1737,14 +2302,22 @@ export class CacheService {
       }
       if (typeof sub.xrange === 'function') {
         await checkGap();
-        apply(await sub.xread('STREAMS', this.backplaneStreamKey, this._lastStreamId));
+        const response = await sub.xread('STREAMS', this.backplaneStreamKey, this._lastStreamId);
+        if (this._destroyed || (strict && transportEpoch !== this._backplaneTransportEpoch)) return;
+        this._backplaneSubscriptionReady = true;
+        apply(response);
       }
       initialized = true;
-      this._backplaneAvailable = true;
+      if (strict) {
+        this._backplaneSubscriptionReady = true;
+        this._startBackplaneHeartbeat();
+        void this._publishBackplaneHeartbeat();
+      } else this._setBackplaneAvailable();
     };
     try { await initialize(); }
     catch (error) {
-      this._backplaneAvailable = false;
+      if (this._destroyed) return;
+      this._setBackplaneUnavailable('initialization_failed');
       this.logger.warn('Backplane stream initialization failed; retrying in consumer loop', { error: (error as Error).message });
     }
 
@@ -1754,6 +2327,8 @@ export class CacheService {
         try {
           if (!initialized) await initialize();
           if (this._destroyed) break;
+          if (!initialized) continue;
+          const transportEpoch = this._backplaneTransportEpoch;
           await checkGap();
           const res = await (sub as any).xread(
             'BLOCK', this.opts.backplaneStreamBlockMs,
@@ -1761,11 +2336,15 @@ export class CacheService {
           ) as Array<[string, Array<[string, string[]]>]> | null;
 
           if (this._destroyed) break;
-          this._backplaneAvailable = true;
+          if (strict) {
+            if (transportEpoch !== this._backplaneTransportEpoch) continue;
+            await checkGap();
+            if (this._destroyed || transportEpoch !== this._backplaneTransportEpoch) continue;
+          } else this._setBackplaneAvailable();
 
           if (res && res.length > 0) {
             apply(res);
-            this._backplaneAvailable = true;
+            if (!strict) this._setBackplaneAvailable();
           } else {
             // Idle timeout without messages — yield briefly before next long-poll
             await new Promise(resolve => setTimeout(resolve, 10));
@@ -1776,7 +2355,8 @@ export class CacheService {
           if (msg.includes('NOGROUP') || msg.includes('smaller than') || msg.includes('trimmed')) {
             this._resetAfterStreamGap();
           }
-          this._backplaneAvailable = false;
+          if (strict) { initialized = false; this._protectedConsumerDisconnected('consumer_error'); }
+          else this._setBackplaneUnavailable('consumer_error');
           await new Promise(resolve => setTimeout(resolve, 200));
         }
       }
@@ -1793,11 +2373,12 @@ export class CacheService {
    * number. Invalid entries are logged and dropped — never applied.
    */
   /** @internal Exposed for testing. */
-  _processStreamEntry(fields: string[]): void {
+  _processStreamEntry(fields: string[], deferHeartbeat?: (src: unknown, nonce: unknown) => void): void {
     let op = '';
     let key = '';
     let src = '';
     let tagVersionRaw: string | undefined;
+    let nonce: string | undefined;
 
     for (let i = 0; i + 1 < fields.length; i += 2) {
       const f = fields[i];
@@ -1806,6 +2387,13 @@ export class CacheService {
       else if (f === 'key') key = v;
       else if (f === 'src') src = v;
       else if (f === 'tagVersion') tagVersionRaw = v;
+      else if (f === 'nonce') nonce = v;
+    }
+
+    if (op === 'heartbeat') {
+      if (deferHeartbeat) deferHeartbeat(src, nonce);
+      else this._acceptBackplaneHeartbeat(src, nonce);
+      return;
     }
 
     const validOp =
@@ -1815,7 +2403,7 @@ export class CacheService {
       op === 'tag_pattern_incr' ||
       op === 'tag_pattern_del';
     if (!validOp || typeof key !== 'string' || !key || typeof src !== 'string' || !src ||
-        ((op === 'del' || op === 'del-glob') && this._namespace && !key.startsWith(`${this._namespace}:`))) {
+        ((op === 'del' || op === 'del-glob') && !key.startsWith(this._dataPrefix))) {
       this.logger.warn('Backplane: rejected invalid stream entry', {
         op: String(op).slice(0, 40),
         key: typeof key === 'string' ? key.slice(0, 100).replace(/[\r\n\t]/g, ' ') : String(key),
@@ -1824,15 +2412,8 @@ export class CacheService {
     }
 
     // Reject partial numeric strings rather than truncating them with parseInt().
-    let tagVersion: number | undefined;
-    if (tagVersionRaw !== undefined) {
-      const parsed = Number(tagVersionRaw);
-      if (!Number.isSafeInteger(parsed) || parsed < 0) {
-        this.logger.warn('Backplane: rejected stream entry with non-numeric tagVersion', { key });
-        return;
-      }
-      tagVersion = parsed;
-    }
+    const tagVersion = this._parseTagVersion(tagVersionRaw, key, 'stream entry');
+    if (tagVersion === INVALID_TAG_VERSION) return;
 
     if (src === this.instanceId) {
       this.counters.invSkipped++;
@@ -1840,17 +2421,23 @@ export class CacheService {
     }
 
     this.counters.invReceived++;
-    this._applyInvalidationEvent(op, key, tagVersion);
+    this._completeBackplaneCascade(this._applyInvalidationEvent(op, key, tagVersion));
   }
 
-  private _applyInvalidationEvent(op: string, key: string, tagVersion?: number): void {
+  private _applyInvalidationEvent(op: string, key: string, tagVersion?: number): DependencyCascade | undefined {
     if (op === 'del') {
-      this.l1.delete(key);
+      const cascade = this._cascadeDependencies(key);
       this._bumpKeyMutation(key);
       this.inflight.delete(key);
       this._invalidateDiskKey(key);
-      this._cascadeDependencies(key);
+      this.l1.delete(key);
+      this._removeKeyTags(key);
+      this._removeKeyDependencies(key);
+      this._l1Counters.delete(key);
+      this.logger.debug('Backplane: invalidation applied', { op, key: key.slice(0, 60) });
+      return cascade;
     } else if (op === 'del-glob') {
+      const cascade = this._cascadeDependenciesForPattern(key);
       this._fenceInvalidation();
       this.l1.deletePattern(key);
       const pfx = key.endsWith('*') ? key.slice(0, -1) : key;
@@ -1871,9 +2458,9 @@ export class CacheService {
         this.tagIndex.clear();
         this.keyTags.clear();
         this.tagVersions.clear();
-        this.dependencyIndex.clear();
-        this.keyDependencies.clear();
+        this._clearDependencyMetadata();
       }
+      return cascade;
     } else if (op === 'tag_incr') {
       this._fenceInvalidation();
       const tag = key;
@@ -1903,7 +2490,7 @@ export class CacheService {
       this._fenceInvalidation();
       const pattern = key;
       const matchedTagKeys: string[] = [];
-      const prefix = this.nk('_tag_:');
+      const prefix = this.tagIndexPrefix();
       for (const [tagKey, members] of this.tagIndex) {
         const tag = tagKey.startsWith(prefix) ? tagKey.slice(prefix.length) : tagKey;
         if (matchesTagPattern(pattern, tag)) {
@@ -1922,16 +2509,46 @@ export class CacheService {
     this.logger.debug('Backplane: invalidation applied', { op, key: key.slice(0, 60) });
   }
 
+  /**
+   * Parse an optional tag version from either transport.
+   *
+   * Pub/Sub previously forwarded any numeric value (including `1.5`) while
+   * Streams rejected non-integers, so the two transports disagreed on the same
+   * logical payload. Both now share this validation: absent means "no version",
+   * and anything present must be a non-negative safe integer.
+   */
+  private _parseTagVersion(value: unknown, key: string, source: string): number | undefined | typeof INVALID_TAG_VERSION {
+    if (value === undefined) return undefined;
+    if (typeof value === 'string') {
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        this.logger.warn(`Backplane: rejected ${source} with non-numeric tagVersion`, { key });
+        return INVALID_TAG_VERSION;
+      }
+      return parsed;
+    }
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      this.logger.warn(`Backplane: rejected ${source} with non-numeric tagVersion`, { key });
+      return INVALID_TAG_VERSION;
+    }
+    return value;
+  }
+
   /** @internal Exposed for testing. Applies a raw backplane JSON message to local state. */
   _handleBackplaneMessage(message: string): void {
     try {
       const msg = JSON.parse(message);
+      if (msg?.op === 'heartbeat' && typeof msg.src === 'string') {
+        this._acceptBackplaneHeartbeat(msg.src, msg.nonce);
+        return;
+      }
       if (
         !msg ||
         typeof msg !== 'object' ||
         Array.isArray(msg) ||
         typeof msg.src !== 'string' ||
         typeof msg.key !== 'string' ||
+        ((msg.op === 'del' || msg.op === 'del-glob') && !msg.key.startsWith(this._dataPrefix)) ||
         (msg.op !== 'del' && msg.op !== 'del-glob' && msg.op !== 'tag_incr' && msg.op !== 'tag_pattern_incr' && msg.op !== 'tag_pattern_del')
       ) {
         this.logger.warn('Backplane: rejected invalid pubsub message format', {
@@ -1939,12 +2556,14 @@ export class CacheService {
         });
         return;
       }
+      const tagVersion = this._parseTagVersion(msg.tagVersion, msg.key, 'pubsub message');
+      if (tagVersion === INVALID_TAG_VERSION) return;
       if (msg.src === this.instanceId) {
         this.counters.invSkipped++;
         return; // own message — our L1 is already current
       }
       this.counters.invReceived++;
-      this._applyInvalidationEvent(msg.op, msg.key, typeof msg.tagVersion === 'number' ? msg.tagVersion : undefined);
+      this._completeBackplaneCascade(this._applyInvalidationEvent(msg.op, msg.key, tagVersion));
     } catch {
       this.logger.warn('Backplane: malformed message JSON parse failed');
     }
@@ -1985,6 +2604,7 @@ export class CacheService {
           args.push('tagVersion', String(tagVersion));
         }
         await (client as any).xadd(...args);
+        this.cb.onSuccess();
         this.counters.invSent++;
         return;
       }
@@ -2002,8 +2622,10 @@ export class CacheService {
           payload,
         );
       }
+      this.cb.onSuccess();
       this.counters.invSent++;
     } catch (err) {
+      this.cb.onFailure(err);
       this.logger.warn('Backplane invalidation publish failed', { op, key, error: (err as Error).message });
       if (this.opts.awaitInvalidationBackplane) {
         throw err;
@@ -2042,7 +2664,7 @@ export class CacheService {
         key,
         tagVersion,
         timestamp: Date.now(),
-        namespace: this._namespace || undefined,
+        namespace: this._namespace,
       };
       await cr.relay.broadcast(event);
       this.counters.crossRegionSent++;
@@ -2086,25 +2708,29 @@ export class CacheService {
     }
 
     // If namespaces don't match, ignore
-    if (event.namespace !== undefined && event.namespace !== (this._namespace || undefined)) {
+    if ((event.namespace ?? '') !== this._namespace) {
       return false;
     }
-    if ((event.op === 'del' || event.op === 'del-glob') && this._namespace && !event.key.startsWith(`${this._namespace}:`)) return false;
+    if ((event.op === 'del' || event.op === 'del-glob') && !event.key.startsWith(this._dataPrefix)) return false;
     this._markCrossRegionEventSeen(event.id);
 
     this.counters.crossRegionReceived++;
 
-    const localTags = new Set([...this.tagVersions.keys(), ...[...this.tagIndex.keys()].map(key => this.unnk(key).replace(/^_tag_:/, ''))]);
+    const tagPrefix = this.tagIndexPrefix();
+    const localTags = new Set([...this.tagVersions.keys(), ...[...this.tagIndex.keys()].map(key =>
+      key.startsWith(tagPrefix) ? key.slice(tagPrefix.length) : key,
+    )]);
     let version = event.tagVersion;
     if (event.op === 'tag_incr') version = Math.max((this.tagVersions.get(event.key)?.version ?? 0) + 1, version ?? 0);
-    this._applyInvalidationEvent(event.op, event.key, version);
+    const cascade = this._applyInvalidationEvent(event.op, event.key, version);
     try {
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         const client = await this.getRedis();
         if (event.op === 'del' || event.op === 'del-glob') {
-          await this._deleteRedisKeys(client, event.op === 'del' ? [event.key] : await this._scanKeys(client, event.key));
+          await this._deleteRedisKeys(client, event.op === 'del'
+            ? [event.key, ...(cascade?.keys ?? [])] : await this._scanKeys(client, event.key));
         } else if (event.op === 'tag_incr') {
-          version = Number(await client.eval(LUA_RECEIVE_TAG_VERSION, 1, this.nk(`tag_ver:${event.key}`), String(version)));
+          version = Number(await client.eval(LUA_RECEIVE_TAG_VERSION, 1, this.tagVersionKey(event.key), String(version)));
           this._setLocalTagVersion(event.key, version);
         } else {
           const matched = await this._resolveMatchingTags(event.key, false);
@@ -2112,11 +2738,11 @@ export class CacheService {
           for (const tag of matched) {
             if (event.op === 'tag_pattern_incr') {
               const floor = this.tagVersions.get(tag)?.version ?? 1;
-              const next = Number(await client.eval(LUA_RECEIVE_TAG_VERSION, 1, this.nk(`tag_ver:${tag}`), String(floor)));
+              const next = Number(await client.eval(LUA_RECEIVE_TAG_VERSION, 1, this.tagVersionKey(tag), String(floor)));
               this._setLocalTagVersion(tag, next);
               await this.publishInvalidation('tag_incr', tag, next, true);
             } else {
-              const tagKey = this.nk(`_tag_:${tag}`);
+              const tagKey = this.tagIndexKey(tag);
               const members = await client.smembers(tagKey) as string[];
               this._removeTagMembersLocal(members);
               await this._deleteRedisKeys(client, [...members, tagKey]);
@@ -2126,13 +2752,19 @@ export class CacheService {
         }
         this.cb.onSuccess();
       }
-      await this.publishInvalidation(event.op, event.key, version, true);
+      if (event.op === 'del') {
+        await this._publishKeyInvalidations([event.key, ...(cascade?.keys ?? [])], true);
+      } else {
+        await this.publishInvalidation(event.op, event.key, version, true);
+      }
     } catch (error) {
       this._seenCrossRegionEvents.delete(event.id);
       this.counters.crossRegionErrors++;
       this.logger.warn('Cross-region regional invalidation failed', { error: (error as Error).message });
       if (this.opts.awaitInvalidationBackplane) throw error;
       return false;
+    } finally {
+      cascade?.finish();
     }
 
     this.logger.info('Cross-region invalidation applied', {
@@ -2192,11 +2824,12 @@ export class CacheService {
     }
   }
 
-  private async _parseGenerationalRedisHash<T>(
+  private async _parseRedisHash<T>(
     k: string,
     hashData: Record<string, string>,
   ): Promise<RedisCacheEntry<T> | null> {
     if (!hashData || !hashData.d) return null;
+    const revision = isWriteRevision(hashData.r) ? hashData.r : undefined;
     let storedTagVersions: Record<string, number> = {};
     if (hashData.tv) {
       try {
@@ -2206,12 +2839,11 @@ export class CacheService {
         storedTagVersions = parsed;
       } catch { return null; }
     }
+    const value = await this._decryptAndDeserialize<T>(hashData.d, this._redisContext(k, hashData));
     if (await this._isGenerationalEntryStale(storedTagVersions)) {
-      const setAtMs = parseInt(hashData.t, 10) || 0;
-      this._deleteIfStale(k, setAtMs);
+      this._deleteIfStale(k, revision);
       return { stale: true };
     }
-    const value = await this._decryptAndDeserialize<T>(hashData.d);
     const expiresAt = Number(hashData.e);
     const staleAt = Number(hashData.s);
     let tags: string[] | undefined;
@@ -2222,7 +2854,7 @@ export class CacheService {
       if (Array.isArray(parsedTags) && parsedTags.every(tag => typeof tag === 'string')) tags = parsedTags;
       if (Array.isArray(parsedDependencies) && parsedDependencies.every(pattern => typeof pattern === 'string')) dependsOn = parsedDependencies;
     } catch { return null; }
-    return { value, tagVersions: storedTagVersions, stale: false, tags, dependsOn, setAt: Number(hashData.t) || undefined,
+    return { value, tagVersions: storedTagVersions, stale: false, tags, dependsOn, revision, setAt: Number(hashData.t) || undefined,
       expiresAt: Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : undefined,
       staleAt: Number.isFinite(staleAt) && staleAt > 0 ? staleAt : undefined };
   }
@@ -2232,6 +2864,7 @@ export class CacheService {
     k: string,
     allowAutoPipeline = false,
   ): Promise<RedisCacheEntry<T> | null> {
+    if (this._isRedisReadInvalidated(k)) return null;
     const readStartedAt = Date.now();
     const read = async (hash: boolean) => allowAutoPipeline && this.opts.autoPipeline && this.pipeliner
       ? this.pipeliner.read(k, hash)
@@ -2243,64 +2876,100 @@ export class CacheService {
       }
       return entry.expiresAt !== undefined && entry.expiresAt <= Date.now() ? null : entry;
     };
-    if (this.opts.tagStrategy === 'generational' && typeof (client as any).hgetall === 'function') {
-      try {
-        const { raw: hashData, ttlMs } = await read(true);
-        if (typeof hashData === 'string') {
-          const value = await this._decryptAndDeserialize<T>(hashData);
-          return withExpiry({ value, stale: false }, ttlMs);
-        }
-        if (hashData && hashData.d) {
-          return withExpiry(await this._parseGenerationalRedisHash<T>(k, hashData), ttlMs);
-        }
-        return null;
-      } catch (err) {
+    const readHash = async (): Promise<RedisCacheEntry<T> | null> => {
+      const { raw: hashData, ttlMs } = await read(true);
+      if (typeof hashData === 'string') {
+        const value = await this._decryptAndDeserialize<T>(hashData, this._redisContext(k));
+        return withExpiry({ value, stale: false }, ttlMs);
+      }
+      return hashData?.d ? withExpiry(await this._parseRedisHash<T>(k, hashData), ttlMs) : null;
+    };
+    const supportsHashes = typeof client.hgetall === 'function';
+    if (this.opts.tagStrategy === 'generational' && supportsHashes) {
+      try { return await readHash(); }
+      catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (!msg.includes('WRONGTYPE')) throw err;
         // Fall through to GET if key was stored as a plain string without tags
       }
     }
 
-    const { raw, ttlMs } = await read(false);
-    if (raw == null) return null;
-    if (typeof raw !== 'string') return null;
-    const value = await this._decryptAndDeserialize<T>(raw);
-    return withExpiry({ value, stale: false }, ttlMs);
+    try {
+      const { raw, ttlMs } = await read(false);
+      if (typeof raw === 'string') {
+        const value = await this._decryptAndDeserialize<T>(raw, this._redisContext(k));
+        return withExpiry({ value, stale: false }, ttlMs);
+      }
+      // The typed atomic read can discover a hash even when the caller asked
+      // for the ordinary string path. Preserve the old WRONGTYPE fallback
+      // behavior without issuing a second Redis read.
+      return raw?.d ? withExpiry(await this._parseRedisHash<T>(k, raw), ttlMs) : null;
+    } catch (err) {
+      // Set-tagged values carry tags/deadlines in the shared Node hash envelope.
+      // Keep the single GET path for ordinary untagged values.
+      const message = err instanceof Error ? err.message : String(err);
+      if (!supportsHashes || !message.includes('WRONGTYPE')) throw err;
+      return readHash();
+    }
   }
 
-  private async _getTagVersion(tag: string): Promise<number> {
+  private _getTagVersion(tag: string): Promise<number> {
     const now = performance.now();
     const local = this.tagVersions.get(tag);
     if (local && (local.refreshEpoch ?? 0) === this._tagRefreshEpoch && (now - local.lastSyncedAt < this.opts.tagVersionTtlMs)) {
-      return local.version;
+      return Promise.resolve(local.version);
     }
+    if (this._redisDisabled) {
+      const version = local?.version ?? 0;
+      this._setLocalTagVersion(tag, version, now);
+      return Promise.resolve(version);
+    }
+
+    const epoch = this._tagRefreshEpoch, fence = this._globalEpoch;
+    // A zero TTL requires a new observation per caller. A positive TTL bounds
+    // the age of shared observations just as it bounds completed metadata.
+    if (this.opts.tagVersionTtlMs <= 0) return this._refreshTagVersion(tag, local?.version ?? 0, now, epoch, fence);
+    const pending = this._tagVersionRefreshes.get(tag);
+    if (pending?.epoch === epoch && pending.fence === fence && now - pending.startedAt < this.opts.tagVersionTtlMs) {
+      return pending.promise.then(version => Math.max(version, this.tagVersions.get(tag)?.version ?? 0));
+    }
+    const refresh = { epoch, fence, startedAt: now, promise: this._refreshTagVersion(tag, local?.version ?? 0, now, epoch, fence) };
+    if (this._tagVersionRefreshes.size < 10_000 || pending) this._tagVersionRefreshes.set(tag, refresh);
+    return refresh.promise.then(version => Math.max(version, this.tagVersions.get(tag)?.version ?? 0)).finally(() => {
+      // An older completion cannot delete a newer refresh after an explicit reset.
+      if (this._tagVersionRefreshes.get(tag) === refresh) this._tagVersionRefreshes.delete(tag);
+    });
+  }
+
+  private async _refreshTagVersion(tag: string, fallback: number, now: number, epoch: number, fence: number): Promise<number> {
     if (!this._redisDisabled) {
       try {
         const client = await this.getRedis();
-        const raw = await client.get(this.nk(`tag_ver:${tag}`));
+        const raw = await client.get(this.tagVersionKey(tag));
         const parsed = raw ? Number(raw) : 0;
         if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error('Invalid Redis tag generation');
         const version = Math.max(this.tagVersions.get(tag)?.version ?? 0, parsed);
         if (this.opts.l2WriteMode === 'read-write') {
-          if (raw === null) await client.set(this.nk(`tag_ver:${tag}`), String(version), 'NX');
-          else if (version > parsed) await client.eval(LUA_MAX_TAG_VERSION, 1, this.nk(`tag_ver:${tag}`), String(version));
+          if (raw === null) await client.set(this.tagVersionKey(tag), String(version), 'NX');
+          else if (version > parsed) await client.eval(LUA_MAX_TAG_VERSION, 1, this.tagVersionKey(tag), String(version));
         }
-        this._setLocalTagVersion(tag, version, now);
+        if (!this._destroyed && this._tagRefreshEpoch === epoch && this._globalEpoch === fence) {
+          this._setLocalTagVersion(tag, version, now);
+        }
         this.cb.onSuccess();
-        return version;
+        return Math.max(version, this.tagVersions.get(tag)?.version ?? 0);
       } catch {
         /* fallback to local */
       }
     }
-    const version = this.tagVersions.get(tag)?.version ?? local?.version ?? 0;
-    if (this._redisDisabled) this._setLocalTagVersion(tag, version, now);
-    return version;
+    return Math.max(fallback, this.tagVersions.get(tag)?.version ?? 0);
   }
 
   private async _readRedisBatch<T>(client: AnyRedisClient, keys: string[]): Promise<Map<string, RedisCacheEntry<T>>> {
     const entries = new Map<string, RedisCacheEntry<T>>();
     const groups = new Map<string, string[]>();
     for (const key of new Set(keys)) {
+      if (this._isRedisReadInvalidated(key)) continue;
       const group = client instanceof RedisCluster ? client.slots[redisHashSlot(key)]?.[0] ?? String(redisHashSlot(key)) : 'single';
       const members = groups.get(group) ?? [];
       members.push(key);
@@ -2324,6 +2993,7 @@ export class CacheService {
         if (!results) throw new Error('Redis batch read aborted');
         for (let index = 0; index < chunk.length; index++) {
           try {
+            if (this._isRedisReadInvalidated(chunk[index])) continue;
             const tuple = results[index];
             if (!tuple) continue;
             let [error, raw] = tuple;
@@ -2347,9 +3017,9 @@ export class CacheService {
               if (ttl === -2 || ttl === 0) continue;
             }
             const entry = typeof raw === 'string'
-              ? { value: await this._decryptAndDeserialize<T>(raw), stale: false } as RedisCacheEntry<T>
+              ? { value: await this._decryptAndDeserialize<T>(raw, this._redisContext(chunk[index])), stale: false } as RedisCacheEntry<T>
               : raw && typeof raw === 'object' && 'd' in raw
-                ? await this._parseGenerationalRedisHash<T>(chunk[index], raw as Record<string, string>) : null;
+                ? await this._parseRedisHash<T>(chunk[index], raw as Record<string, string>) : null;
             if (!entry || entry.stale) continue;
             if (ttl !== undefined && ttl > 0) entry.expiresAt = Math.min(entry.expiresAt ?? Infinity, startedAt + ttl);
             if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) continue;
@@ -2364,42 +3034,62 @@ export class CacheService {
     return entries;
   }
 
-  private _promoteRedisEntry<T>(key: string, entry: RedisCacheEntry<T>, fallbackTtlMs: number, priority: CachePriority): boolean {
+  private _promoteRedisEntry<T>(key: string, entry: RedisCacheEntry<T>, fallbackTtlMs: number, priority: CachePriority, readEpoch?: number): boolean {
+    this._ensureCachedReadAllowed(readEpoch);
+    if (this._isRedisReadInvalidated(key)) return false;
     const expiresAt = entry.expiresAt ?? Date.now() + fallbackTtlMs;
     if (expiresAt <= Date.now()) return false;
     const admitted = this.l1.set(key, entry.value, expiresAt - Date.now(), priority, entry.staleAt, undefined,
-      entry.tagVersions, entry.setAt, entry.tags, entry.dependsOn);
-    if (admitted) this._restoreEntryMetadata(key, { ...entry, expiresAt });
+      entry.tagVersions, entry.setAt, entry.tags, entry.dependsOn, entry.revision);
+    if (admitted && !this._restoreEntryMetadata(key, { ...entry, expiresAt })) return false;
     return true;
   }
 
-  private async _readDiskEntry<T>(key: string, epoch: string): Promise<{ value: T; entry: DiskCacheEntry } | null> {
+  private async _readDiskEntry<T>(key: string, epoch: string, readEpoch?: number): Promise<{ value: T; entry: DiskCacheEntry } | null> {
+    this._ensureCachedReadAllowed(readEpoch);
     if (this._diskDisabled || this._pendingDiskDeletes.has(key) || !this.watchdog.isDiskAllowed()) return null;
     const start = performance.now();
     const entry = this.disk.load(key);
     const elapsed = performance.now() - start;
     this.watchdog.recordDisk(elapsed);
-    this.watchdog.onCanaryResult(entry !== null, elapsed);
-    if (!entry || this._isTombstonedByPattern(key, entry.setAt ?? 0) || await this._isGenerationalEntryStale(entry.tagVersions) ||
+    this.watchdog.onCanaryResult(true, elapsed); // A clean miss also demonstrates responsive I/O.
+    if (!entry || (this._strictInvalidationReadProtectionEnabled() &&
+        (!entry.revision || this._protectedSpillRevisions.get(key) !== entry.revision)) ||
+        this._isTombstonedByPattern(key, entry.setAt ?? 0) || await this._isGenerationalEntryStale(entry.tagVersions) ||
         this._destroyed || this._getKeyMutationEpoch(key) !== epoch || entry.expiresAt <= Date.now()) return null;
+    this._ensureCachedReadAllowed(readEpoch);
     this.l1.importEntries([{ key, entry: entry as SmartCacheEntry }], this.opts.forbiddenSnapshotPrefixes);
     const hit = this.l1.get(key);
     const value = hit ? hit.value as T : entry.isCompressed
       ? this.codec.decode<T>(entry.data as Buffer) : JSON.parse(entry.data as string) as T;
-    this._restoreEntryMetadata(key, entry);
+    if (!this._restoreEntryMetadata(key, entry)) return null;
+    this._protectedSpillRevisions.delete(key);
     return { value, entry };
   }
 
   /** Common write policy and metadata across get/set/revalidation/draining. */
   private async _writeRedisEntry(
-    key: string, data: unknown, expiresAt: number, setAt: number, tagVersions?: Record<string, number>,
-    staleAt?: number, tags?: string[], dependsOn?: string[], canCommit: () => boolean = () => true,
+    key: string, data: unknown, expiresAt: number, setAt: number, revision: string, tagVersions?: Record<string, number>,
+    staleAt?: number, tags?: string[], dependsOn?: string[], canCommit: () => boolean = () => true, packed?: Buffer,
   ): Promise<void> {
     if (this._redisDisabled || this.opts.l2WriteMode !== 'read-write' || !canCommit() || this._destroyed) return;
     const client = await this.getRedis();
-    const stored = await this._serializeAndEncrypt(JSON.stringify(data) ?? 'undefined');
+    if (this.opts.tagStrategy === 'set' && tags?.length) {
+      await this._registerTags(key, tags, expiresAt);
+      if (!canCommit() || this._destroyed) return;
+    }
+    const useHash = (this.opts.tagStrategy === 'generational' && (tagVersions || typeof client.hgetall === 'function')) ||
+      (tags?.length && typeof client.hgetall === 'function');
+    const hash: Record<string, string> | undefined = useHash
+      ? { t: String(setAt), r: revision, tv: JSON.stringify(tagVersions ?? {}), e: String(expiresAt) } : undefined;
+    if (hash) {
+      if (staleAt !== undefined) hash.s = String(staleAt);
+      if (tags?.length) hash.tags = JSON.stringify(tags);
+      if (dependsOn?.length) hash.deps = JSON.stringify(dependsOn);
+    }
+    const encoded = packed ?? this.codec.encode(data);
+    const stored = await this._serializeAndEncrypt(PREFIX_MSGPACK + encoded.toString('base64'), this._redisContext(key, hash));
     if (!canCommit() || this._destroyed) return;
-    const useHash = this.opts.tagStrategy === 'generational' && (tagVersions || (!this.opts.autoPipeline && typeof client.hgetall === 'function'));
     // Plain legacy Redis strings cannot carry SWR metadata: expire them at soft TTL.
     const remaining = (useHash ? expiresAt : staleAt ?? expiresAt) - Date.now();
     if (remaining <= 0) return;
@@ -2407,11 +3097,7 @@ export class CacheService {
     if (useHash) {
       const transaction = client.multi();
       transaction.del(key); // Safely migrate legacy string values into a hash.
-      const hash: Record<string, string> = { d: stored, t: String(setAt), tv: JSON.stringify(tagVersions ?? {}), e: String(expiresAt) };
-      if (staleAt !== undefined) hash.s = String(staleAt);
-      if (tags?.length) hash.tags = JSON.stringify(tags);
-      if (dependsOn?.length) hash.deps = JSON.stringify(dependsOn);
-      transaction.hset(key, hash);
+      transaction.hset(key, { ...hash!, d: stored });
       transaction.expire(key, ttl);
       const result = await transaction.exec();
       if (!result || result.some(([error]: [Error | null, unknown]) => error)) throw new Error('Redis cache write transaction failed');
@@ -2425,12 +3111,18 @@ export class CacheService {
     this.cb.onSuccess();
   }
 
-  private _deleteIfStale(k: string, setAtMs: number): void {
-    this.l1.deleteIfSetBefore(k, setAtMs);
-    if (!this._diskDisabled) this.disk.delete(k);
+  private _deleteIfStale(k: string, revision: string | undefined): void {
+    // No timestamp fallback: revisionless entries are rejected as stale but left
+    // for expiry/replacement because their write identity was never observed.
+    if (!isWriteRevision(revision)) return;
+    this.l1.deleteIfRevision(k, revision);
+    for (const spill of this._pendingSpills) {
+      if (spill.key === k && spill.revision === revision) spill.cancelled = true;
+    }
+    if (!this._diskDisabled) this.disk.deleteIfRevision(k, revision);
     if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
       void this.getRedis().then(client => {
-        return client.eval(LUA_COMPARE_AND_DELETE, 1, k, String(setAtMs));
+        return client.eval(LUA_COMPARE_AND_DELETE, 1, k, revision);
       }).catch(() => {});
     }
   }
@@ -2439,44 +3131,52 @@ export class CacheService {
    * Serialize payload for L2 Redis storage applying compression and encryption as configured.
    * Offloads to worker thread if pool is active and payload exceeds threshold.
    */
-  private async _serializeAndEncrypt(serialized: string): Promise<string> {
+  private _redisContext(key: string, hash?: Record<string, string>): string {
+    return JSON.stringify(hash
+      ? ['tricache-redis-v2', key, 'hash', hash.t, hash.r, hash.tv, hash.e, hash.s, hash.tags, hash.deps]
+      : ['tricache-redis-v2', key, 'string']);
+  }
+
+  private async _serializeAndEncrypt(serialized: string, context?: string): Promise<string> {
     const isCompressed = (this.opts.customCompressor || (this.opts.compression && this.opts.compression !== 'none')) && serialized.length > this.opts.compressionThresholdBytes;
     if (this._workerPool && !this.opts.customCompressor && (this.enc.isEnabled || isCompressed) && serialized.length > this.opts.workerThresholdBytes) {
-      return this._workerPool.encrypt(serialized);
+      return this._workerPool.encrypt(serialized, context);
     }
     if (isCompressed) {
       const compressed = compressBuffer(Buffer.from(serialized, 'utf8'), this.opts.compression, this.opts.customCompressor);
       if (this.enc.isEnabled) {
-        const encrypted = this.enc.encryptBuffer(compressed);
+        const encrypted = this.enc.encryptBuffer(compressed, context);
         return PREFIX_ENC_COMPRESSED + encrypted.toString('base64');
       }
       return PREFIX_COMPRESSED + compressed.toString('base64');
     }
-    return this.enc.isEnabled ? this.enc.encrypt(serialized) : serialized;
+    return this.enc.isEnabled ? this.enc.encrypt(serialized, context) : serialized;
   }
 
   /**
    * Deserialize raw L2 Redis entry applying decryption and decompression as needed.
    * Offloads to worker thread if pool is active and payload exceeds threshold.
    */
-  private async _decryptAndDeserialize<T>(raw: string): Promise<T> {
+  private async _decryptAndDeserialize<T>(raw: string, context?: string): Promise<T> {
+    this.enc.assertReadPolicy(raw, context);
     let plain: string;
     if (this._workerPool && !this.opts.customCompressor && raw.length > this.opts.workerThresholdBytes) {
-      plain = await this._workerPool.decrypt(raw);
+      plain = await this._workerPool.decrypt(raw, context);
     } else if (raw.startsWith(PREFIX_ENC_COMPRESSED)) {
       const encBuf = Buffer.from(raw.slice(PREFIX_ENC_COMPRESSED.length), 'base64');
-      const decBuf = this.enc.decryptBuffer(encBuf);
+      const decBuf = this.enc.decryptBuffer(encBuf, context);
       const decompressed = decompressBuffer(decBuf, this.opts.compression !== 'none' ? this.opts.compression : 'brotli', this.opts.customCompressor);
       plain = decompressed.toString('utf8');
     } else if (raw.startsWith(PREFIX_COMPRESSED)) {
       const cmpBuf = Buffer.from(raw.slice(PREFIX_COMPRESSED.length), 'base64');
       const decompressed = decompressBuffer(cmpBuf, this.opts.compression !== 'none' ? this.opts.compression : 'brotli', this.opts.customCompressor);
       plain = decompressed.toString('utf8');
-    } else if (raw.startsWith('enc:v1:') || this.enc.isEnabled) {
-      plain = this.enc.decrypt(raw);
+    } else if (/^(?:enc|a128):v[12]:/.test(raw) || this.enc.isEnabled) {
+      plain = this.enc.decrypt(raw, context);
     } else {
       plain = raw;
     }
+    if (plain.startsWith(PREFIX_MSGPACK)) return this.codec.decode<T>(Buffer.from(plain.slice(PREFIX_MSGPACK.length), 'base64'));
     return plain === 'undefined' ? undefined as T : JSON.parse(plain) as T;
   }
 
@@ -2536,9 +3236,10 @@ export class CacheService {
     }
   }
 
-  private async getRedis(): Promise<AnyRedisClient> {
+  private async getRedis(onProbe?: (token: number | null) => void): Promise<AnyRedisClient> {
     this._assertActive('getRedis');
-    if (!this.cb.isAllowed()) throw new Error('tricache: L2 circuit breaker is open');
+    if (!this.cb.isAllowed()) throw new RedisCircuitOpenError();
+    onProbe?.(this.cb.probeToken);
     if (this.redis) return this.redis;
     if (this.redisConnecting) return this.redisConnecting;
 
@@ -2692,25 +3393,37 @@ export class CacheService {
    * NOTE: fs.writeFileSync is INTENTIONAL here: this method is invoked during SIGTERM/SIGINT
    * process termination hooks where asynchronous I/O would risk the Node.js event loop dying or
    * process.exit() being called before the snapshot is physically written to disk.
+   *
+   * @returns `true` when a snapshot was written (or when there was nothing to write),
+   *          `false` when the write failed. Callers that report shutdown success must
+   *          check this value.
    */
-  writeSnapshot(altPath?: string): void {
+  writeSnapshot(altPath?: string): boolean {
+    let staging: string | undefined;
     try {
       const entries = this.l1.exportEntries(this.opts.forbiddenSnapshotPrefixes);
-      if (entries.length === 0) return;
+      if (entries.length === 0) return true;
 
-      const payload = { version: SNAPSHOT_VERSION, writtenAt: Date.now(), entries,
+      const payload = { version: SNAPSHOT_VERSION, namespace: this._namespacePrefix, writtenAt: Date.now(), entries,
         streamId: this.opts.backplaneMode === 'stream' && this._lastStreamId !== '$' ? this._lastStreamId : undefined };
       const packed  = this.codec.encode(payload);
-      const final   = this.enc.isEnabled ? this.enc.encryptBuffer(packed) : packed;
+      const final   = this.enc.isEnabled ? this.enc.encryptBuffer(packed, this._namespacePrefix + 'snapshot-v1') : packed;
       const dest    = altPath ?? this.opts.snapshotPath;
       fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.writeFileSync(dest, final, { mode: 0o600 });
+      staging = `${dest}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(staging, final, { mode: 0o600, flag: 'wx' });
+      fs.renameSync(staging, dest);
+      staging = undefined;
       this.logger.info('Cache snapshot written', {
         path: dest, entries: entries.length,
         sizeKB: Math.round(final.length / 1024), encrypted: this.enc.isEnabled,
       });
+      return true;
     } catch (err) {
       this.logger.warn('Cache snapshot write failed', { error: (err as Error).message });
+      return false;
+    } finally {
+      if (staging) try { fs.unlinkSync(staging); } catch { /* staging may not exist */ }
     }
   }
 
@@ -2721,6 +3434,7 @@ export class CacheService {
    * cache.get() or cache.set() operations run, eliminating cold-start race conditions.
    */
   loadSnapshot(): void {
+    if (this._strictInvalidationReadProtectionEnabled() || this._destroyed) return;
     const snapshotPath = this.opts.snapshotPath;
     try {
       if (!fs.existsSync(snapshotPath)) return;
@@ -2736,24 +3450,27 @@ export class CacheService {
       fs.unlinkSync(snapshotPath); // delete immediately — don't leave cache data on disk
 
       let buf: Buffer;
-      try { buf = this.enc.decryptBuffer(raw); } catch (e) {
+      try { buf = this.enc.decryptBuffer(raw, this._namespacePrefix + 'snapshot-v1'); } catch (e) {
         this.logger.warn('Snapshot rejected: decryption failed', { error: (e as Error).message });
         return;
       }
 
       const snapshot = this.codec.decode(buf) as {
-        version?: number; writtenAt?: number;
+        version?: number; namespace?: string; writtenAt?: number;
         entries?: Array<{ key: string; entry: SmartCacheEntry }>;
         streamId?: string;
       };
 
-      if (!snapshot || snapshot.version !== SNAPSHOT_VERSION) {
-        this.logger.warn('Snapshot rejected: version mismatch', { got: snapshot?.version });
+      if (!snapshot || snapshot.version !== SNAPSHOT_VERSION || snapshot.namespace !== this._namespacePrefix) {
+        this.logger.warn('Snapshot rejected: version or namespace mismatch', {
+          got: snapshot?.version, namespaceMatches: snapshot?.namespace === this._namespacePrefix,
+        });
         return;
       }
 
       const now = Date.now();
-      const writtenAt = snapshot.writtenAt ?? 0;
+      const writtenAt = this._snapshotWrittenAt(snapshot.writtenAt, 'Snapshot');
+      if (writtenAt === null) return;
       const tolerance = this.opts.clockSkewToleranceMs ?? 250;
       if (writtenAt - now > tolerance) {
         this.logger.warn('Snapshot rejected: timestamp too far in future (exceeds clock skew tolerance)', {
@@ -2770,6 +3487,10 @@ export class CacheService {
 
       if (!Array.isArray(snapshot.entries)) {
         this.logger.warn('Snapshot rejected: entries is not an array');
+        return;
+      }
+      if (snapshot.entries.some(item => !item || typeof item.key !== 'string' || !item.key.startsWith(this._dataPrefix))) {
+        this.logger.warn('Snapshot rejected: entry outside namespace');
         return;
       }
 
@@ -2800,17 +3521,19 @@ export class CacheService {
       const entries = this.l1.exportEntries(this.opts.forbiddenSnapshotPrefixes);
       if (entries.length === 0) return false;
 
-      const payload = { version: SNAPSHOT_VERSION, writtenAt: Date.now(), entries,
+      const payload = { version: SNAPSHOT_VERSION, namespace: this._namespacePrefix, writtenAt: Date.now(), entries,
         streamId: this.opts.backplaneMode === 'stream' && this._lastStreamId !== '$' ? this._lastStreamId : undefined };
       const packed  = this.codec.encode(payload);
       let final: Buffer;
       if (this.opts.remoteSnapshot.envelope) {
         final = await EnvelopeEncryption.encrypt(packed, this.opts.remoteSnapshot.envelope);
       } else {
-        final = this.enc.isEnabled ? this.enc.encryptBuffer(packed) : packed;
+        final = this.enc.isEnabled ? this.enc.encryptBuffer(packed, this._namespacePrefix + 'snapshot-v1') : packed;
       }
 
-      await this.opts.remoteSnapshot.adapter.put(final);
+      if (this._destroyed) return false;
+      await this.opts.remoteSnapshot.adapter.put(final, { signal: this._lifecycle.signal });
+      if (this._destroyed) return false;
       this.counters.remoteSnapshotUploads++;
       this.counters.remoteSnapshotLastUploadedAt = Date.now();
       this.logger.info('Remote cache snapshot uploaded', {
@@ -2832,11 +3555,12 @@ export class CacheService {
    * Returns the number of entries successfully imported.
    */
   async loadRemoteSnapshot(): Promise<number> {
-    if (!this.opts.remoteSnapshot) return 0;
+    if (!this.opts.remoteSnapshot || this._strictInvalidationReadProtectionEnabled() || this._destroyed) return 0;
     const maxAgeMs = this.opts.remoteSnapshot.maxAgeMs ?? this.opts.snapshotMaxAgeMs ?? DEFAULT_SNAPSHOT_MAX_AGE;
     const epoch = this._globalEpoch;
     try {
-      const raw = await this.opts.remoteSnapshot.adapter.get();
+      const raw = await this.opts.remoteSnapshot.adapter.get({ signal: this._lifecycle.signal });
+      if (this._destroyed) return 0;
       if (this._destroyed || this._globalEpoch !== epoch) return 0;
       if (!raw || raw.length === 0) {
         this.logger.debug('Remote snapshot not found or empty — starting cold');
@@ -2853,7 +3577,7 @@ export class CacheService {
           }
           buf = await EnvelopeEncryption.decrypt(rawBuf, this.opts.remoteSnapshot.envelope);
         } else {
-          buf = this.enc.decryptBuffer(rawBuf);
+          buf = this.enc.decryptBuffer(rawBuf, this._namespacePrefix + 'snapshot-v1');
         }
       } catch (e) {
         this.counters.remoteSnapshotErrors++;
@@ -2863,19 +3587,26 @@ export class CacheService {
 
       const snapshot = this.codec.decode(buf) as {
         version?: number;
+        namespace?: string;
         writtenAt?: number;
         entries?: Array<{ key: string; entry: SmartCacheEntry }>;
         streamId?: string;
       };
 
-      if (!snapshot || snapshot.version !== SNAPSHOT_VERSION) {
+      if (!snapshot || snapshot.version !== SNAPSHOT_VERSION || snapshot.namespace !== this._namespacePrefix) {
         this.counters.remoteSnapshotErrors++;
-        this.logger.warn('Remote snapshot rejected: version mismatch', { got: snapshot?.version });
+        this.logger.warn('Remote snapshot rejected: version or namespace mismatch', {
+          got: snapshot?.version, namespaceMatches: snapshot?.namespace === this._namespacePrefix,
+        });
         return 0;
       }
 
       const now = Date.now();
-      const writtenAt = snapshot.writtenAt ?? 0;
+      const writtenAt = this._snapshotWrittenAt(snapshot.writtenAt, 'Remote');
+      if (writtenAt === null) {
+        this.counters.remoteSnapshotErrors++;
+        return 0;
+      }
       const tolerance = this.opts.clockSkewToleranceMs ?? 250;
       if (writtenAt - now > tolerance) {
         this.counters.remoteSnapshotErrors++;
@@ -2897,9 +3628,15 @@ export class CacheService {
         this.logger.warn('Remote snapshot rejected: entries is not an array');
         return 0;
       }
+      if (snapshot.entries.some(item => !item || typeof item.key !== 'string' || !item.key.startsWith(this._dataPrefix))) {
+        this.counters.remoteSnapshotErrors++;
+        this.logger.warn('Remote snapshot rejected: entry outside namespace');
+        return 0;
+      }
 
       if (this._destroyed || this._globalEpoch !== epoch) return 0;
       const eligible = snapshot.entries.filter(item => item && !this._keyMutationEpochs.has(item.key));
+      if (this._destroyed) return 0;
       const loaded = this.l1.importEntries(eligible, this.opts.forbiddenSnapshotPrefixes);
       this._restoredSnapshot ||= loaded > 0;
       if (typeof snapshot.streamId === 'string' && /^\d{1,20}-\d{1,20}$/.test(snapshot.streamId)) this._lastStreamId = snapshot.streamId;
@@ -2942,7 +3679,7 @@ export class CacheService {
    */
   async get<T>(
     cacheKey:   string,
-    fetchFn:    () => Promise<T>,
+    fetchFn:    (signal?: AbortSignal) => Promise<T>,
     ttlSeconds: number = 300,
     opts: {
       priority?:    CachePriority;
@@ -2962,9 +3699,13 @@ export class CacheService {
     } = {},
   ): Promise<T> {
     this._assertActive('get');
+    this._ensureCachedReadAllowed();
+    const readProtectionEpoch = this._invalidationReadEpoch;
+    if (ttlSeconds === 0) ttlSeconds = INDEFINITE_TTL_SECONDS;
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds < 0) throw new TypeError('Cache TTL must be finite and non-negative');
     const span = this._startSpan('tricache.get');
     if (this.opts.tracer) span.setAttribute('cache.key_prefix', cacheKey.split(':')[0]);
-    const k = this.nk(cacheKey); // namespaced key used for all storage
+    const k = this.nk(cacheKey); // namespaced data key used for all storage
     this.counters.gets++;
 
     // Normalize all opts fields to plain locals once. Every opts.XXX read
@@ -2972,6 +3713,7 @@ export class CacheService {
     // different option shapes: {}, { swr }, { refreshAhead }, { tags }, etc.
     // Reading everything here collapses all downstream accesses to fast
     // monomorphic local-variable reads regardless of call-site variety.
+    const optDependencies = opts.dependsOn ?? this.keyDependencies.get(k)?.map(pattern => this.undk(pattern));
     const optSwr          = opts.swr          ?? 0;
     const optPriority     = opts.priority;
     const optRefreshAhead = opts.refreshAhead;
@@ -2985,13 +3727,14 @@ export class CacheService {
     const l1Hit = this.l1.get(k);
     if (l1Hit !== null) {
       const isGenerationalStale = await this._isGenerationalEntryStale(l1Hit.tagVersions);
+      this._ensureCachedReadAllowed(readProtectionEpoch);
 
       if (isGenerationalStale) {
-        this._deleteIfStale(k, l1Hit.setAt ?? 0);
+        this._deleteIfStale(k, l1Hit.revision);
       } else if (!l1Hit.isStale || optSwr > 0) {
         if (l1Hit.isStale) {
           const swrGraceMs = optSwr * 1_000;
-          if (swrGraceMs > 0 && !this.revalidating.has(k)) {
+          if (swrGraceMs > 0 && !this.revalidating.has(k) && this.l1.getEntry(k)?.revision === l1Hit.revision) {
             const priority = optPriority ?? inferPriority(cacheKey);
             this.revalidating.add(k);
             void this._revalidate(
@@ -3001,6 +3744,7 @@ export class CacheService {
               swrGraceMs,
               priority,
               l1Hit.tagVersions ?? (optTags ? Object.fromEntries(optTags.map(t => [t, 0])) : undefined),
+              l1Hit.dependsOn,
             );
             this.counters.swrRevalidations++;
             this.logger.debug('SWR: serving stale, revalidating', { cacheKey });
@@ -3023,7 +3767,7 @@ export class CacheService {
               ? remaining <= l1Hit.delta * xb * -Math.log(Math.random())
               : false;
 
-            if ((shouldRefreshAhead || shouldXFetch) && !this.revalidating.has(k)) {
+            if ((shouldRefreshAhead || shouldXFetch) && !this.revalidating.has(k) && this.l1.getEntry(k)?.revision === l1Hit.revision) {
               const priority = optPriority ?? inferPriority(cacheKey);
               this.revalidating.add(k);
               void this._revalidate(
@@ -3033,6 +3777,7 @@ export class CacheService {
                 optSwr * 1_000,
                 priority,
                 l1Hit.tagVersions ?? (optTags ? Object.fromEntries(optTags.map(t => [t, 0])) : undefined),
+                l1Hit.dependsOn,
               );
               this.counters.swrRevalidations++;
               this.logger.debug(
@@ -3043,15 +3788,14 @@ export class CacheService {
           }
         }
         this.counters.l1Hits++;
-        this.opts.onHit?.(cacheKey, 'l1');
+        this._notifyReadObserver(cacheKey, 'l1');
         if (this.opts.frozen) deepFreeze(l1Hit.value);
         span.setAttribute('cache.hit', true)
           .setAttribute('cache.item.tier', 'memory')
           .setAttribute('cache.hit_tier', 'l1')
           .end();
-        return (this.opts.cloneStrategy === 'structuredClone' && l1Hit.value != null && typeof l1Hit.value === 'object')
-          ? structuredClone(l1Hit.value) as T
-          : l1Hit.value as T;
+        this._ensureCachedReadAllowed(readProtectionEpoch);
+        return this._prepareReadValue(l1Hit.value as T, readProtectionEpoch);
       }
     }
 
@@ -3070,24 +3814,30 @@ export class CacheService {
       span.setAttribute('cache.hit', true)
         .setAttribute('cache.stampede_coalesced', true)
         .end();
-      return this._prepareReadValue(await existing as T);
+      const value = await existing as T;
+      this._ensureCachedReadAllowed(readProtectionEpoch);
+      return this._prepareReadValue(value, readProtectionEpoch);
     }
 
     const mutationEpochAtStart = this._getKeyMutationEpoch(k);
+    const finishDependencies = this._trackPendingDependencies(k, optDependencies);
     const executionPromise: Promise<T> = Promise.resolve().then(async () => {
       try {
         // ── Tier 1.5: disk tier (evicted L1 entries) — protected by latency watchdog ──
-        const diskHit = await this._readDiskEntry<T>(k, mutationEpochAtStart);
+        const diskHit = await this._readDiskEntry<T>(k, mutationEpochAtStart, readProtectionEpoch);
         if (diskHit && (diskHit.entry.staleAt === undefined || diskHit.entry.staleAt > Date.now() || optSwr > 0)) {
+          this._ensureCachedReadAllowed(readProtectionEpoch);
           this.counters.diskHits++;
-          this.opts.onHit?.(cacheKey, 'disk');
+          this._notifyReadObserver(cacheKey, 'disk');
           span.setAttribute('cache.hit', true).setAttribute('cache.item.tier', 'disk').setAttribute('cache.hit_tier', 'disk');
           if (diskHit.entry.staleAt !== undefined && diskHit.entry.staleAt <= Date.now() && optSwr > 0 && !this.revalidating.has(k)) {
             this.revalidating.add(k);
             this.counters.swrRevalidations++;
             void this._revalidate(k, fetchFn, ttlMs, swrGraceMs, priority,
-              diskHit.entry.tagVersions ?? Object.fromEntries((diskHit.entry.tags ?? []).map(tag => [tag, 0])));
+              diskHit.entry.tagVersions ?? Object.fromEntries((diskHit.entry.tags ?? []).map(tag => [tag, 0])),
+              diskHit.entry.dependsOn);
           }
+          this._ensureCachedReadAllowed(readProtectionEpoch);
           return diskHit.value;
         }
 
@@ -3097,6 +3847,7 @@ export class CacheService {
             const client = await this.getRedis();
             const redisStart = performance.now();
             const redisHit = await this._readRedisEntry<T>(client, k, true);
+            this._ensureCachedReadAllowed(readProtectionEpoch);
             const redisElapsed = performance.now() - redisStart;
             this.watchdog.recordRedis(redisElapsed);
             this.cb.onSuccess();
@@ -3111,9 +3862,10 @@ export class CacheService {
                   : parsed;
                 return liveVal as T;
               }
-              if (!this._promoteRedisEntry(k, redisHit, ttlMs, priority)) throw new Error('Redis entry expired during promotion');
+              if (!this._promoteRedisEntry(k, redisHit, ttlMs, priority, readProtectionEpoch)) throw new Error('Redis entry expired during promotion');
+              this._ensureCachedReadAllowed(readProtectionEpoch);
               this.counters.l2Hits++;
-              this.opts.onHit?.(cacheKey, 'l2');
+              this._notifyReadObserver(cacheKey, 'l2');
               this.logger.debug(redisHit.tagVersions ? 'L2 hit (Redis hash)' : 'L2 hit (Redis)', { cacheKey });
               span.setAttribute('cache.hit', true)
                 .setAttribute('cache.item.tier', 'remote')
@@ -3121,19 +3873,21 @@ export class CacheService {
               if (redisHit.staleAt !== undefined && redisHit.staleAt <= Date.now() && optSwr > 0 && !this.revalidating.has(k)) {
                 this.revalidating.add(k);
                 this.counters.swrRevalidations++;
-                void this._revalidate(k, fetchFn, ttlMs, swrGraceMs, priority, redisHit.tagVersions);
+                void this._revalidate(k, fetchFn, ttlMs, swrGraceMs, priority, redisHit.tagVersions, redisHit.dependsOn);
               }
               return parsed as T;
             }
           } catch (err) {
-            this.cb.onFailure();
+            if (err instanceof CacheInvalidationUnavailableError) throw err;
+            this.cb.onFailure(err);
             this.logger.debug('Redis unavailable, continuing to fetch', { cacheKey, error: (err as Error).message });
           }
         }
 
         // Cache MISS across all tiers: fetchFn
+        this._ensureCachedReadAllowed(readProtectionEpoch);
         span.setAttribute('cache.hit', false).setAttribute('cache.hit_tier', 'miss');
-        this.opts.onMiss?.(cacheKey);
+        this._notifyReadObserver(cacheKey);
 
         this.counters.fetches++;
         // Capture generations before origin work, never stamp an old result with
@@ -3141,10 +3895,11 @@ export class CacheService {
         const tagSnapshot = this.opts.tagStrategy === 'generational' && optTags?.length
           ? Object.fromEntries(await Promise.all(optTags.map(async tag => [tag, await this._getTagVersion(tag)])))
           : undefined;
+        this._ensureCachedReadAllowed(readProtectionEpoch);
         const fetchStart  = Date.now();
         let data: T;
         try {
-          data = await fetchFn();
+          data = this._prepareWriteValue(await this._runOrigin(fetchFn));
         } catch (fetchErr) {
           span.setStatus({
             code: 2,
@@ -3154,6 +3909,7 @@ export class CacheService {
           throw fetchErr;
         }
         const delta       = Date.now() - fetchStart;
+        this._ensureCachedReadAllowed(readProtectionEpoch);
 
         // Negative caching: null/undefined results get their own (shorter) TTL
         const notFoundTtlMs = (optNotFoundTtl ?? this.opts.notFoundTtl) * 1_000;
@@ -3163,11 +3919,12 @@ export class CacheService {
           this.latencyTracker.record(k, delta);
           const p95 = this.latencyTracker.p95(k);
           if (p95 !== null) {
-            const adaptedMs = Math.round(p95 * this.opts.adaptiveTtlMultiplier * 1_000);
-            effectiveTtl = Math.max(
+            effectiveTtl = Math.min(effectiveTtl, resolveAdaptiveTtlMs(
+              p95,
+              this.opts.adaptiveTtlMultiplier,
               this.opts.adaptiveTtlMinMs,
-              Math.min(this.opts.adaptiveTtlMaxMs, adaptedMs),
-            );
+              this.opts.adaptiveTtlMaxMs,
+            ));
           }
         }
 
@@ -3175,13 +3932,8 @@ export class CacheService {
         const storeTtl = swrGraceMs > 0 ? effectiveTtl + swrGraceMs : effectiveTtl;
 
         const activeTagVersions = tagSnapshot;
-        if (optTags?.length) {
-          if (this.opts.tagStrategy === 'generational') {
-            if (await this._isGenerationalEntryStale(tagSnapshot)) return data;
-          } else {
-            await this._registerTags(k, optTags, Math.ceil(storeTtl / 1_000));
-          }
-        }
+        if (optTags?.length && this.opts.tagStrategy === 'generational' && await this._isGenerationalEntryStale(tagSnapshot)) return data;
+        this._ensureCachedReadAllowed(readProtectionEpoch);
 
         if (this._getKeyMutationEpoch(k) !== mutationEpochAtStart) {
           this.logger.debug('Aborting in-flight cache commit — key was mutated or deleted during fetch', { cacheKey });
@@ -3195,18 +3947,22 @@ export class CacheService {
         }
 
         const writeTs = Date.now();
+        const revision = crypto.randomUUID();
         this._invalidateDiskKey(k);
-        this.l1.set(k, data, storeTtl, priority, staleAt, delta, activeTagVersions, writeTs, optTags, opts.dependsOn);
-        this._restoreEntryMetadata(k, { tags: optTags, dependsOn: opts.dependsOn, expiresAt: writeTs + storeTtl });
+        const packed = this.codec.encode(data);
+        this.l1.setPacked(k, packed, data, storeTtl, priority, staleAt, delta, activeTagVersions, writeTs, optTags, optDependencies, revision);
+        const admitted = this.l1.getEntry(k);
+        const expiresAt = admitted?.revision === revision ? admitted.expiresAt : writeTs + storeTtl;
+        this._restoreEntryMetadata(k, { tags: optTags, dependsOn: optDependencies, expiresAt });
 
         if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
           try {
-            await this._writeRedisEntry(k, data, writeTs + storeTtl, writeTs, activeTagVersions, staleAt, optTags, opts.dependsOn,
-              () => this._getKeyMutationEpoch(k) === mutationEpochAtStart);
+            await this._writeRedisEntry(k, data, expiresAt, writeTs, revision, activeTagVersions, staleAt, optTags, optDependencies,
+              () => this._cachedReadAllowed(readProtectionEpoch) && this._getKeyMutationEpoch(k) === mutationEpochAtStart, packed);
             this.cb.onSuccess();
             this.logger.debug('Cached L1+L2', { cacheKey, ttlSeconds, encrypted: this.enc.isEnabled });
-          } catch {
-            this.cb.onFailure();
+          } catch (err) {
+            this.cb.onFailure(err);
             this.logger.debug('Cached L1 only (Redis unavailable)', { cacheKey });
           }
         } else {
@@ -3215,13 +3971,14 @@ export class CacheService {
 
         return data;
       } finally {
+        finishDependencies();
         if (this.inflight.get(k) === executionPromise) this.inflight.delete(k);
         span.end();
       }
     });
 
     this.inflight.set(k, executionPromise);
-    return this._prepareReadValue(await executionPromise);
+    return this._prepareReadValue(await executionPromise, readProtectionEpoch);
   }
 
   /**
@@ -3234,20 +3991,26 @@ export class CacheService {
    * @param timeoutMs Maximum time permitted for snapshot persistence before timing out. Default: 8000ms.
    */
   async flushSnapshotOnShutdown(timeoutMs = 8_000): Promise<boolean> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error('Shutdown timeout must be finite and non-negative');
+    const deadline = performance.now() + timeoutMs;
+    let timedOut = false;
     const flusher = async (): Promise<boolean> => {
       let localOk = true;
       let remoteOk = true;
 
       if (!this._diskDisabled) {
-        try {
-          this.writeSnapshot();
-        } catch (err) {
-          localOk = false;
-          this.logger.warn('flushSnapshotOnShutdown: disk snapshot write failed', { error: (err as Error).message });
-        }
+        localOk = await this._drainPendingDiskWork(timeoutMs);
+        if (!localOk) this.logger.warn('flushSnapshotOnShutdown: disk writes did not drain before snapshot deadline');
+        if (!localOk || timedOut || this._destroyed || performance.now() >= deadline) return false;
+        // writeSnapshot() swallows its own error and returns a boolean; the
+        // previous try/catch could never observe a failure and always reported
+        // success even when the destination was unwritable.
+        localOk = this.writeSnapshot();
+        if (!localOk) this.logger.warn('flushSnapshotOnShutdown: disk snapshot write failed');
       }
 
       if (this.opts.remoteSnapshot && this.opts.remoteSnapshot.saveOnShutdown !== false) {
+        if (timedOut || this._destroyed || performance.now() >= deadline) return false;
         try {
           remoteOk = await this.writeRemoteSnapshot();
         } catch (err) {
@@ -3265,6 +4028,7 @@ export class CacheService {
         flusher(),
         new Promise<boolean>((resolve) => {
           timer = setTimeout(() => {
+            timedOut = true;
             this.logger.warn(`flushSnapshotOnShutdown timed out after ${timeoutMs}ms`);
             resolve(false);
           }, timeoutMs);
@@ -3273,6 +4037,23 @@ export class CacheService {
       ]);
     } finally {
       if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async _drainPendingDiskWork(timeoutMs: number): Promise<boolean> {
+    if (this._diskDisabled) return true;
+    const deadline = performance.now() + timeoutMs;
+    while (true) {
+      if (this._pendingSpillCount > 0) {
+        if (performance.now() >= deadline) return false;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        continue;
+      }
+      const remaining = Math.max(0, deadline - performance.now());
+      if (!await this.disk.drain(remaining)) return false;
+      if (this._pendingSpillCount === 0 && this.disk.backpressure.getStats().activeWrites === 0 &&
+          this.disk.backpressure.getStats().pendingWrites === 0) return true;
+      if (performance.now() >= deadline) return false;
     }
   }
 
@@ -3303,31 +4084,38 @@ export class CacheService {
    *   tags: ['users'],
    * });
    */
-  wrap<T>(cacheKey: string, fetchFn: () => Promise<T>, options?: WrapOptions): Promise<T> {
+  wrap<T>(cacheKey: string, fetchFn: (signal?: AbortSignal) => Promise<T>, options?: WrapOptions): Promise<T> {
     const ttl = options?.ttl ?? 300;
     return this.get<T>(cacheKey, fetchFn, ttl, options);
   }
 
   private async _revalidate<T>(
     cacheKey:  string,
-    fetchFn:   () => Promise<T>,
+    fetchFn:   (signal?: AbortSignal) => Promise<T>,
     ttlMs:     number,
     swrGraceMs: number,
     priority:  CachePriority,
     knownTagVersions?: Record<string, number>,
+    knownDependencies?: string[],
   ): Promise<void> {
     const startEpoch = this._getKeyMutationEpoch(cacheKey);
+    const readProtectionEpoch = this._invalidationReadEpoch;
     const previous = this.l1.getEntry(cacheKey);
     const tags = previous?.tags ?? Object.keys(knownTagVersions ?? {});
-    const dependencies = previous?.dependsOn;
+    const dependencies = previous?.dependsOn ?? knownDependencies;
+    let finishDependencies = () => {};
+    let finishBackground = () => {};
     try {
+      this._ensureCachedReadAllowed(readProtectionEpoch);
+      finishBackground = this._backgroundWork.acquire();
+      finishDependencies = this._trackPendingDependencies(cacheKey, dependencies);
       const fetchStart = Date.now();
-      const data       = await fetchFn();
+      const data       = this._prepareWriteValue(await this._runOrigin(fetchFn));
       const delta      = Date.now() - fetchStart;
       const staleAt    = Date.now() + ttlMs;
 
       // Invalidation fence: if the key was deleted or mutated while fetchFn was in-flight, abort commit!
-      if (this._getKeyMutationEpoch(cacheKey) !== startEpoch) {
+      if (this._destroyed || !this._cachedReadAllowed(readProtectionEpoch) || this._getKeyMutationEpoch(cacheKey) !== startEpoch) {
         this.logger.debug('SWR: aborting revalidation commit — key was mutated or deleted during fetch', { cacheKey });
         return;
       }
@@ -3355,27 +4143,39 @@ export class CacheService {
         }
       }
 
-      if (this._getKeyMutationEpoch(cacheKey) !== startEpoch) {
+      if (this._destroyed || !this._cachedReadAllowed(readProtectionEpoch) || this._getKeyMutationEpoch(cacheKey) !== startEpoch) {
         this.logger.debug('SWR: aborting revalidation commit — key was mutated or deleted during tag resolution', { cacheKey });
         return;
       }
 
       const writeTs = Date.now();
+      const revision = crypto.randomUUID();
       this._invalidateDiskKey(cacheKey);
-      this.l1.set(cacheKey, data, ttlMs + swrGraceMs, priority, staleAt, delta, activeTagVersions, writeTs, tags, dependencies);
-      this._restoreEntryMetadata(cacheKey, { tags, dependsOn: dependencies, expiresAt: writeTs + ttlMs + swrGraceMs });
+      const packed = this.codec.encode(data);
+      this.l1.setPacked(cacheKey, packed, data, ttlMs + swrGraceMs, priority, staleAt, delta, activeTagVersions, writeTs, tags, dependencies, revision);
+      const admitted = this.l1.getEntry(cacheKey);
+      const expiresAt = admitted?.revision === revision ? admitted.expiresAt : writeTs + ttlMs + swrGraceMs;
+      this._restoreEntryMetadata(cacheKey, { tags, dependsOn: dependencies, expiresAt });
 
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         try {
-          await this._writeRedisEntry(cacheKey, data, writeTs + ttlMs + swrGraceMs, writeTs, activeTagVersions, staleAt, tags, dependencies,
-            () => this._getKeyMutationEpoch(cacheKey) === startEpoch);
+          await this._writeRedisEntry(cacheKey, data, expiresAt, writeTs, revision, activeTagVersions, staleAt, tags, dependencies,
+            () => this._cachedReadAllowed(readProtectionEpoch) && this._getKeyMutationEpoch(cacheKey) === startEpoch, packed);
         } catch { /* ok */ }
       }
       this.logger.debug('SWR: revalidation complete', { cacheKey });
     } catch (err) {
-      if (this.opts.staleIfError > 0 && this._getKeyMutationEpoch(cacheKey) === startEpoch) {
+      if (!(err instanceof CacheCapacityError) && !this._destroyed && this._cachedReadAllowed(readProtectionEpoch) && previous && this.opts.staleIfError > 0 && this._getKeyMutationEpoch(cacheKey) === startEpoch) {
         const additionalMs = this.opts.staleIfError * 1_000;
-        this.l1.bumpExpiry(cacheKey, additionalMs);
+        const horizon = (previous.setAt ?? 0) + (previous.ttlMs ?? 0) + additionalMs;
+        if (this.l1.getEntry(cacheKey)?.revision === previous.revision && this.l1.bumpExpiry(cacheKey, additionalMs, horizon)) {
+          const retained = this.l1.getEntry(cacheKey);
+          if (retained?.dependsOn?.length) this._dependencyExpirations.set(cacheKey, retained.expiresAt);
+          if (retained?.tags?.length) {
+            this._rememberTags(cacheKey, retained.tags, retained.expiresAt);
+            if (this.opts.tagStrategy === 'set') await this._registerTags(cacheKey, retained.tags, retained.expiresAt);
+          }
+        }
         this.logger.debug('SWR: revalidation failed, stale-if-error extending expiry', {
           cacheKey, staleIfErrorSecs: this.opts.staleIfError,
         });
@@ -3383,6 +4183,8 @@ export class CacheService {
         this.logger.debug('SWR: revalidation failed', { cacheKey, error: (err as Error).message });
       }
     } finally {
+      finishDependencies();
+      finishBackground();
       this.revalidating.delete(cacheKey);
     }
   }
@@ -3391,12 +4193,20 @@ export class CacheService {
 
   /** Explicitly write a value into L1 (+ L2 in production). */
   async set<T>(cacheKey: string, data: T, ttlSeconds = 300, priority?: CachePriority, opts?: { tags?: string[]; dependsOn?: string[] }): Promise<void> {
+    return this._set(cacheKey, data, ttlSeconds, priority, opts);
+  }
+
+  private async _set<T>(cacheKey: string, data: T, ttlSeconds = 300, priority?: CachePriority,
+    opts?: { tags?: string[]; dependsOn?: string[] }, readEpoch?: number): Promise<void> {
     this._assertActive('set');
+    if (readEpoch !== undefined) this._ensureCachedReadAllowed(readEpoch);
+    data = this._prepareWriteValue(data);
     const span  = this._startSpan('tricache.set');
     if (this.opts.tracer) {
       span.setAttribute('cache.key_prefix', cacheKey.split(':')[0]);
       span.setAttribute('cache.ttl', ttlSeconds);
     }
+    let finishDependencies = () => {};
     try {
       // ttl 0 = indefinite (documented contract, used by the NestJS store): map to
       // a far-future expiry instead of computing expiresAt = now + 0ms, which
@@ -3408,7 +4218,7 @@ export class CacheService {
       const existingEntry = this.l1.getEntry(k);
       const requestedTags = opts?.tags ?? existingEntry?.tags ?? this.keyTags.get(k)?.tags;
       const requestedDependencies = opts?.dependsOn ?? existingEntry?.dependsOn;
-      this._bumpKeyMutation(k);
+      finishDependencies = this._trackPendingDependencies(k, requestedDependencies, true);
       const epoch = this._getKeyMutationEpoch(k);
       this.inflight.delete(k);
       this._invalidateDiskKey(k);
@@ -3419,34 +4229,35 @@ export class CacheService {
         ? (this.opts.hierarchicalTags ? expandHierarchicalTags(requestedTags, this.opts.tagHierarchyDelimiter) : requestedTags)
         : undefined;
 
-      if (tagsToRegister?.length) {
-        if (this.opts.tagStrategy === 'generational') {
-          const vers = await Promise.all(tagsToRegister.map(tag => this._getTagVersion(tag)));
-          activeTagVersions = {};
-          for (let i = 0; i < tagsToRegister.length; i++) {
-            activeTagVersions[tagsToRegister[i]] = vers[i];
-          }
-        } else {
-          await this._registerTags(k, tagsToRegister, effectiveTtlSeconds);
+      if (tagsToRegister?.length && this.opts.tagStrategy === 'generational') {
+        const vers = await Promise.all(tagsToRegister.map(tag => this._getTagVersion(tag)));
+        activeTagVersions = {};
+        for (let i = 0; i < tagsToRegister.length; i++) {
+          activeTagVersions[tagsToRegister[i]] = vers[i];
         }
       }
 
+      if (readEpoch !== undefined) this._ensureCachedReadAllowed(readEpoch);
       if (this._destroyed || this._getKeyMutationEpoch(k) !== epoch) return;
       const writeTs = Date.now();
-      this.l1.set(k, data, ttlMs, p, undefined, undefined, activeTagVersions, writeTs, tagsToRegister, requestedDependencies);
-      this._rememberTags(k, tagsToRegister ?? [], writeTs + ttlMs);
+      const revision = crypto.randomUUID();
+      const packed = this.codec.encode(data);
+      this.l1.setPacked(k, packed, data, ttlMs, p, undefined, undefined, activeTagVersions, writeTs, tagsToRegister, requestedDependencies, revision);
+      const admitted = this.l1.getEntry(k);
+      const expiresAt = admitted?.revision === revision ? admitted.expiresAt : writeTs + ttlMs;
+      this._rememberTags(k, tagsToRegister ?? [], expiresAt);
 
       // Register dependency patterns: when any key matching a pattern is deleted,
       // this key (k) is automatically cascaded.
-      this._registerDependencies(k, requestedDependencies);
+      this._registerDependencies(k, requestedDependencies, expiresAt);
 
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         try {
-          await this._writeRedisEntry(k, data, writeTs + ttlMs, writeTs, activeTagVersions, undefined, tagsToRegister, requestedDependencies,
-            () => this._getKeyMutationEpoch(k) === epoch);
+          await this._writeRedisEntry(k, data, expiresAt, writeTs, revision, activeTagVersions, undefined, tagsToRegister, requestedDependencies,
+            () => (readEpoch === undefined || this._cachedReadAllowed(readEpoch)) && this._getKeyMutationEpoch(k) === epoch, packed);
           this.cb.onSuccess();
         } catch (err) {
-          this.cb.onFailure();
+          this.cb.onFailure(err);
           this.logger.debug('set: Redis unavailable', { cacheKey, error: (err as Error).message });
         }
       }
@@ -3461,31 +4272,33 @@ export class CacheService {
       span.recordException?.(err);
       throw err;
     } finally {
+      finishDependencies();
       span.end();
     }
   }
 
   /**
-   * Register tags for a cache key in the in-process index and (if Redis is enabled) in
-   * the Redis SADD index. Tags are best-effort — a Redis failure does not throw.
+   * Retain remote discovery through the entry's hard deadline plus cleanup grace.
+   * Each atomic registration initializes new sets and only extends expiring sets;
+   * existing persistent sets retain their unknown member lifetimes. Local metadata
+   * is maintained at admission/retention changes. Redis failure remains best effort.
    */
-  private async _registerTags(k: string, tags: string[], ttlSeconds: number): Promise<void> {
-    const effectiveTtl = ttlSeconds > 0 ? ttlSeconds : INDEFINITE_TTL_SECONDS;
-    const expiresAt = Date.now() + effectiveTtl * 1_000;
+  private async _registerTags(k: string, tags: string[], expiresAt: number): Promise<void> {
+    const deadline = Math.ceil(expiresAt) + TAG_REGISTRY_GRACE_MS;
+    if (!Number.isSafeInteger(deadline) || deadline <= 0) return;
     const uniqueTags = Array.from(new Set(tags));
-    this._rememberTags(k, uniqueTags, expiresAt);
     if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
       try {
         const client = await this.getRedis();
-        const pl = client.pipeline();
-        for (const tag of uniqueTags) {
-          const tagKey = this.nk(`_tag_:${tag}`);
-          pl.sadd(tagKey, k);
-          pl.expire(tagKey, effectiveTtl + 3_600);
-        }
-        await pl.exec();
+        const results = await Promise.allSettled(uniqueTags.map(tag =>
+          client.eval(LUA_REGISTER_TAG, 1, this.tagIndexKey(tag), k, String(deadline))));
+        const failed = results.find(result => result.status === 'rejected');
+        if (failed?.status === 'rejected') throw failed.reason;
         this.cb.onSuccess();
-      } catch { this.cb.onFailure(); /* tags are best-effort */ }
+      } catch (err) {
+        this.cb.onFailure(err);
+        this.logger.debug('Tag registry registration failed', { error: (err as Error).message });
+      }
     }
   }
 
@@ -3500,12 +4313,16 @@ export class CacheService {
     this._assertActive('delete');
     const span      = this._startSpan('tricache.delete');
     if (this.opts.tracer) span.setAttribute('cache.key_prefix', cacheKey.split(':')[0]);
+    let finishInvalidation = () => {};
+    let cascade: DependencyCascade | undefined;
     try {
       const isPattern = cacheKey.includes('*');
       const k         = this.nk(cacheKey);
+      finishInvalidation = this._beginRedisInvalidation(k, isPattern);
       this.counters.deletes++;
 
       if (isPattern) {
+        cascade = this._cascadeDependenciesForPattern(k);
         this._fenceInvalidation();
         const pfx = k.endsWith('*') ? k.slice(0, -1) : k;
         for (const liveKey of this.l1.liveKeys()) {
@@ -3529,15 +4346,15 @@ export class CacheService {
           if (this._matchesGlob(kdKey, k)) this._removeKeyDependencies(kdKey);
         }
       } else {
+        // Resolve the graph before L1 eviction callbacks remove dependency edges.
+        cascade = this._cascadeDependencies(k);
         this._bumpKeyMutation(k);
         this.inflight.delete(k);
         this.l1.delete(k);
         this._invalidateDiskKey(k);
         this._removeKeyTags(k);
-        // Cascade: invalidate any key that declared it depends on this exact key's pattern
-        this._cascadeDependencies(k);
-        // Clean up: remove k from all dependency registrations (it is gone)
         this._removeKeyDependencies(k);
+        this._l1Counters.delete(k);
       }
 
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
@@ -3545,9 +4362,11 @@ export class CacheService {
           const client = await this.getRedis();
           if (isPattern) {
             const keys = await this._scanKeys(client, k);
-            await this._deleteRedisKeys(client, keys);
+            await this._deleteRedisKeys(client, [...new Set([...keys, ...(cascade?.keys ?? [])])]);
           } else {
-            if (this.opts.autoPipeline && this.pipeliner) {
+            if (cascade?.keys.length) {
+              await this._deleteRedisKeys(client, [k, ...cascade.keys]);
+            } else if (this.opts.autoPipeline && this.pipeliner) {
               await this.pipeliner.del(k);
             } else {
               await client.del(k);
@@ -3555,21 +4374,23 @@ export class CacheService {
           }
           this.cb.onSuccess();
         } catch (err) {
-          this.cb.onFailure();
+          this.cb.onFailure(err);
           this.logger.debug('delete: Redis unavailable', { cacheKey, error: (err as Error).message });
         }
       }
 
-      if (this.opts.awaitInvalidationBackplane) {
-        await this.publishInvalidation(isPattern ? 'del-glob' : 'del', k, undefined, false, true);
-      } else {
-        void this.publishInvalidation(isPattern ? 'del-glob' : 'del', k, undefined, false, true);
-      }
+      const publication = isPattern
+        ? this._publishPatternAndKeyInvalidations(k, cascade?.keys ?? [])
+        : this._publishKeyInvalidations([k, ...(cascade?.keys ?? [])]);
+      if (this.opts.awaitInvalidationBackplane) await publication;
+      else void publication;
     } catch (err) {
       span.setStatus({ code: 2, message: err instanceof Error ? err.message : String(err) });
       span.recordException?.(err);
       throw err;
     } finally {
+      cascade?.finish();
+      finishInvalidation();
       span.end();
     }
   }
@@ -3579,8 +4400,12 @@ export class CacheService {
   /**
    * Distributed counter.
    *
-   * When Redis is active, atomically increments the key via `INCR` and returns
-   * the new (fleet-wide) value. On a Redis error it increments `counters.errors`
+   * When Redis is active, one single-key script increments and applies missing
+   * expiry, returning the new fleet-wide value. A positive TTL starts a fixed
+   * window only when no expiry exists; subsequent increments do not extend it.
+   * Omitted/zero TTL creates a permanent counter and preserves existing expiry.
+   * Positive fractional seconds round up to milliseconds. Invalid TTLs reject
+   * before mutation. On a Redis error it increments `counters.errors`
    * and, by default, fails OPEN — returning `0` so a caller's
    * `if (count > LIMIT) reject()` guard does NOT reject during an outage. Set
    * `failClosed: true` to re-throw the error instead, enforcing the limit even
@@ -3594,6 +4419,11 @@ export class CacheService {
    */
   async increment(cacheKey: string, ttlSeconds?: number): Promise<number> {
     this._assertActive('increment');
+    const ttlMs = ttlSeconds === undefined ? 0 : Math.ceil(ttlSeconds * 1_000);
+    if ((ttlSeconds !== undefined && (!Number.isFinite(ttlSeconds) || ttlSeconds < 0)) ||
+        !Number.isSafeInteger(ttlMs) || !Number.isSafeInteger(Date.now() + ttlMs)) {
+      throw new RangeError('Counter TTL must be finite, non-negative, and fit an integer-millisecond deadline');
+    }
     const k = this.nk(cacheKey);
 
     if (this._redisDisabled || this.opts.l2WriteMode === 'read-only') {
@@ -3605,9 +4435,10 @@ export class CacheService {
         );
       }
       const now   = Date.now();
-      const ttlMs = (ttlSeconds ?? DEFAULT_COUNTER_TTL_SECONDS) * 1_000;
       const entry = this._l1Counters.get(k);
       if (entry && entry.expiresAt > now) {
+        if (!Number.isSafeInteger(entry.value + 1)) throw new RangeError('Counter value exceeds the safe integer range');
+        if (ttlMs > 0 && entry.expiresAt === Infinity) entry.expiresAt = now + ttlMs;
         entry.value++;
         return entry.value;
       }
@@ -3620,18 +4451,21 @@ export class CacheService {
           if (oldest !== undefined) this._l1Counters.delete(oldest);
         }
       }
-      this._l1Counters.set(k, { value: 1, expiresAt: now + ttlMs });
+      this._l1Counters.set(k, { value: 1, expiresAt: ttlMs > 0 ? now + ttlMs : Infinity });
       return 1;
     }
 
     try {
       const client = await this.getRedis();
-      const count  = await client.incr(k);
-      if (count === 1 && ttlSeconds) await client.expire(k, ttlSeconds);
+      const result = await client.eval(LUA_INCREMENT_COUNTER, 1, k, String(ttlMs));
+      const count = typeof result === 'number' ? result
+        : typeof result === 'string' && result.trim() !== '' ? Number(result) : NaN;
+      if (!Number.isSafeInteger(count)) throw new Error('Invalid Redis counter result: expected a safe integer');
+      this.cb.onSuccess();
       return count;
     } catch (err) {
       this.counters.counterErrors++;
-      this.cb.onFailure();
+      this.cb.onFailure(err);
       this.logger.error('increment: Redis error', { cacheKey }, err as Error);
       if (this.opts.failClosed) throw err;
       return 0;
@@ -3651,13 +4485,17 @@ export class CacheService {
     this._assertActive('clear');
     const span = this._startSpan('tricache.clear');
     if (this.opts.tracer) span.setAttribute('cache.prefix', prefix || '*');
+    let finishInvalidation = () => {};
+    let cascade: DependencyCascade | undefined;
     try {
       this.counters.deletes++;
       const k = prefix
         ? this.nk(prefix.includes('*') ? prefix : `${prefix}*`)
         : undefined;
+      finishInvalidation = this._beginRedisInvalidation(k ?? this.nk('*'), true);
 
       if (k) {
+        cascade = this._cascadeDependenciesForPattern(k);
         this._fenceInvalidation();
         const pfx = k.endsWith('*') ? k.slice(0, -1) : k;
         for (const liveKey of this.l1.liveKeys()) {
@@ -3684,8 +4522,7 @@ export class CacheService {
         this.tagIndex.clear();
         this.keyTags.clear();
         this.tagVersions.clear();
-        this.dependencyIndex.clear();
-        this.keyDependencies.clear();
+        this._clearDependencyMetadata();
         this._pendingDiskDeletes.clear();
         this._keyMutationEpochs.clear();
       }
@@ -3693,28 +4530,24 @@ export class CacheService {
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         try {
           const client  = await this.getRedis();
-          const pattern = k ?? (this._namespace ? `${this._namespace}:*` : '*');
+          const pattern = k ?? `${this._dataPrefix}*`;
           const keys    = await this._scanKeys(client, pattern);
-          await this._deleteRedisKeys(client, keys);
+          await this._deleteRedisKeys(client, [...new Set([...keys, ...(cascade?.keys ?? [])])]);
         } catch (err) {
           this.logger.debug('clear: Redis unavailable', { error: (err as Error).message });
         }
       }
 
-      if (this.opts.awaitInvalidationBackplane) {
-        await this.publishInvalidation('del-glob',
-          k ?? (this._namespace ? `${this._namespace}:*` : '*'),
-          undefined, false, true);
-      } else {
-        void this.publishInvalidation('del-glob',
-          k ?? (this._namespace ? `${this._namespace}:*` : '*'),
-          undefined, false, true);
-      }
+      const publication = this._publishPatternAndKeyInvalidations(k ?? `${this._dataPrefix}*`, cascade?.keys ?? []);
+      if (this.opts.awaitInvalidationBackplane) await publication;
+      else void publication;
     } catch (err) {
       span.setStatus({ code: 2, message: err instanceof Error ? err.message : String(err) });
       span.recordException?.(err);
       throw err;
     } finally {
+      cascade?.finish();
+      finishInvalidation();
       span.end();
     }
   }
@@ -3736,7 +4569,9 @@ export class CacheService {
    */
   ttl(cacheKey: string): number | null {
     this._assertActive('ttl');
-    return this.l1.ttl(this.nk(cacheKey));
+    this._ensureCachedReadAllowed();
+    const key = this.nk(cacheKey);
+    return this._isLocallyInvalidated(this.l1.getEntry(key)) ? null : this.l1.ttl(key);
   }
 
   /**
@@ -3745,7 +4580,9 @@ export class CacheService {
    */
   has(cacheKey: string): boolean {
     this._assertActive('has');
-    return this.l1.has(this.nk(cacheKey));
+    this._ensureCachedReadAllowed();
+    const key = this.nk(cacheKey);
+    return !this._isLocallyInvalidated(this.l1.getEntry(key)) && this.l1.has(key);
   }
 
   // ── Iteration ─────────────────────────────────────────────────────────────
@@ -3758,11 +4595,17 @@ export class CacheService {
    */
   *keys(): Generator<string> {
     this._assertActive('keys');
-    const prefix = this._namespace ? this._namespace + ':' : '';
+    this._ensureCachedReadAllowed();
+    const readEpoch = this._invalidationReadEpoch;
+    const prefix = this._dataPrefix;
     for (const key of this.l1.liveKeys()) {
-      if (prefix && !key.startsWith(prefix)) continue;
-      yield prefix ? key.slice(prefix.length) : key;
+      if (!key.startsWith(prefix)) continue;
+      if (this._isLocallyInvalidated(this.l1.getEntry(key))) continue;
+      this._ensureCachedReadAllowed(readEpoch);
+      yield key.slice(prefix.length);
+      this._ensureCachedReadAllowed(readEpoch);
     }
+    this._ensureCachedReadAllowed(readEpoch);
   }
 
   /**
@@ -3774,15 +4617,16 @@ export class CacheService {
    */
   *values<T = unknown>(): Generator<T> {
     this._assertActive('values');
-    const prefix = this._namespace ? this._namespace + ':' : '';
-    if (!prefix) {
-      yield* this.l1.liveValues() as Generator<T>;
-    } else {
-      for (const [key, entry] of this.l1.liveEntries()) {
-        if (!key.startsWith(prefix)) continue;
-        yield this.l1.resolveValue(entry) as T;
-      }
+    this._ensureCachedReadAllowed();
+    const readEpoch = this._invalidationReadEpoch;
+    const prefix = this._dataPrefix;
+    for (const [key, entry] of this.l1.liveEntries()) {
+      if (!key.startsWith(prefix)) continue;
+      if (this._isLocallyInvalidated(entry)) continue;
+      yield this._prepareReadValue(this.l1.resolveValue(entry) as T, readEpoch);
+      this._ensureCachedReadAllowed(readEpoch);
     }
+    this._ensureCachedReadAllowed(readEpoch);
   }
 
   /**
@@ -3794,11 +4638,16 @@ export class CacheService {
    */
   *entries<T = unknown>(): Generator<[string, T]> {
     this._assertActive('entries');
-    const prefix = this._namespace ? this._namespace + ':' : '';
+    this._ensureCachedReadAllowed();
+    const readEpoch = this._invalidationReadEpoch;
+    const prefix = this._dataPrefix;
     for (const [key, entry] of this.l1.liveEntries()) {
-      if (prefix && !key.startsWith(prefix)) continue;
-      yield [prefix ? key.slice(prefix.length) : key, this.l1.resolveValue(entry) as T];
+      if (!key.startsWith(prefix)) continue;
+      if (this._isLocallyInvalidated(entry)) continue;
+      yield [key.slice(prefix.length), this._prepareReadValue(this.l1.resolveValue(entry) as T, readEpoch)];
+      this._ensureCachedReadAllowed(readEpoch);
     }
+    this._ensureCachedReadAllowed(readEpoch);
   }
 
   /**
@@ -3823,10 +4672,15 @@ export class CacheService {
    */
   scan<T = unknown>(fn: (rawKey: string, value: T, offset: number) => void): void {
     this._assertActive('scan');
-    const prefixLen = this._namespace ? this._namespace.length + 1 : 0;
+    this._ensureCachedReadAllowed();
+    const readEpoch = this._invalidationReadEpoch;
+    const prefixLen = this._dataPrefix.length;
     this.l1.scan((key, entry, pfx) => {
-      fn(key, this._prepareReadValue(this.l1.resolveValue(entry) as T), pfx);
+      if (this._isLocallyInvalidated(entry)) return;
+      fn(key, this._prepareReadValue(this.l1.resolveValue(entry) as T, readEpoch), pfx);
+      this._ensureCachedReadAllowed(readEpoch);
     }, prefixLen);
+    this._ensureCachedReadAllowed(readEpoch);
   }
 
   /**
@@ -3837,26 +4691,44 @@ export class CacheService {
    */
   async touch(cacheKey: string, newTtlSeconds: number): Promise<boolean> {
     this._assertActive('touch');
+    this._ensureCachedReadAllowed();
+    const readEpoch = this._invalidationReadEpoch;
     if (!Number.isFinite(newTtlSeconds) || newTtlSeconds <= 0) throw new Error('touch TTL must be finite and positive');
     const k   = this.nk(cacheKey);
+    if (this._isLocallyInvalidated(this.l1.getEntry(k))) return false;
     const epoch = this._getKeyMutationEpoch(k);
     const hit = this.l1.touch(k, newTtlSeconds * 1_000);
     const entry = this.l1.getEntry(k);
-    if (hit) {
-      const kt = this.keyTags.get(k);
-      if (kt) kt.expiresAt = Date.now() + newTtlSeconds * 1_000;
+    const expiresAt = entry?.expiresAt;
+    if (hit && entry?.tags?.length) {
+      this._rememberTags(k, entry.tags, expiresAt!);
+      if (this.opts.tagStrategy === 'set') await this._registerTags(k, entry.tags, expiresAt!);
     }
+    if (hit && entry?.dependsOn?.length) this._dependencyExpirations.set(k, expiresAt!);
     if (hit && !this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
       try {
         const client = await this.getRedis();
-        if (this._destroyed || this._getKeyMutationEpoch(k) !== epoch) return hit;
+        if (this._destroyed || this._getKeyMutationEpoch(k) !== epoch) return this._prepareReadValue(hit, readEpoch);
         if (entry && typeof client.pttl === 'function' && typeof client.eval === 'function') {
-          await client.eval(LUA_TOUCH_CACHE_ENTRY, 1, k, String(entry.setAt ?? 0), String(entry.expiresAt), String(Math.ceil(newTtlSeconds * 1000)));
+          let replacement = '';
+          if (this.enc.isEnabled && (this.enc.mode === 'aes-256-gcm' || this.enc.mode === 'aes-128-gcm') && typeof client.hgetall === 'function') {
+            let hash: Record<string, string> | undefined;
+            try { hash = await client.hgetall(k); }
+            catch (error) { if (!(error instanceof Error) || !error.message.includes('WRONGTYPE')) throw error; }
+            if (hash?.d) {
+              if (hash.r !== entry.revision) return this._prepareReadValue(hit, readEpoch);
+              const value = await this._decryptAndDeserialize(hash.d, this._redisContext(k, hash));
+              hash.e = String(expiresAt);
+              replacement = await this._serializeAndEncrypt(PREFIX_MSGPACK + this.codec.encode(value).toString('base64'), this._redisContext(k, hash));
+            }
+          }
+          if (this._destroyed || this._getKeyMutationEpoch(k) !== epoch) return this._prepareReadValue(hit, readEpoch);
+          await client.eval(LUA_TOUCH_CACHE_ENTRY, 1, k, entry.revision ?? '', String(expiresAt), String(Math.ceil(newTtlSeconds * 1000)), replacement);
         } else await client.expire(k, Math.ceil(newTtlSeconds));
         this.cb.onSuccess();
       } catch { /* ok */ }
     }
-    return hit;
+    return this._prepareReadValue(hit, readEpoch);
   }
 
   /**
@@ -3867,8 +4739,15 @@ export class CacheService {
    * const fresh = cache.getIfFresh('user:123');
    * if (fresh !== null) return fresh; // serve from L1, no network hop
    */
+  private _isLocallyInvalidated(entry: SmartCacheEntry | undefined): boolean {
+    return Boolean(entry?.tagVersions && Object.entries(entry.tagVersions).some(([tag, version]) =>
+      (this.tagVersions.get(tag)?.version ?? 0) > version));
+  }
+
   getIfFresh<T = unknown>(cacheKey: string): T | null {
     this._assertActive('getIfFresh');
+    this._ensureCachedReadAllowed();
+    const readEpoch = this._invalidationReadEpoch;
     const k     = this.nk(cacheKey);
     const entry = this.l1.getEntry(k);
     if (!entry) return null;
@@ -3876,26 +4755,35 @@ export class CacheService {
     if (entry.expiresAt <= now) return null;               // expired
     if (entry.staleAt !== undefined && entry.staleAt < now) return null; // in SWR grace
     if (entry.tagVersions && Object.entries(entry.tagVersions).some(([tag, version]) => (this.tagVersions.get(tag)?.version ?? 0) > version)) return null;
-    return this._prepareReadValue((entry.value !== undefined ? entry.value : this.codec.decode(entry.data)) as T);
+    return this._prepareReadValue((entry.value !== undefined ? entry.value : this.codec.decode(entry.data)) as T, readEpoch);
   }
 
-  private _prepareReadValue<T>(val: T): T {
+  private _prepareWriteValue<T>(value: T): T {
+    return this.opts.cloneStrategy === 'structuredClone' && value !== null && typeof value === 'object'
+      ? structuredClone(value) : value;
+  }
+
+  private _prepareReadValue<T>(val: T, readEpoch?: number): T {
     if (this.opts.frozen) deepFreeze(val);
-    return (this.opts.cloneStrategy === 'structuredClone' && val != null && typeof val === 'object')
+    const result = (this.opts.cloneStrategy === 'structuredClone' && val != null && typeof val === 'object')
       ? structuredClone(val)
       : val;
+    this._ensureCachedReadAllowed(readEpoch);
+    return result;
   }
 
   /**
-   * Pure read across cache tiers (L1 RAM → L1.5 Disk → L2 Redis) without invoking a fetcher.
+   * Origin-free read across L1, optional disk, and Redis without invoking a fetcher.
    * Returns the cached value if found and valid, or `null` if absent / expired.
-   * Does not write dummy entries on misses or trigger side-effects.
+   * Promotes hits and updates metrics/access policy; it can perform stale cleanup.
    *
    * @example
    * const val = await cache.peek<User>('user:123');
    */
   async peek<T = unknown>(cacheKey: string): Promise<T | null> {
     this._assertActive('peek');
+    this._ensureCachedReadAllowed();
+    const readProtectionEpoch = this._invalidationReadEpoch;
     const k = this.nk(cacheKey);
     const epoch = this._getKeyMutationEpoch(k);
     this.counters.gets++;
@@ -3904,18 +4792,20 @@ export class CacheService {
     const l1Hit = this.l1.get(k);
     if (l1Hit !== null) {
       if (await this._isGenerationalEntryStale(l1Hit.tagVersions)) {
-        this._deleteIfStale(k, l1Hit.setAt ?? 0);
+        this._deleteIfStale(k, l1Hit.revision);
       } else {
+        this._ensureCachedReadAllowed(readProtectionEpoch);
         this.counters.l1Hits++;
-        return this._prepareReadValue(l1Hit.value as T);
+        return this._prepareReadValue(l1Hit.value as T, readProtectionEpoch);
       }
     }
 
     // 2. L1.5 Disk
-    const diskHit = await this._readDiskEntry<T>(k, epoch);
+    const diskHit = await this._readDiskEntry<T>(k, epoch, readProtectionEpoch);
     if (diskHit) {
+      this._ensureCachedReadAllowed(readProtectionEpoch);
       this.counters.diskHits++;
-      return this._prepareReadValue(diskHit.value);
+      return this._prepareReadValue(diskHit.value, readProtectionEpoch);
     }
 
     // 3. L2 Redis
@@ -3924,22 +4814,26 @@ export class CacheService {
         const client = await this.getRedis();
         const redisStart = performance.now();
         const redisHit = await this._readRedisEntry<T>(client, k);
+        this._ensureCachedReadAllowed(readProtectionEpoch);
         const redisElapsed = performance.now() - redisStart;
         this.watchdog.recordRedis(redisElapsed);
         this.cb.onSuccess();
         if (redisHit && !redisHit.stale) {
           const parsed = redisHit.value;
           if (this._destroyed || this._getKeyMutationEpoch(k) !== epoch) return null;
-          if (!this._promoteRedisEntry(k, redisHit, 60_000, inferPriority(cacheKey))) return null;
+          if (!this._promoteRedisEntry(k, redisHit, 60_000, inferPriority(cacheKey), readProtectionEpoch)) return null;
+          this._ensureCachedReadAllowed(readProtectionEpoch);
           this.counters.l2Hits++;
-          return this._prepareReadValue(parsed as T);
+          return this._prepareReadValue(parsed as T, readProtectionEpoch);
         }
       } catch (err) {
-        this.cb.onFailure();
+        if (err instanceof CacheInvalidationUnavailableError) throw err;
+        this.cb.onFailure(err);
         this.logger.debug('peek: Redis read failed', { cacheKey, error: (err as Error).message });
       }
     }
 
+    this._ensureCachedReadAllowed(readProtectionEpoch);
     return null;
   }
 
@@ -3954,14 +4848,17 @@ export class CacheService {
    */
   async mget<T>(
     keys: string[],
-    fetchFn?: (missKeys: string[]) => Promise<Record<string, T> | Map<string, T>>,
+    fetchFn?: (missKeys: string[], signal?: AbortSignal) => Promise<Record<string, T> | Map<string, T>>,
     ttl: number | ((key: string) => number) = 300,
     priority?: CachePriority,
   ): Promise<(T | undefined)[]> {
     this._assertActive('mget');
+    this._ensureCachedReadAllowed();
+    const readProtectionEpoch = this._invalidationReadEpoch;
     this.counters.gets += keys.length;
     const epochs = new Map(keys.map(key => [this.nk(key), this._getKeyMutationEpoch(this.nk(key))]));
     const span = this._startSpan('tricache.mget');
+    const finishDependencies: Array<() => void> = [];
     if (this.opts.tracer) {
       span.setAttribute('cache.batch.size', keys.length);
     }
@@ -3969,6 +4866,7 @@ export class CacheService {
       const result: (T | undefined)[] = Array.from({ length: keys.length });
       const missIndexes: number[] = [];
       const missKeys:   string[]  = [];
+      const refillMetadata = new Map<string, { tags?: string[]; dependsOn?: string[] }>();
 
       // ── Tier 1: L1 (in-memory) ──
       const now = Date.now();
@@ -3977,12 +4875,22 @@ export class CacheService {
         const entry = this.l1.getEntry(k);
         if (entry && entry.expiresAt > now && (entry.staleAt === undefined || entry.staleAt > now)) {
           if (await this._isGenerationalEntryStale(entry.tagVersions)) {
-            this._deleteIfStale(k, entry.setAt ?? 0);
+            const tags = entry.tags ?? (entry.tagVersions ? Object.keys(entry.tagVersions) : this.keyTags.get(k)?.tags);
+            const dependsOn = entry.dependsOn ?? this.keyDependencies.get(k)?.map(pattern => this.undk(pattern));
+            if (tags?.length || dependsOn?.length) {
+              refillMetadata.set(keys[i], {
+                ...(tags?.length && { tags: [...tags] }),
+                ...(dependsOn?.length && { dependsOn: [...dependsOn] }),
+              });
+              finishDependencies.push(this._trackPendingDependencies(k, dependsOn));
+            }
+            this._deleteIfStale(k, entry.revision);
             missIndexes.push(i);
             missKeys.push(keys[i]);
           } else {
+            this.l1.recordAccess(k, entry);
             const val = (entry.value !== undefined ? entry.value : this.codec.decode(entry.data)) as T;
-            result[i] = this._prepareReadValue(val);
+            result[i] = this._prepareReadValue(val, readProtectionEpoch);
             this.counters.l1Hits++;
           }
         } else {
@@ -3998,6 +4906,7 @@ export class CacheService {
           span.setAttribute('cache.l1_hits', keys.length);
           span.setAttribute('cache.l2_hits', 0);
         }
+        this._ensureCachedReadAllowed(readProtectionEpoch);
         return result;
       }
 
@@ -4008,6 +4917,7 @@ export class CacheService {
           const client = await this.getRedis();
           const nsKeys = missKeys.map(k => this.nk(k));
           const remoteEntries = await this._readRedisBatch<T>(client, nsKeys);
+          this._ensureCachedReadAllowed(readProtectionEpoch);
 
           for (let j = 0; j < missKeys.length; j++) {
             const idx = missIndexes[j];
@@ -4017,10 +4927,10 @@ export class CacheService {
                 !this._destroyed && this._getKeyMutationEpoch(k) === epochs.get(k)) {
               const p = priority ?? inferPriority(missKeys[j]);
               const ttlVal = typeof ttl === 'function' ? ttl(missKeys[j]) : ttl;
-              if (!this._promoteRedisEntry(k, entry, this._jitterTtl(ttlVal * 1_000), p)) continue;
+              if (!this._promoteRedisEntry(k, entry, this._jitterTtl(ttlVal * 1_000), p, readProtectionEpoch)) continue;
               this.counters.l2Hits++;
               l2HitCount++;
-              result[idx] = this._prepareReadValue(entry.value as T);
+              result[idx] = this._prepareReadValue(entry.value as T, readProtectionEpoch);
               missIndexes[j] = -1;
               missKeys[j] = '';
             }
@@ -4032,7 +4942,8 @@ export class CacheService {
           missIndexes.push(...remainingIdx);
           missKeys.push(...remainingKeys);
         } catch (err) {
-          this.cb.onFailure();
+          if (err instanceof CacheInvalidationUnavailableError) throw err;
+          this.cb.onFailure(err);
           this.logger.debug('mget: Redis unavailable, continuing to disk/fetch', { error: (err as Error).message });
         }
       }
@@ -4041,10 +4952,10 @@ export class CacheService {
       if (!this._diskDisabled && missKeys.length > 0) {
         for (let j = missKeys.length - 1; j >= 0; j--) {
           const k = this.nk(missKeys[j]);
-          const diskHit = await this._readDiskEntry<T>(k, epochs.get(k)!);
+          const diskHit = await this._readDiskEntry<T>(k, epochs.get(k)!, readProtectionEpoch);
           if (diskHit && (diskHit.entry.staleAt === undefined || diskHit.entry.staleAt > Date.now())) {
             this.counters.diskHits++;
-            result[missIndexes[j]] = this._prepareReadValue(diskHit.value);
+            result[missIndexes[j]] = this._prepareReadValue(diskHit.value, readProtectionEpoch);
             missIndexes.splice(j, 1);
             missKeys.splice(j, 1);
           }
@@ -4052,6 +4963,7 @@ export class CacheService {
       }
 
       // ── Tier 3: fetchFn for whatever still missed ──
+      this._ensureCachedReadAllowed(readProtectionEpoch);
       if (missKeys.length > 0 && fetchFn) {
         const owned = new Map<string, { promise: Promise<unknown>; resolve(value: T | undefined): void; reject(error: unknown): void }>();
         const waiting: Promise<void>[] = [];
@@ -4069,19 +4981,25 @@ export class CacheService {
             this.counters.stampedes++;
           }
           const index = missIndexes[j];
-          waiting.push(promise.then(value => { result[index] = this._prepareReadValue(value as T | undefined); }));
+          waiting.push(promise.then(value => { result[index] = this._prepareReadValue(value as T | undefined, readProtectionEpoch); }));
         }
         // Observe coalesced failures immediately while the originating batch is still running.
         const settled = Promise.allSettled(waiting);
         try {
           if (owned.size > 0) {
             this.counters.fetches++;
-            const fetched = await fetchFn([...owned.keys()]);
+            const fetched = await this._runOrigin(signal => signal
+              ? fetchFn([...owned.keys()], signal)
+              : fetchFn([...owned.keys()]), owned.size);
+            this._ensureCachedReadAllowed(readProtectionEpoch);
             await Promise.all([...owned].map(async ([key, entry]) => {
               const value = fetched instanceof Map ? fetched.get(key) : Object.hasOwn(fetched, key) ? fetched[key] : undefined;
               if (!this._destroyed && this._getKeyMutationEpoch(this.nk(key)) === epochs.get(this.nk(key))) {
                 const resolvedTtl = value == null && this.opts.notFoundTtl > 0 ? this.opts.notFoundTtl : typeof ttl === 'function' ? ttl(key) : ttl;
-                if (value !== undefined || this.opts.notFoundTtl > 0) await this.set(key, value === undefined && this.opts.notFoundTtl > 0 ? null : value, resolvedTtl, priority);
+                if (value !== undefined || this.opts.notFoundTtl > 0) {
+                  await this._set(key, value === undefined && this.opts.notFoundTtl > 0 ? null : value, resolvedTtl, priority,
+                    refillMetadata.get(key), readProtectionEpoch);
+                }
               }
               entry.resolve(value);
             }));
@@ -4108,12 +5026,14 @@ export class CacheService {
         span.setAttribute('cache.l2_hits', l2HitCount);
       }
 
+      this._ensureCachedReadAllowed(readProtectionEpoch);
       return result;
     } catch (err) {
       span.setStatus({ code: 2, message: err instanceof Error ? err.message : String(err) });
       span.recordException?.(err);
       throw err;
     } finally {
+      for (const finish of finishDependencies) finish();
       span.end();
     }
   }
@@ -4205,16 +5125,16 @@ export class CacheService {
    */
   async warmFromL2(pattern: string, opts?: { priority?: CachePriority }): Promise<number> {
     this._assertActive('warmFromL2');
+    this._ensureCachedReadAllowed();
+    const readEpoch = this._invalidationReadEpoch;
     if (this._redisDisabled) return 0;
     try {
       const client  = await this.getRedis();
       const nsPattern = this.nk(pattern);
 
       // Collect all matching keys via SCAN (handles single-node and Cluster)
-      const matchedKeys = (await this._scanKeys(client, nsPattern)).filter(key => {
-        const raw = this.unnk(key);
-        return !raw.startsWith('_tag_:') && !raw.startsWith('tag_ver:') && !raw.startsWith('lock:') && key !== this.backplaneStreamKey;
-      });
+      const matchedKeys = (await this._scanKeys(client, nsPattern)).filter(key => key.startsWith(this._dataPrefix));
+      this._ensureCachedReadAllowed(readEpoch);
 
       if (matchedKeys.length === 0) {
         this.cb.onSuccess();
@@ -4224,19 +5144,23 @@ export class CacheService {
       // Fetch values in a pipeline and load into L1
       const epochs = new Map(matchedKeys.map(key => [key, this._getKeyMutationEpoch(key)]));
       const results = await this._readRedisBatch<unknown>(client, matchedKeys);
+      this._ensureCachedReadAllowed(readEpoch);
       let loaded = 0;
       for (const key of matchedKeys) {
         const entry = results.get(key);
         if (!entry || this._destroyed || this._getKeyMutationEpoch(key) !== epochs.get(key)) continue;
-        if (this._promoteRedisEntry(key, entry, 10 * 60 * 1000, opts?.priority ?? inferPriority(this.unnk(key))) && this.l1.has(key)) loaded++;
+        if (this._promoteRedisEntry(key, entry, 10 * 60 * 1000, opts?.priority ?? inferPriority(this.undk(key)), readEpoch) && this.l1.has(key)) loaded++;
       }
 
       this.logger.info('warmFromL2 complete', {
         pattern, matched: matchedKeys.length, loaded,
       });
+      this._ensureCachedReadAllowed(readEpoch);
       return loaded;
     } catch (err) {
-      this.cb.onFailure();
+      if (err instanceof CacheInvalidationUnavailableError) throw err;
+      this._ensureCachedReadAllowed(readEpoch);
+      this.cb.onFailure(err);
       this.logger.debug('warmFromL2: Redis unavailable', { error: (err as Error).message });
       return 0;
     }
@@ -4264,7 +5188,7 @@ export class CacheService {
     }
 
     // 1. Scan in-process tagIndex (set strategy)
-    const tagPrefix = this.nk('_tag_:');
+    const tagPrefix = this.tagIndexPrefix();
     for (const tagKey of this.tagIndex.keys()) {
       const t = tagKey.startsWith(tagPrefix) ? tagKey.slice(tagPrefix.length) : tagKey;
       if (tagMatches(t)) matched.add(t);
@@ -4290,20 +5214,20 @@ export class CacheService {
         const client = await this.getRedis();
         if (this.opts.tagStrategy === 'generational') {
           const redisPattern = isPattern
-            ? this.nk(`tag_ver:${tag}`)
-            : this.nk(`tag_ver:${tag}${delim}*`);
+            ? this.tagVersionKey(tag)
+            : `${this.tagVersionKey(tag)}${delim}*`;
           const scannedKeys = await this._scanKeys(client, redisPattern);
-          const pfx = this.nk('tag_ver:');
+          const pfx = this.tagVersionPrefix();
           for (const sk of scannedKeys) {
             const t = sk.startsWith(pfx) ? sk.slice(pfx.length) : sk;
             if (tagMatches(t)) matched.add(t);
           }
         } else {
           const redisPattern = isPattern
-            ? this.nk(`_tag_:${tag}`)
-            : this.nk(`_tag_:${tag}${delim}*`);
+            ? this.tagIndexKey(tag)
+            : `${this.tagIndexKey(tag)}${delim}*`;
           const scannedKeys = await this._scanKeys(client, redisPattern);
-          const pfx = this.nk('_tag_:');
+          const pfx = this.tagIndexPrefix();
           for (const sk of scannedKeys) {
             const t = sk.startsWith(pfx) ? sk.slice(pfx.length) : sk;
             if (tagMatches(t)) matched.add(t);
@@ -4351,7 +5275,7 @@ export class CacheService {
       if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
         try {
           const client = await this.getRedis();
-          newVer = await client.incr(this.nk(`tag_ver:${tag}`));
+          newVer = await client.incr(this.tagVersionKey(tag));
         } catch (err) {
           this.logger.debug('invalidateTag: Redis unavailable', { tag, error: (err as Error).message });
           const current = this.tagVersions.get(tag)?.version ?? 0;
@@ -4366,7 +5290,7 @@ export class CacheService {
       return;
     }
 
-    const tagKey  = this.nk(`_tag_:${tag}`);
+    const tagKey  = this.tagIndexKey(tag);
     const members = new Set(this.tagIndex.get(tagKey) ?? []);
 
     this.tagIndex.delete(tagKey);
@@ -4406,7 +5330,7 @@ export class CacheService {
         try {
           const client = await this.getRedis();
           const pl = client.pipeline();
-          for (const tag of tags) pl.incr(this.nk(`tag_ver:${tag}`));
+          for (const tag of tags) pl.incr(this.tagVersionKey(tag));
           const results = await pl.exec() as Array<[Error | null, number]>;
           for (let i = 0; i < tags.length; i++) {
             const [err, newVer] = results[i] ?? [null, null];
@@ -4431,7 +5355,7 @@ export class CacheService {
     const tagKeys: string[] = [];
     const allMembers = new Set<string>();
     for (const tag of tags) {
-      const tagKey = this.nk(`_tag_:${tag}`);
+      const tagKey = this.tagIndexKey(tag);
       tagKeys.push(tagKey);
       const members = this.tagIndex.get(tagKey) ?? new Set<string>();
       for (const k of members) allMembers.add(k);
@@ -4600,12 +5524,23 @@ export class CacheService {
     // L2: PING command
     let l2: number | null = null;
     if (!this._redisDisabled) {
+      let client: AnyRedisClient;
       try {
-        const client = await this.getRedis();
+        client = await this.getRedis();
+      } catch {
+        // Admission rejection is not a failed Redis command. In particular it
+        // must not release another caller's half-open probe reservation.
+        return { l1, disk, l2: null };
+      }
+      try {
         const t2 = Date.now();
         await client.ping();
+        this.cb.onSuccess();
         l2 = Date.now() - t2;
-      } catch { l2 = null; }
+      } catch {
+        this.cb.onFailure();
+        l2 = null;
+      }
     }
 
     return { l1, disk, l2 };
@@ -4633,6 +5568,7 @@ export class CacheService {
    * ─────────────────────────────────────────────────────────────────────────────
    */
   health(): CacheHealthStatus {
+    this._checkBackplaneDeadline();
     const watchdogTel = this.watchdog.getTelemetry();
     const diskPruning = !this._diskDisabled && this.disk.isPruning;
     const diskLowSpace = !this._diskDisabled && this.disk.hostVolumeLowSpace;
@@ -4661,6 +5597,14 @@ export class CacheService {
         circuitBreakerState: this.cb.currentState,
         diskPruningActive: diskPruning,
         diskHostVolumeLowSpace: diskLowSpace,
+        invalidationReadProtection: {
+          enabled: this._strictInvalidationReadProtectionEnabled(),
+          active: this._strictInvalidationReadProtectionEnabled() && !this._backplaneAvailable,
+          reason: this._strictInvalidationReadProtectionEnabled() && !this._backplaneAvailable ? this._backplaneUnavailableReason : undefined,
+          since: this._strictInvalidationReadProtectionEnabled() && !this._backplaneAvailable ? this._backplaneUnavailableSince : null,
+          durationMs: this._strictInvalidationReadProtectionEnabled() && !this._backplaneAvailable ? Math.max(0, performance.now() - this._backplaneStateSince) : 0,
+          deadlineMs: this._strictInvalidationReadProtectionEnabled() ? this.opts.backplaneMaxStalenessMs : undefined,
+        },
         watchdog: watchdogTel,
       },
     };
@@ -4681,6 +5625,8 @@ export class CacheService {
    */
   async drainToL2(): Promise<number> {
     this._assertActive('drainToL2');
+    this._ensureCachedReadAllowed();
+    const readEpoch = this._invalidationReadEpoch;
     if (this._redisDisabled || this.opts.l2WriteMode === 'read-only') return 0;
     try {
       const entries = this.l1.exportEntries([]);
@@ -4689,12 +5635,15 @@ export class CacheService {
       await Promise.all(entries.map(async ({ key, entry }) => {
         const epoch = this._getKeyMutationEpoch(key);
         if (entry.expiresAt <= Date.now()) return;
-        await this._writeRedisEntry(key, this.l1.resolveValue(entry), entry.expiresAt, entry.setAt ?? Date.now(),
-          entry.tagVersions, entry.staleAt, entry.tags, entry.dependsOn, () => this._getKeyMutationEpoch(key) === epoch);
+        await this._writeRedisEntry(key, this.l1.resolveValue(entry), entry.expiresAt, entry.setAt ?? Date.now(), entry.revision ?? crypto.randomUUID(),
+          entry.tagVersions, entry.staleAt, entry.tags, entry.dependsOn, () => this._cachedReadAllowed(readEpoch) && this._getKeyMutationEpoch(key) === epoch);
         written++;
       }));
+      this._ensureCachedReadAllowed(readEpoch);
       return written;
     } catch (err) {
+      if (err instanceof CacheInvalidationUnavailableError) throw err;
+      this._ensureCachedReadAllowed(readEpoch);
       this.logger.debug('drainToL2: Redis unavailable', { error: (err as Error).message });
       return 0;
     }
@@ -4725,33 +5674,35 @@ export class CacheService {
    */
   async setIfAbsent<T>(cacheKey: string, value: T, ttlSeconds = 300, priority?: CachePriority): Promise<boolean> {
     this._assertActive('setIfAbsent');
+    value = this._prepareWriteValue(value);
     const k = this.nk(cacheKey);
 
     // Fast path: L1 check (process-local, no network hop)
     if (this.l1.has(k)) return false;
+    const packed = this.codec.encode(value);
 
     if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
       try {
         const client     = await this.getRedis();
-        const serialized = JSON.stringify(value);
-        const toStore    = this.enc.isEnabled ? this.enc.encrypt(serialized) : serialized;
+        const toStore    = await this._serializeAndEncrypt(PREFIX_MSGPACK + packed.toString('base64'), this._redisContext(k));
         // SET key value EX ttl NX — atomic; returns 'OK' on success, null if key exists
         const result     = await client.set(k, toStore, 'EX', ttlSeconds, 'NX');
         this.cb.onSuccess();
         if (result === null) return false; // already exists in Redis
       } catch (err) {
-        this.cb.onFailure();
+        this.cb.onFailure(err);
         this.logger.debug('setIfAbsent: Redis unavailable, falling back to L1 check', { cacheKey, error: (err as Error).message });
         // Re-check L1 after Redis failure — another thread may have won the race
         if (this.l1.has(k)) return false;
       }
     }
 
+    if (this._destroyed) return false;
     const ttlMs = this._jitterTtl(ttlSeconds * 1_000);
     const p     = priority ?? inferPriority(cacheKey);
     this._bumpKeyMutation(k);
     this._invalidateDiskKey(k);
-    this.l1.set(k, value, ttlMs, p);
+    this.l1.setPacked(k, packed, value, ttlMs, p);
     this.counters.sets++;
     return true;
   }
@@ -4780,7 +5731,7 @@ export class CacheService {
     const acquireTimeout = Math.max(0, options?.acquireTimeout ?? 5_000);
     const retryInterval  = Math.max(10, options?.retryInterval ?? 100);
 
-    const lockKey = this.nk(`lock:${resourceKey}`);
+    const lockKey = this.lockKey(resourceKey);
     const token   = crypto.randomUUID();
     const deadline = Date.now() + acquireTimeout;
 
@@ -4889,6 +5840,7 @@ export class CacheService {
       this._otelMetrics.sets = meter.createCounter('tricache.sets.total', { description: 'Total set operations' });
       this._otelMetrics.deletes = meter.createCounter('tricache.deletes.total', { description: 'Total delete operations' });
       this._otelMetrics.swrRevalidations = meter.createCounter('tricache.swr.revalidations', { description: 'SWR background revalidations' });
+      this._otelMetrics.invalidationReadRejections = meter.createCounter('tricache.invalidation.read.rejections', { description: 'Reads rejected by invalidation protection' });
 
       const gL1Entries = meter.createObservableGauge('tricache.l1.entries', { description: 'Current L1 entry count' });
       const gL1Bytes   = meter.createObservableGauge('tricache.l1.bytes', { description: 'Current L1 memory usage in bytes' });
@@ -4937,7 +5889,7 @@ export class CacheService {
    *   console.log(key, hits, (sizeBytes / 1024).toFixed(1) + ' KB'));
    */
   hotKeys(n = 10): Array<{ key: string; hits: number; sizeBytes: number }> {
-    const prefixLen = this._namespace ? this._namespace.length + 1 : 0;
+    const prefixLen = this._dataPrefix.length;
     return this.l1.hotKeys(n).map(({ key, hits, sizeBytes }) => ({
       key: prefixLen > 0 ? key.slice(prefixLen) : key,
       hits,
@@ -4959,25 +5911,121 @@ export class CacheService {
   /**
    * When an exact key `deletedKey` is removed, cascade to every dependent key
    * that was registered via `dependsOn` and whose source pattern matches.
-   * Transitive dependencies are traversed with cycle protection via a visited Set.
+   * Collect the complete closure before mutating indices, including current pending
+   * writers. Fence all affected work synchronously; callers release Redis read
+   * fences only after remote deletion has settled.
    */
-  private _cascadeDependencies(deletedKey: string, visited: Set<string> = new Set()): void {
-    if (visited.has(deletedKey)) return;
-    visited.add(deletedKey);
+  private _cascadeDependencies(deletedKey: string): DependencyCascade {
+    return this._cascadeDependencyClosure(deletedKey, pattern => this._matchesGlob(deletedKey, pattern), deletedKey);
+  }
 
-    for (const [pattern, dependents] of this.dependencyIndex) {
-      if (!this._matchesGlob(deletedKey, pattern)) continue;
-      for (const dep of dependents) {
-        if (visited.has(dep)) continue;
-        this.l1.delete(dep);
-        if (!this._diskDisabled) this.disk.delete(dep);
-        void this.publishInvalidation('del', dep, undefined, false, true);
-        this.logger.debug('Dependency cascade: invalidated dependent key', {
-          trigger: deletedKey.slice(0, 60), dependent: dep.slice(0, 60),
-        });
-        this._cascadeDependencies(dep, visited);
+  private _cascadeDependenciesForPattern(deletedPattern: string): DependencyCascade {
+    return this._cascadeDependencyClosure(deletedPattern, pattern => this._globPatternsIntersect(deletedPattern, pattern));
+  }
+
+  private _cascadeDependencyClosure(trigger: string, matchesInitialPattern: (dependencyPattern: string) => boolean,
+    skipInitialKey?: string): DependencyCascade {
+    const graph = new Map<string, Set<string>>();
+    for (const [pattern, dependents] of this.dependencyIndex) graph.set(pattern, new Set(dependents));
+    for (const registration of this._pendingDependencies) {
+      if (this._getKeyMutationEpoch(registration.key) !== registration.epoch) continue;
+      for (const pattern of registration.patterns) {
+        const dependents = graph.get(pattern) ?? new Set<string>();
+        dependents.add(registration.key);
+        graph.set(pattern, dependents);
       }
     }
+
+    const visited = new Set(skipInitialKey ? [skipInitialKey] : []);
+    const queue = [trigger];
+    for (let i = 0; i < queue.length; i++) {
+      for (const [pattern, dependents] of graph) {
+        if (i === 0 ? !matchesInitialPattern(pattern) : !this._matchesGlob(queue[i], pattern)) continue;
+        for (const dependent of dependents) {
+          if (visited.has(dependent)) continue;
+          visited.add(dependent);
+          queue.push(dependent);
+        }
+      }
+    }
+
+    const keys = queue.slice(1);
+    const finishers = keys.map(key => this._beginRedisInvalidation(key, false));
+    for (const key of keys) {
+      this._bumpKeyMutation(key);
+      this.inflight.delete(key);
+      this._invalidateDiskKey(key);
+      this.l1.delete(key);
+      this._removeKeyTags(key);
+      this._removeKeyDependencies(key);
+      this.logger.debug('Dependency cascade: invalidated dependent key', {
+        trigger: trigger.slice(0, 60), dependent: key.slice(0, 60),
+      });
+    }
+    return { keys, finish: () => { for (const finish of finishers) finish(); } };
+  }
+
+  /** Whether two `*`-only globs can match at least one common string. */
+  private _globPatternsIntersect(left: string, right: string): boolean {
+    const pending: Array<[number, number]> = [[0, 0]];
+    const seen = new Set<string>();
+    while (pending.length > 0) {
+      const [i, j] = pending.pop()!;
+      const state = `${i}:${j}`;
+      if (seen.has(state)) continue;
+      seen.add(state);
+      if (i === left.length && j === right.length) return true;
+      const leftToken = left[i], rightToken = right[j];
+      if (leftToken === '*') pending.push([i + 1, j]);
+      if (rightToken === '*') pending.push([i, j + 1]);
+      const tokensOverlap = leftToken !== undefined && rightToken !== undefined && (
+        leftToken === '*' ? rightToken === '*' || !isGlobLineTerminator(rightToken)
+          : rightToken === '*' ? !isGlobLineTerminator(leftToken) : leftToken === rightToken);
+      if (tokensOverlap) pending.push([leftToken === '*' ? i : i + 1, rightToken === '*' ? j : j + 1]);
+    }
+    return false;
+  }
+
+  private async _publishPatternAndKeyInvalidations(pattern: string, dependentKeys: string[]): Promise<void> {
+    const results = await Promise.allSettled([
+      this.publishInvalidation('del-glob', pattern, undefined, false, true),
+      ...dependentKeys.filter(key => !this._matchesGlob(key, pattern))
+        .map(key => this.publishInvalidation('del', key, undefined, false, true)),
+    ]);
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed?.status === 'rejected') throw failed.reason;
+  }
+
+  /** Attempt every publication even when an awaited transport rejects one key. */
+  private async _publishKeyInvalidations(keys: string[], isCrossRegionRelay = false): Promise<void> {
+    const results = await Promise.allSettled(keys.map(key =>
+      this.publishInvalidation('del', key, undefined, isCrossRegionRelay, true)));
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed?.status === 'rejected') throw failed.reason;
+  }
+
+  /** A peer's 'del' can accompany a set: remove dependent Redis values, never the source. */
+  private _completeBackplaneCascade(cascade: DependencyCascade | undefined): void {
+    if (!cascade?.keys.length) return;
+    const complete = async () => {
+      try {
+        if (!this._redisDisabled && this.opts.l2WriteMode === 'read-write') {
+          try {
+            await this._deleteRedisKeys(await this.getRedis(), cascade.keys);
+            this.cb.onSuccess();
+          } catch (error) {
+            this.cb.onFailure(error);
+            this.logger.warn('Dependency cascade: Redis deletion failed', { error: (error as Error).message });
+          }
+        }
+        await this._publishKeyInvalidations(cascade.keys);
+      } finally {
+        cascade.finish();
+      }
+    };
+    void complete().catch(error => {
+      this.logger.warn('Dependency cascade: publication failed', { error: (error as Error).message });
+    });
   }
 
 
@@ -4985,6 +6033,7 @@ export class CacheService {
 
   /** Return a full metrics snapshot. */
   metrics(): CacheMetrics {
+    this._checkBackplaneDeadline();
     const c   = this.counters;
     const l1s = this.l1.getStats();
     const div = (n: number, d: number) => (d > 0 ? n / d : 0);
@@ -4992,6 +6041,11 @@ export class CacheService {
     return {
       namespace: this.opts.namespace,
       uptimeMs:  Date.now() - c.startedAt,
+      work: {
+        origin: this._originWork.metrics(),
+        background: this._backgroundWork.metrics(),
+      },
+      ...(this._originCapacityLimiter && { originCapacity: this._originCapacityLimiter.metrics() }),
 
       gets: {
         total:             c.gets,
@@ -5012,12 +6066,13 @@ export class CacheService {
       counters: {
         errors:           c.counterErrors,
         singletonDivergences: c.singletonDivergences,
+        invalidationReadRejections: c.invalidationReadRejections,
       },
 
       bloom: {
         checksTotal:       l1s.bloom.checks,
         falsePositives:    l1s.bloom.falsePositives,
-        falsePositiveRate: div(l1s.bloom.falsePositives, l1s.bloom.checks),
+        falsePositiveRate: div(l1s.bloom.falsePositives, l1s.bloom.absentChecks),
       },
 
       compression: {
@@ -5029,6 +6084,15 @@ export class CacheService {
       backplane: {
         enabled:  this.opts.invalidationBackplane && !this._redisDisabled,
         mode:     this.opts.backplaneMode,
+        readProtectionEnabled: this._strictInvalidationReadProtectionEnabled(),
+        readProtectionActive: this._strictInvalidationReadProtectionEnabled() && !this._backplaneAvailable,
+        readProtectionReason: this._strictInvalidationReadProtectionEnabled() && !this._backplaneAvailable
+          ? this._backplaneUnavailableReason : undefined,
+        readProtectionSince: this._strictInvalidationReadProtectionEnabled() && !this._backplaneAvailable
+          ? this._backplaneUnavailableSince : null,
+        readProtectionDurationMs: this._strictInvalidationReadProtectionEnabled() && !this._backplaneAvailable
+          ? Math.max(0, performance.now() - this._backplaneStateSince) : 0,
+        readProtectionDeadlineMs: this._strictInvalidationReadProtectionEnabled() ? this.opts.backplaneMaxStalenessMs : undefined,
         sent:     c.invSent,
         received: c.invReceived,
         skipped:  c.invSkipped,
@@ -5082,7 +6146,7 @@ export class CacheService {
           enabled: true as const,
           trackedKeys: this.latencyTracker.trackedKeys,
           slowestKeys: this.latencyTracker.snapshot(
-            this._namespace ? this._namespace.length + 1 : 0, // strip "namespace:" prefix
+            this._dataPrefix.length,
             this.opts.adaptiveTtlMultiplier,
             this.opts.adaptiveTtlMinMs,
             this.opts.adaptiveTtlMaxMs,
@@ -5108,9 +6172,12 @@ export class CacheService {
    * @param prefix - Metric name prefix. Default: `"tricache"`
    */
   static toPrometheusText(m: CacheMetrics, prefix = 'tricache', instanceName?: string): string {
+    if (!/^[a-zA-Z_:][a-zA-Z0-9_:]*$/.test(prefix)) {
+      throw new TypeError(`Invalid Prometheus metric prefix '${prefix}': must match [a-zA-Z_:][a-zA-Z0-9_:]*`);
+    }
     const parts: string[] = [];
-    if (m.namespace) parts.push(`namespace="${m.namespace}"`);
-    if (instanceName) parts.push(`instance="${instanceName}"`);
+    if (m.namespace) parts.push(`namespace="${escapePrometheusLabel(m.namespace)}"`);
+    if (instanceName) parts.push(`instance="${escapePrometheusLabel(instanceName)}"`);
     const lbl  = parts.length ? `{${parts.join(',')}}` : '';
     const lines: string[] = [];
 
@@ -5135,6 +6202,15 @@ export class CacheService {
     counter('deletes',             m.deletes.total,          'Total delete() calls');
     counter('swr_revalidations',   m.revalidations.total,    'Stale-While-Revalidate background refreshes');
 
+    if (m.work) {
+      gauge('origin_work_active', m.work.origin.active, 'Per-cache active physical origin work reservations');
+      gauge('origin_work_capacity', m.work.origin.capacity, 'Per-cache origin work admission capacity');
+      counter('origin_work_rejected', m.work.origin.rejected, 'Per-cache origin work admission rejections');
+      gauge('background_work_active', m.work.background.active, 'Per-cache active background refresh reservations');
+      gauge('background_work_capacity', m.work.background.capacity, 'Per-cache background refresh admission capacity');
+      counter('background_work_rejected', m.work.background.rejected, 'Per-cache background refresh admission rejections');
+    }
+
     gauge('l1_hit_rate',   m.gets.l1HitRate,   'Fraction of gets served from L1 RAM (0-1)');
     gauge('disk_hit_rate', m.gets.diskHitRate, 'Fraction of gets served from disk (0-1)');
     gauge('l2_hit_rate',   m.gets.l2HitRate,   'Fraction of gets served from Redis (0-1)');
@@ -5143,6 +6219,11 @@ export class CacheService {
     gauge('l1_entries',    m.l1.entries,   'Current L1 entry count');
     gauge('l1_size_bytes', m.l1.sizeBytes, 'Current L1 used bytes');
     gauge('disk_files',    m.disk.files,   'Current L1.5 disk file count');
+    const breakerStates = { closed: 0, half_open: 1, open: 2 } as const;
+    if (m.l2CircuitBreaker) {
+      gauge('l2_circuit_state', breakerStates[m.l2CircuitBreaker.state],
+        'Local Redis circuit state (0: closed, 1: half-open probe, 2: open)');
+    }
 
     if (m.disk.latencyWatchdog) {
       gauge('disk_latency_bypass_stage', m.disk.latencyWatchdog.bypassStage, 'Disk latency watchdog bypass stage (0: normal, 1: 25%, 2: 75%, 3: 100%)');
@@ -5165,6 +6246,16 @@ export class CacheService {
     if (m.backplane.enabled) {
       counter('backplane_sent',     m.backplane.sent,     'Invalidation messages sent via Pub/Sub');
       counter('backplane_received', m.backplane.received, 'Invalidation messages received from peers');
+      gauge('backplane_read_protection_enabled', m.backplane.readProtectionEnabled ? 1 : 0,
+        'Strict cached-read protection enabled (1: enabled, 0: disabled)');
+      gauge('backplane_read_protection_active', m.backplane.readProtectionActive ? 1 : 0,
+        'Strict cached-read protection active (1: cached reads rejected, 0: available)');
+      gauge('backplane_read_protection_duration_seconds', (m.backplane.readProtectionDurationMs ?? 0) / 1000,
+        'Monotonic time spent with the strict read gate closed');
+      gauge('backplane_read_protection_deadline_seconds', (m.backplane.readProtectionDeadlineMs ?? 0) / 1000,
+        'Configured consumer proof deadline (zero when protection is disabled)');
+      counter('invalidation_read_rejections', m.counters.invalidationReadRejections ?? 0,
+        'Cached reads rejected while invalidation was unavailable');
     }
     if (m.oom.enabled) {
       counter('oom_evictions', m.oom.evictions,
@@ -5196,7 +6287,14 @@ export class CacheService {
     this._assertActive('rotateEncryptionKey');
     this.enc.rotateKey(newKeyBase64, newMode);
     if (this._workerPool) {
-      await this._workerPool.drainAndReinit(this.enc.toWorkerInit());
+      await this._workerPool.drainAndReinit({
+        ...this.enc.toWorkerInit(),
+        size: this.opts.workerPoolSize || undefined,
+        compression: this.opts.compression,
+        compressionThresholdBytes: this.opts.compressionThresholdBytes,
+        maxPendingTasks: this.opts.workerMaxPendingTasks,
+        maxPendingBytes: this.opts.workerMaxPendingBytes,
+      });
     }
     this.logger.info('tricache: encryption key rotated dynamically', { mode: this.enc.mode });
   }
@@ -5204,22 +6302,35 @@ export class CacheService {
   /** Close Redis connections and stop all background timers. */
   async destroy(): Promise<void> {
     this._destroyed = true;
+    this._lifecycle.abort();
     this._fenceInvalidation();
-    this._backplaneAvailable = false;
+    this._setBackplaneUnavailable('destroyed');
+    this._retryBackplaneSubscription = null;
+    this._backplaneSubscriptionReady = false;
+    const preparedBackplaneClient = this._preparedBackplaneClient;
+    this._preparedBackplaneClient = null;
+    if (this._backplaneHeartbeatInterval) {
+      clearInterval(this._backplaneHeartbeatInterval);
+      this._backplaneHeartbeatInterval = null;
+    }
     this.l1.clear();
     try { this._otelCleanup?.(); } catch { /* fail-soft telemetry teardown */ }
     this._otelCleanup = null;
     this.tagVersions.clear();
     for (const dispose of this._backplaneDisposers.splice(0)) dispose();
+    this._tagVersionRefreshes.clear();
     this._pendingDiskDeletes.clear();
+    this._pendingRedisInvalidations.clear();
+    this._pendingSpills.clear();
+    this._protectedSpillRevisions.clear();
     this._keyMutationEpochs.clear();
     this.inflight.clear();
     this.revalidating.clear();
     this._l1Counters.clear();
     this.tagIndex.clear();
     this.keyTags.clear();
-    this.dependencyIndex.clear();
-    this.keyDependencies.clear();
+    this._clearDependencyMetadata();
+    this._pendingDependencies.clear();
     const g = globalThis as Record<string, unknown>;
     const key = CacheService.globalKey(this.opts);
     if (g[key] === this) {
@@ -5235,6 +6346,10 @@ export class CacheService {
     }
     ProcessTerminationBus.unregister(this);
     this._shutdownHandler = null;
+    if (preparedBackplaneClient && !this.opts.redisSubClient &&
+        preparedBackplaneClient !== this.subClient && preparedBackplaneClient !== this.streamClient) {
+      try { await preparedBackplaneClient.disconnect(); } catch { /* unused owned subscriber */ }
+    }
     if (this._workerPool) {
       await this._workerPool.destroy();
       this._workerPool = null;
@@ -5262,7 +6377,14 @@ export class CacheService {
       await this._ipcServer.close();
       this._ipcServer = undefined;
     }
-    if (!this._diskDisabled) this.disk.close();
+    if (!this._diskDisabled) {
+      const drained = await this._drainPendingDiskWork(8_000);
+      if (drained) this.disk.close();
+      else {
+        this.logger.warn('destroy: disk work did not drain; deferring disk index close until physical writes settle');
+        void this.disk.whenIdle().then(() => this.disk.close());
+      }
+    }
   }
 
   /**

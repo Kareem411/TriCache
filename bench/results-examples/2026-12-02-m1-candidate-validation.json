@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "milestone": "M1",
+  "passed": true,
+  "branch": "1.0.3",
+  "committed": false,
+  "candidateId": "b80eccb1-d4df-4d20-8ad6-b497d048185e",
+  "sourceFingerprint": "92cae9055bcbb7af3758995e7b4329346d216bf10e1a9626adbb63196bf6ee1c",
+  "manifest": "C:/Users/zadka/AppData/Local/Temp/opencode/tricache-m1-candidate-20261201-03/manifest.json",
+  "manifestSha256": "90223287e22ebd6031b549abe82acfac6643ffce0c0f9cbf31eaa6692786d23e",
+  "platforms": {
+    "windows": { "unitTests": 1485, "requiredRedisTests": 78, "supervisionRegressions": 8, "compiledFiles": 63, "passed": true },
+    "linux": { "unitTests": 1485, "requiredRedisTests": 78, "supervisionRegressions": 8, "compiledFiles": 63, "passed": true }
+  },
+  "checks": {
+    "types": true,
+    "bothLintScopes": true,
+    "build": true,
+    "esmAndCommonJsPackageConsumers": true,
+    "compiledWorker": true,
+    "docs": true,
+    "productionStart": true,
+    "spillCrash": true,
+    "containerShutdown": true,
+    "storageRecovery": true,
+    "redisRecovery": true,
+    "defaultRollout": true,
+    "fiveDeliberateCrashOrStallAssertions": true,
+    "prometheusRules": true,
+    "ownedResourceCleanup": true
+  },
+  "regressionsAdded": { "deterministicUnitTests": 59, "requiredLiveRedisTests": 6 },
+  "forbiddenCachedResponsesInTestedClosedGateCases": 0,
+  "defaultStalePeerBehaviorPreserved": true,
+  "rejectedIntermediateCandidates": [
+    { "id": "3f01b02a-59fa-444b-8cb9-abb6f5c029b5", "reason": "REDIS_HOST configuration regression", "ownedCleanupPassed": true },
+    { "id": "c93aa6bc-d7be-4958-995f-9ddfe021b5ac", "reason": "Delayed consumer startup after destroy", "ownedCleanupPassed": true }
+  ],
+  "m0EvidencePreserved": {
+    "sourceFingerprint": "cbc9366b7b3d58042a88f20d592c288d7a04d3f1d505342552fc1d1448f87ea0",
+    "manifestSha256": "fc4765e7f0a731e95625fd4d7265c84c50b509ff51af218b252b81e17bf476e0"
+  },
+  "productionFitRating": "7/10",
+  "limitations": ["Local validation only", "No hosted CI or deployment claim", "No provider or physical-device qualification", "No independent pilot", "No new performance or benchmark claim", "M2 changes are outside this frozen M1 candidate"]
+}

@@ -13,8 +13,10 @@
  */
 
 import { CacheCodec, defaultCodec } from './codec.js';
+import { randomUUID } from 'node:crypto';
 import type { CacheHit, CachePriority, CategoryLimit, SmartCacheEntry, ILogger, EvictionReason, WTinyLfuStats } from './types';
 import { WTinyLfuPolicy } from './wtiny-lfu.js';
+import { isWriteRevision } from './utils/write-revision.js';
 
 /**
  * Packed-byte threshold above which the live JS object is NOT stored alongside the
@@ -254,6 +256,8 @@ export interface SmartMemoryCacheOptions {
   maxBytes:          number;
   maxEntries:        number;
   categories:        Record<string, CategoryLimit>;
+  /** Storage-key prefix to skip when matching logical category prefixes. */
+  keyPrefixLength?:  number;
   diskSpill?:        (key: string, entry: SmartCacheEntry) => void | Promise<void>;
   onEviction?:       (key: string, reason: EvictionReason) => void;
   logger:            ILogger;
@@ -289,6 +293,7 @@ export class SmartMemoryCache {
   // ── Observability counters ──────────────────────────────────────────────────────
   private bloomChecks           = 0;
   private bloomFalsePos         = 0;
+  private bloomAbsentChecks     = 0;
   private compressions          = 0;  private categoryHits          = new Map<string, number>();
   /** Counts every _delete() call — used to trigger bloom rebuild from ALL deletion paths. */
   private _bloomDirtyCount      = 0;
@@ -350,7 +355,7 @@ export class SmartMemoryCache {
 
   private getCategory(key: string): string {
     for (const prefix of this.categoryPrefixes) {
-      if (key.startsWith(prefix)) return prefix;
+      if (key.startsWith(prefix, this.opts.keyPrefixLength ?? 0)) return prefix;
     }
     return 'default';
   }
@@ -371,7 +376,7 @@ export class SmartMemoryCache {
     this._bloomDirtyCount++;
     const deleted = this.cache.delete(key);
     if (deleted && this.opts.onEviction) {
-      try { this.opts.onEviction(key, reason); } catch { /* never crash cache */ }
+      try { void Promise.resolve(this.opts.onEviction(key, reason)).catch(() => {}); } catch { /* never crash cache */ }
     }
     return deleted;
   }
@@ -544,16 +549,12 @@ export class SmartMemoryCache {
 
   get(key: string): CacheHit | null {
     this.bloomChecks++;
-    if (!this.bloom.mightContain(key)) return null;
+    if (!this.bloom.mightContain(key)) { this.bloomAbsentChecks++; return null; }
     const entry = this.cache.get(key);
-    if (!entry) { this.bloomFalsePos++; return null; }
+    if (!entry) { this.bloomFalsePos++; this.bloomAbsentChecks++; return null; }
     const now = Date.now();
     if (entry.expiresAt < now) { this._delete(key, 'ttl'); return null; }
-    entry.hits++;
-    entry.lastAccess = now;
-    // Sample sketch at 25 % — eviction scoring only needs relative frequency, not exact counts.
-    if ((entry.hits & 3) === 0) this.sketch.increment(key);
-    this.wtinyPolicy?.onAccess(key);
+    this.recordAccess(key, entry, now);
     // value is cached at write time — hot reads return the live object directly,
     // skipping unpack. Falls back to decode for entries restored from disk/snapshot.
     const value = entry.value !== undefined ? entry.value : this.codec.decode(entry.data as Buffer);
@@ -570,10 +571,20 @@ export class SmartMemoryCache {
       fetchedAt: now,
       tagVersions: entry.tagVersions,
       setAt:     entry.setAt,
+      revision:  entry.revision,
       tags:      entry.tags,
       dependsOn: entry.dependsOn,
     };
     return hit;
+  }
+
+  /** Shared policy accounting for scalar and batch reads. */
+  recordAccess(key: string, entry: SmartCacheEntry, now = Date.now()): void {
+    if (this.cache.get(key) !== entry) return;
+    entry.hits++;
+    entry.lastAccess = now;
+    if ((entry.hits & 3) === 0) this.sketch.increment(key);
+    this.wtinyPolicy?.onAccess(key);
   }
 
   set(
@@ -587,17 +598,39 @@ export class SmartMemoryCache {
     setAt?: number,
     tags?: string[],
     dependsOn?: string[],
+    revision: string = randomUUID(),
   ): boolean {
     // Single serialization pass — always msgpackr. Eliminates the prior JSON.stringify
     // "size probe" that was discarded for large payloads (the double-pass).
-    const packed = this.codec.encode(data);
-    return this.storePacked(key, packed, data, ttlMs, priority, staleAt, delta, tagVersions, setAt, tags, dependsOn);
+    return this.setPacked(key, this.codec.encode(data), data, ttlMs, priority, staleAt, delta, tagVersions, setAt, tags, dependsOn, revision);
+  }
+
+  /**
+   * Store a value when its codec representation is already available.
+   * CacheService uses this to share one MessagePack encoding between L1 and
+   * Redis/disk writes on an origin fill. The buffer is treated as immutable.
+   */
+  setPacked(
+    key: string,
+    packed: Buffer,
+    data: unknown,
+    ttlMs: number,
+    priority: CachePriority = 2 /* NORMAL */,
+    staleAt?: number,
+    delta?: number,
+    tagVersions?: Record<string, number>,
+    setAt?: number,
+    tags?: string[],
+    dependsOn?: string[],
+    revision: string = randomUUID(),
+  ): boolean {
+    return this.storePacked(key, packed, data, ttlMs, priority, staleAt, delta, tagVersions, setAt, tags, dependsOn, revision);
   }
 
   private storePacked(
     key: string, packed: Buffer, data: unknown, ttlMs: number, priority: CachePriority,
     staleAt?: number, delta?: number, tagVersions?: Record<string, number>, setAt?: number,
-    tags?: string[], dependsOn?: string[],
+    tags?: string[], dependsOn?: string[], revision?: string,
   ): boolean {
     const size   = packed.byteLength;
     this.compressions++;
@@ -643,6 +676,7 @@ export class SmartMemoryCache {
               ttlMs,
               delta,
               setAt: setAt ?? now,
+              revision,
               tagVersions,
               tags,
               dependsOn,
@@ -687,7 +721,7 @@ export class SmartMemoryCache {
     // buffer AND a potentially much-larger deserialized object simultaneously (double-heap).
     // For large entries, get() falls back to the unpack() path transparently.
     const liveValue = size <= LARGE_VALUE_BYTES ? data : undefined;
-    this.cache.set(key, { data: packed, value: liveValue, isCompressed: true, expiresAt: now + ttlMs, staleAt, size, hits: 1, lastAccess: now, priority, ttlMs, delta, setAt: setAt ?? now, tagVersions, tags, dependsOn });
+    this.cache.set(key, { data: packed, value: liveValue, isCompressed: true, expiresAt: now + ttlMs, staleAt, size, hits: 1, lastAccess: now, priority, ttlMs, delta, setAt: setAt ?? now, revision, tagVersions, tags, dependsOn });
     // Only add new keys to the bloom — overwrites already have their bits set.
     // Re-adding inflates the insertions counter, delaying trigger-2 phantom detection.
     if (!existingEntry) this.bloom.add(key);
@@ -718,7 +752,7 @@ export class SmartMemoryCache {
     // the Set during the subsequent iteration are safe.
     if (pattern.endsWith('*') && pattern.indexOf('*') === pattern.length - 1) {
       const prefix = pattern.slice(0, -1);
-      const catKeys = this.categoryKeys.get(prefix);
+      const catKeys = this.categoryKeys.get(prefix.slice(this.opts.keyPrefixLength ?? 0));
       if (catKeys !== undefined) return Array.from(catKeys);
     }
 
@@ -868,7 +902,7 @@ export class SmartMemoryCache {
   }
 
   /**
-   * Evict all non-CRITICAL L1 entries that were written before `cutoffMs`.
+   * Evict all L1 entries that were written before `cutoffMs`, at every priority.
    *
    * Called by the backplane staleness fence when the Pub/Sub subscriber
    * reconnects after a disconnect gap that exceeded `backplaneMaxStalenessMs`.
@@ -888,8 +922,6 @@ export class SmartMemoryCache {
     let evicted = 0;
     for (const [key, entry] of this.cache) {
       // Never evict live CRITICAL entries — auth tokens, active sessions, etc.
-      if (entry.priority === 4 /* CRITICAL */ && entry.expiresAt > Date.now()) continue;
-
       // Prefer the explicit setAt timestamp; fall back to approximation for older entries.
       const setAt = entry.setAt ?? (entry.ttlMs != null ? entry.expiresAt - entry.ttlMs : 0);
 
@@ -907,8 +939,7 @@ export class SmartMemoryCache {
 
   /**
    * Delete a key only if its write timestamp (`setAt`) is <= `cutoffMs`.
-   * Used for concurrency-safe compare-and-delete on stale generational reads,
-   * guaranteeing that a newer value written by a concurrent revalidation is never wiped out.
+   * This is a time-based eviction policy; use deleteIfRevision for write identity.
    */
   deleteIfSetBefore(key: string, cutoffMs: number): boolean {
     const entry = this.cache.get(key);
@@ -922,6 +953,11 @@ export class SmartMemoryCache {
     return false;
   }
 
+  /** Remove exactly the observed write, even when another write shares its timestamp. */
+  deleteIfRevision(key: string, revision: string): boolean {
+    if (!isWriteRevision(revision) || this.cache.get(key)?.revision !== revision) return false;
+    return this.delete(key);
+  }
 
 
   exportEntries(forbiddenPrefixes: readonly string[]): Array<{ key: string; entry: SmartCacheEntry }> {
@@ -943,6 +979,7 @@ export class SmartMemoryCache {
     for (const item of entries) {
       if (!item || typeof item.key !== 'string' || !item.entry) continue;
       const { key, entry } = item;
+      if (entry.revision !== undefined && !isWriteRevision(entry.revision)) continue;
       if (!Number.isFinite(entry.expiresAt) || entry.expiresAt <= now) continue;
       if (forbiddenPrefixes.some(p => key.startsWith(p))) continue;
       if (this.cache.has(key)) continue;
@@ -954,7 +991,7 @@ export class SmartMemoryCache {
         if (!data) continue;
         const value = data.length <= LARGE_VALUE_BYTES ? this.codec.decode(data) : undefined;
         if (this.storePacked(key, data, value, entry.expiresAt - now, entry.priority, entry.staleAt,
-          entry.delta, entry.tagVersions, entry.setAt, entry.tags, entry.dependsOn)) {
+          entry.delta, entry.tagVersions, entry.setAt, entry.tags, entry.dependsOn, entry.revision)) {
           const restored = this.cache.get(key)!;
           restored.expiresAt = entry.expiresAt;
           restored.ttlMs = entry.ttlMs ?? entry.expiresAt - now;
@@ -1056,6 +1093,7 @@ export class SmartMemoryCache {
       bloom: {
         checks:         this.bloomChecks,
         falsePositives: this.bloomFalsePos,
+        absentChecks:   this.bloomAbsentChecks,
       },
       compression: {
         compressed:   this.compressions,
@@ -1108,11 +1146,13 @@ export class SmartMemoryCache {
    * Add additional milliseconds to a key's existing expiry (for stale-if-error).
    * Returns `false` if the key is absent or already expired.
    */
-  bumpExpiry(key: string, additionalMs: number): boolean {
+  bumpExpiry(key: string, additionalMs: number, maximumExpiry = Infinity): boolean {
     const entry = this.cache.get(key);
     if (!entry) return false;
     if (entry.expiresAt <= Date.now()) return false;
-    entry.expiresAt += additionalMs;
+    const next = Math.min(entry.expiresAt + additionalMs, maximumExpiry);
+    if (next <= entry.expiresAt) return false;
+    entry.expiresAt = next;
     return true;
   }
 

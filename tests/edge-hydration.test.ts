@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { EdgeCacheService } from '../src/edge/cache.js';
+import { namespaceKey, namespaceKeyPrefix } from '../src/utils/namespace-key.js';
 import type { CloudflareR2Bucket, CloudflareR2Object } from '../src/edge/types.js';
 
 describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
@@ -69,8 +70,8 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
     expect(flag).toBe(true);
 
     // Bloom filter is primed
-    expect(edge2.bloom?.mightContain('user:edge:100')).toBe(true);
-    expect(edge2.bloom?.mightContain('config:edge:flag')).toBe(true);
+    expect(edge2.bloom?.mightContain(namespaceKey('', 'user:edge:100'))).toBe(true);
+    expect(edge2.bloom?.mightContain(namespaceKey('', 'config:edge:flag'))).toBe(true);
   });
 
   it('seamlessly encrypts and decrypts R2 snapshots using Web Crypto AEAD (AES-256-GCM)', async () => {
@@ -109,7 +110,8 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
     const r2 = createMockR2Bucket();
 
     const stalePayload = JSON.stringify({
-      version: 1,
+      version: 3,
+      namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now() - (4 * 3600 * 1000), // 4 hours ago
       entries: [
         { key: 'stale:key', value: 'old', expiresAt: Date.now() + 3600000, staleUntil: Date.now() + 3600000 },
@@ -124,12 +126,26 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
     expect(await edge.get('stale:key')).toBeNull();
   });
 
+  it('rejects legacy snapshots without a namespace binding', async () => {
+    const r2 = createMockR2Bucket();
+    await r2.put('tricache-edge.snap', JSON.stringify({
+      version: 1,
+      writtenAt: Date.now(),
+      entries: [{ key: 'sensitive:key', value: 'legacy', expiresAt: Date.now() + 60_000, staleUntil: Date.now() + 60_000 }],
+    }));
+
+    const edge = new EdgeCacheService({ namespace: 'tenant-b' });
+    expect(await edge.hydrate(r2)).toBe(0);
+    expect(await edge.get('sensitive:key')).toBeNull();
+  });
+
   it('tolerates future timestamps within clockSkewToleranceMs', async () => {
     const r2 = createMockR2Bucket();
 
     // Clock skew: written 150ms in the future
     const skewedPayload = JSON.stringify({
-      version: 1,
+      version: 3,
+      namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now() + 150,
       entries: [
         { key: 'skew:key', value: 'valid', expiresAt: Date.now() + 3600000, staleUntil: Date.now() + 3600000 },
@@ -149,7 +165,8 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
 
     // Clock skew: written 5000ms in future
     const skewedPayload = JSON.stringify({
-      version: 1,
+      version: 3,
+      namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now() + 5000,
       entries: [
         { key: 'skew:key', value: 'valid', expiresAt: Date.now() + 3600000, staleUntil: Date.now() + 3600000 },
@@ -161,6 +178,38 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
     const edge = new EdgeCacheService();
     const count = await edge.hydrate(r2, { clockSkewToleranceMs: 250 });
     expect(count).toBe(0);
+  });
+
+  it('skips malformed entries individually and reports the imported count', async () => {
+    const now = Date.now();
+    const r2 = createMockR2Bucket();
+    const payload = JSON.stringify({
+      version: 3,
+      namespace: namespaceKeyPrefix(''),
+      writtenAt: now,
+      entries: [
+        { key: 'good:one', value: 'ok', expiresAt: now + 60_000, staleUntil: now + 60_000 },
+        { key: 'missing:value', expiresAt: now + 60_000, staleUntil: now + 60_000 },
+        { key: 'bad:tags', value: 'v', tags: 'not-an-array', expiresAt: now + 60_000, staleUntil: now + 60_000 },
+        { key: 'bad:versions', value: 'v', tagVersions: { catalog: 'nope' }, expiresAt: now + 60_000, staleUntil: now + 60_000 },
+        { key: 'bad:deadlines', value: 'v', expiresAt: 'soon', staleUntil: now + 60_000 },
+        { key: 42, value: 'v', expiresAt: now + 60_000, staleUntil: now + 60_000 },
+        { key: 'good:two', value: { nested: true }, tags: ['items'], expiresAt: now + 60_000, staleUntil: now + 60_000 },
+      ],
+    });
+    await r2.put('tricache-edge.snap', payload);
+
+    const edge = new EdgeCacheService();
+    const imported = await edge.hydrate(r2);
+
+    // Malformed entries are skipped; the healthy ones still import.
+    expect(imported).toBe(2);
+    expect(await edge.get('good:one')).toBe('ok');
+    expect(await edge.get('good:two')).toEqual({ nested: true });
+    for (const key of ['missing:value', 'bad:tags', 'bad:versions', 'bad:deadlines']) {
+      expect(await edge.get(key)).toBeNull();
+    }
+    expect(edge.stats().keys).toBe(2);
   });
 
   it('handles missing snapshot in R2 cleanly without throwing (first cold start)', async () => {
@@ -183,7 +232,8 @@ describe('Edge Hydration Hook (Cloudflare R2 & Cold-Start Priming)', () => {
 
   it('supports direct hydration from raw string or ArrayBuffer', async () => {
     const rawPayload = JSON.stringify({
-      version: 1,
+      version: 3,
+      namespace: namespaceKeyPrefix(''),
       writtenAt: Date.now(),
       entries: [
         { key: 'direct:key', value: 42, expiresAt: Date.now() + 60000, staleUntil: Date.now() + 60000 },

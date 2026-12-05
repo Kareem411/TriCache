@@ -2,6 +2,8 @@
 
 > Package entry: `tricache/next`
 
+For bounded RSC writes, configure `maxStreamBytes` (16 MiB per stream), `maxPendingStreamBytes` (64 MiB aggregate), and `maxConcurrentStreams` (16). The aggregate gates are shared by handlers using the same cache singleton; conflicting aggregate limits throw. Overflow cancels that input and skips caching; reservations release after the set settles. These are buffered-input admission limits, not total heap, encoded-copy or response-stream limits. See the [production starting point](../production-start.md#worker-and-next-stream-byte-budgets).
+
 `TriCacheHandler` implements the native Next.js 16 `cacheHandlers` contract for Cache Components. Its types are checked against Next.js 16.4.6, including RSC streams, timing fields, soft tags, and delayed tag expiration. `TriCacheISRHandler` is a separate legacy incremental-cache adapter; do not interchange these exports.
 
 ---

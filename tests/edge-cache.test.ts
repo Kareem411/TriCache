@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { EdgeCacheService } from '../src/edge/cache';
 import type { IEdgeRemoteStorage } from '../src/edge/types';
 import type { ICacheTracer, ICacheSpan } from '../src/types';
+import { namespaceKey, namespaceKeyPrefix } from '../src/utils/namespace-key';
 import crypto from 'node:crypto';
 
 describe('Universal Edge Portability: EdgeCacheService', () => {
@@ -28,21 +29,21 @@ describe('Universal Edge Portability: EdgeCacheService', () => {
   });
 
   it('enforces byte ceiling eviction based on maxBytes', async () => {
-    // 900 bytes budget
+    // The budget admits the large entry, including its encoded storage key.
     const cache = new EdgeCacheService({
-      maxBytes: 900,
+      maxBytes: 950,
       defaultTtlSeconds: 60,
     });
 
     await cache.set('small1', 'data1');
     await cache.set('small2', 'data2');
 
-    // Insert a large string (approx 874 bytes) that forces eviction of previous keys
+    // The large entry fits alone and forces eviction of both smaller entries.
     const largeStr = 'x'.repeat(400);
     await cache.set('big', largeStr);
 
     const stats = cache.stats();
-    expect(stats.bytes).toBeLessThanOrEqual(900);
+    expect(stats.bytes).toBeLessThanOrEqual(950);
     expect(await cache.get('small1')).toBeNull(); // evicted
     expect(await cache.get('small2')).toBeNull(); // evicted
     expect(await cache.get('big')).toBe(largeStr);
@@ -132,7 +133,7 @@ describe('Universal Edge Portability: EdgeCacheService', () => {
     await cache1.set('secret-token', { token: 'xyz-secret-999' });
 
     // Verify remote storage received encrypted payload
-    const rawInStorage = mockStorageMap.get('secret-token');
+    const rawInStorage = mockStorageMap.get(namespaceKey('', 'secret-token'));
     expect(rawInStorage).toBeDefined();
     expect(rawInStorage!.startsWith('enc:v1:')).toBe(true);
     expect(rawInStorage).not.toContain('xyz-secret-999');
@@ -224,8 +225,61 @@ describe('Universal Edge Portability: EdgeCacheService', () => {
     expect(await tenantA.get('shared-key')).toBe('Data A');
     expect(await tenantB.get('shared-key')).toBe('Data B');
 
-    expect(JSON.parse(remoteStore.get('tenant_a:shared-key')!).__t_val).toBe('Data A');
-    expect(JSON.parse(remoteStore.get('tenant_b:shared-key')!).__t_val).toBe('Data B');
+    expect(JSON.parse(remoteStore.get(namespaceKey('tenant_a', 'shared-key'))!).__t_val).toBe('Data A');
+    expect(JSON.parse(remoteStore.get(namespaceKey('tenant_b', 'shared-key'))!).__t_val).toBe('Data B');
+  });
+
+  it('isolates colliding namespace/key tuples and scopes remote clear to the encoded namespace', async () => {
+    const remoteStore = new Map<string, string>();
+    const mockStorage: IEdgeRemoteStorage = {
+      async get(key: string) { return remoteStore.get(key) ?? null; },
+      async set(key: string, value: string) { remoteStore.set(key, value); },
+      async delete(key: string) { remoteStore.delete(key); },
+      async clear(prefix?: string) {
+        for (const key of remoteStore.keys()) if (!prefix || key.startsWith(prefix)) remoteStore.delete(key);
+      },
+    };
+    const root = `edge-${Date.now()}`;
+    const namespaceA = `${root}:a`;
+    const namespaceB = `${root}:a:b`;
+    const cacheA = new EdgeCacheService({ namespace: namespaceA, remoteStorage: mockStorage });
+    const cacheB = new EdgeCacheService({ namespace: namespaceB, remoteStorage: mockStorage });
+    const defaultCache = new EdgeCacheService({ remoteStorage: mockStorage });
+    const readerA = new EdgeCacheService({ namespace: namespaceA, remoteStorage: mockStorage });
+    const readerB = new EdgeCacheService({ namespace: namespaceB, remoteStorage: mockStorage });
+    const defaultReader = new EdgeCacheService({ remoteStorage: mockStorage });
+
+    await cacheA.set('b:item', 'tenant-a');
+    await cacheB.set('item', 'tenant-a-b');
+    await defaultCache.set(`${namespaceA}:b:item`, 'default');
+
+    expect(namespaceKey(namespaceA, 'b:item')).not.toBe(namespaceKey(namespaceB, 'item'));
+    expect(namespaceKey('', `${namespaceA}:b:item`)).not.toBe(namespaceKey(namespaceA, 'b:item'));
+    expect(await readerA.get('b:item')).toBe('tenant-a');
+    expect(await readerB.get('item')).toBe('tenant-a-b');
+    expect(await defaultReader.get(`${namespaceA}:b:item`)).toBe('default');
+
+    await cacheA.clear();
+    expect(await new EdgeCacheService({ namespace: namespaceA, remoteStorage: mockStorage }).get('b:item')).toBeNull();
+    expect(await new EdgeCacheService({ namespace: namespaceB, remoteStorage: mockStorage }).get('item')).toBe('tenant-a-b');
+    expect(await new EdgeCacheService({ remoteStorage: mockStorage }).get(`${namespaceA}:b:item`)).toBe('default');
+    expect(namespaceKeyPrefix(namespaceA)).not.toContain('*');
+  });
+
+  it('rejects an Edge snapshot exported by a different namespace', async () => {
+    const store = new Map<string, string>();
+    const remoteStorage: IEdgeRemoteStorage = {
+      async get(key: string) { return store.get(key) ?? null; },
+      async set(key: string, value: string) { store.set(key, value); },
+      async delete(key: string) { store.delete(key); },
+    };
+    const writer = new EdgeCacheService({ namespace: 'tenant-a', remoteStorage });
+    await writer.set('b:item', 'tenant-a-secret');
+    const snapshot = await writer.exportSnapshot();
+
+    const reader = new EdgeCacheService({ namespace: 'tenant-a:b', remoteStorage });
+    expect(await reader.hydrate(snapshot)).toBe(0);
+    expect(await reader.get('item')).toBeNull();
   });
 
   it('performs batch mget with miss fetching for absent keys', async () => {

@@ -1,0 +1,28 @@
+rule_files: [rules.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'tricache_l2_circuit_state{instance="api-1"}'
+        values: '0+0x3 2+0x3 1+0x3 2+0x3 0'
+      # Busy healthy replica: the previous traffic-based heuristic would page here.
+      - series: 'tricache_l2_circuit_state{instance="api-2"}'
+        values: '0+0x16'
+      - series: 'tricache_sets_total{instance="api-2"}'
+        values: '0+300x16'
+      - series: 'tricache_backplane_sent_total{instance="api-2"}'
+        values: '0+0x16'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: TriCacheCircuitBreakerOpen
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: TriCacheCircuitBreakerOpen
+        exp_alerts:
+          - exp_labels: { instance: api-1, severity: critical }
+            exp_annotations:
+              summary: 'Redis circuit has not closed on api-1'
+              description: 'The local breaker has stayed open or half-open for two minutes. Check request p99, origin load and Redis connectivity before shifting traffic.'
+      - eval_time: 4m
+        alertname: TriCacheCircuitBreakerOpen
+        exp_alerts: []

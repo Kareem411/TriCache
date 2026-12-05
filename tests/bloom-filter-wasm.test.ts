@@ -105,15 +105,14 @@ describe('WasmBloomFilter — correctness', () => {
     expect(() => filter.add(cjkBoundaryKey)).not.toThrow();
   });
 
-  it('treats keys truncated at 512 bytes as equal regardless of tail content', () => {
-    // Two keys that are identical for their first 513+ bytes will hash the same
-    // because both get truncated to the same 512-byte prefix.
+  it('distinguishes keys that share more than the staging prefix', () => {
     const prefix = 'X'.repeat(512);
     const key1 = prefix + 'suffix-one';
     const key2 = prefix + 'suffix-two';
     filter.add(key1);
     // key2 maps to the same truncated bytes → mightContain must also return true
-    expect(filter.mightContain(key2)).toBe(true);
+    expect(filter.mightContain(key1)).toBe(true);
+    expect(filter.mightContain(key2)).toBe(false);
   });
 
   // ── Module-level compilation: multiple instances share the same module ──

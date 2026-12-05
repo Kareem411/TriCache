@@ -187,11 +187,13 @@ If `health != "up"`, check:
 
 ## 6. Metric names emitted
 
-Names are prefixed with `tricache_` by default. Full list (defined in `CacheService.toPrometheusText`):
+Names are prefixed with `tricache_` by default. Common series are listed below; optional series depend on enabled features. The `tricache_l2_circuit_state` gauge and its alert are described in the [Redis incident runbook](./observability.md#prometheus-alert-rules-dashboards-tricache-alerts-yaml).
 
-**Counters** (`_total` suffix): `tricache_gets_total`, `tricache_l1_hits_total`, `tricache_disk_hits_total`, `tricache_l2_hits_total`, `tricache_fetches_total`, `tricache_stampedes_prevented_total`, `tricache_sets_total`, `tricache_deletes_total`, `tricache_swr_revalidations_total`, `tricache_disk_spills_shed_total`, `tricache_disk_prune_rounds_total`, `tricache_disk_entries_pruned_total`, `tricache_disk_low_space_pauses_total`, `tricache_disk_bypassed_events_total`, `tricache_backplane_sent_total`, `tricache_backplane_received_total`, `tricache_oom_evictions_total`
+**Counters** (`_total` suffix): `tricache_gets_total`, `tricache_l1_hits_total`, `tricache_disk_hits_total`, `tricache_l2_hits_total`, `tricache_fetches_total`, `tricache_stampedes_prevented_total`, `tricache_sets_total`, `tricache_deletes_total`, `tricache_swr_revalidations_total`, `tricache_origin_work_rejected_total`, `tricache_background_work_rejected_total`, `tricache_disk_spills_shed_total`, `tricache_disk_prune_rounds_total`, `tricache_disk_entries_pruned_total`, `tricache_disk_low_space_pauses_total`, `tricache_disk_bypassed_events_total`, `tricache_backplane_sent_total`, `tricache_backplane_received_total`, `tricache_oom_evictions_total`
 
-**Gauges**: `tricache_l1_hit_rate`, `tricache_disk_hit_rate`, `tricache_l2_hit_rate`, `tricache_fetch_rate`, `tricache_l1_entries`, `tricache_l1_size_bytes`, `tricache_disk_files`, `tricache_disk_latency_bypass_stage`, `tricache_disk_p95_ms`, `tricache_redis_p95_ms`, `tricache_bloom_false_positive_rate`, `tricache_compression_bytes_saved`
+**Gauges**: `tricache_l1_hit_rate`, `tricache_disk_hit_rate`, `tricache_l2_hit_rate`, `tricache_fetch_rate`, `tricache_origin_work_active`, `tricache_origin_work_capacity`, `tricache_background_work_active`, `tricache_background_work_capacity`, `tricache_l1_entries`, `tricache_l1_size_bytes`, `tricache_disk_files`, `tricache_disk_latency_bypass_stage`, `tricache_disk_p95_ms`, `tricache_redis_p95_ms`, `tricache_bloom_false_positive_rate`, `tricache_compression_bytes_saved`
+
+When caches share an `OriginCapacityLimiter`, `cache.metrics().originCapacity` reports its sanitized process-wide counters. Export `limiter.toPrometheusText()` once per limiter for `tricache_origin_*` series; do not emit one copy per cache instance. The separate exporter includes active/capacity/closed gauges and rejection, start, completion, cancellation, and timeout counters, with no key or value labels.
 
 Optional labels: `namespace` (from `CacheMetrics.namespace`) and `instance` (from the `instanceName` argument to `toPrometheusText`).
 

@@ -57,6 +57,8 @@ const TAG_BYTES = 16; // 128-bit auth tag
 // ── Redis prefixes ────────────────────────────────────────────────────────────
 const PREFIX_256 = 'enc:v1:';   // AES-256-GCM (legacy-compatible)
 const PREFIX_128 = 'a128:v1:';  // AES-128-GCM
+const PREFIX_BOUND_256 = 'enc:v2:'; // GCM with caller-supplied authenticated context
+const PREFIX_BOUND_128 = 'a128:v2:';
 const PREFIX_XOR = 'xor:v1:';   // XOR obfuscation
 
 // ── Binary magic headers (8 bytes each) ──────────────────────────────────────
@@ -64,6 +66,8 @@ const PREFIX_XOR = 'xor:v1:';   // XOR obfuscation
 const MAGIC_256 = Buffer.from([0x54, 0x52, 0x49, 0x43, 0x31, 0x45, 0x4e, 0x43]);
 /** "TRIC1128" — AES-128-GCM disk blob */
 const MAGIC_128 = Buffer.from([0x54, 0x52, 0x49, 0x43, 0x31, 0x31, 0x32, 0x38]);
+const MAGIC_BOUND_256 = Buffer.from('TRIC2ENC');
+const MAGIC_BOUND_128 = Buffer.from('TRIC2128');
 /** "TRIC1XOR" — XOR-obfuscated disk blob */
 const MAGIC_XOR = Buffer.from([0x54, 0x52, 0x49, 0x43, 0x31, 0x58, 0x4f, 0x52]);
 /** "TRIC1CTR" — AES-128-CTR disk blob */
@@ -86,6 +90,7 @@ export class CacheEncryption {
   private _mode: EncryptionMode;
   /** Fail-closed on invalid key material when opted in via constructor opts. */
   private readonly _strictKeyValidation: boolean;
+  private readonly _allowLegacyPlaintextRead: boolean;
   private _prevKey:    Buffer    | null = null;
   private _prevKeyObj: KeyObject | null = null;
   private _prevMode: EncryptionMode = 'aes-256-gcm';
@@ -172,7 +177,7 @@ export class CacheEncryption {
     mode: EncryptionMode = 'aes-256-gcm',
     previousKeyBase64?: string,
     previousMode?: EncryptionMode,
-    opts?: { strictKeyValidation?: boolean },
+    opts?: { strictKeyValidation?: boolean; allowLegacyPlaintextRead?: boolean },
   ) {
     const logger: ILogger = (typeof loggerOrMode === 'object' && loggerOrMode !== null)
       ? loggerOrMode
@@ -181,6 +186,7 @@ export class CacheEncryption {
       ? loggerOrMode
       : mode;
     this._strictKeyValidation = opts?.strictKeyValidation ?? false;
+    this._allowLegacyPlaintextRead = opts?.allowLegacyPlaintextRead ?? true;
 
     this._mode = resolvedMode;
     if (keyBase64 === undefined || keyBase64 === null) {
@@ -277,12 +283,14 @@ export class CacheEncryption {
     mode:          EncryptionMode;
     prevKeyBase64: string | undefined;
     prevMode:      EncryptionMode;
+    allowLegacyPlaintextRead: boolean;
   } {
     return {
       keyBase64:     this._key ? this._key.toString('base64') : '',
       mode:          this._mode,
       prevKeyBase64: this._prevKey ? this._prevKey.toString('base64') : undefined,
       prevMode:      this._prevMode,
+      allowLegacyPlaintextRead: this._allowLegacyPlaintextRead,
     };
   }
 
@@ -336,7 +344,7 @@ export class CacheEncryption {
    * Returns a mode-prefixed base64 string when a key is configured;
    * otherwise returns the original string unchanged (backward-compatible).
    */
-  encrypt(plaintext: string): string {
+  encrypt(plaintext: string, context?: string): string {
     if (!this._key) return plaintext;
     if (this._mode === 'xor') {
       // WARNING: XOR is NOT cryptographic — obfuscation only.
@@ -355,9 +363,12 @@ export class CacheEncryption {
       return PREFIX_CTR + out.toString('base64');
     }
     const algo   = this._mode === 'aes-128-gcm' ? 'aes-128-gcm' : 'aes-256-gcm';
-    const prefix = this._mode === 'aes-128-gcm' ? PREFIX_128 : PREFIX_256;
+    const prefix = context === undefined
+      ? (this._mode === 'aes-128-gcm' ? PREFIX_128 : PREFIX_256)
+      : (this._mode === 'aes-128-gcm' ? PREFIX_BOUND_128 : PREFIX_BOUND_256);
     const iv  = this._nextIV();
     const c   = createCipheriv(algo, this._keyObj!, iv);
+    if (context !== undefined) c.setAAD(Buffer.from(context, 'utf8'));
     const enc = c.update(plaintext, 'utf8'); // GCM: final() emits no bytes
     c.final();                               // finalise — makes auth tag available
     const out = Buffer.allocUnsafe(IV_BYTES + TAG_BYTES + enc.length);
@@ -372,20 +383,31 @@ export class CacheEncryption {
    * Auto-detects the envelope prefix; returns plaintext unchanged if no prefix matches.
    * Falls back to `previousEncryptionKey` when the primary key fails (key rotation).
    */
-  decrypt(value: string): string {
+  assertReadPolicy(value: string | Buffer, context?: string): void {
+    if (!this.isEnabled || this._allowLegacyPlaintextRead || !this._mode.endsWith('-gcm')) return;
+    if (context === undefined) throw new Error('Authenticated cache read requires context');
+    if (typeof value === 'string') {
+      if (value.startsWith('ecp:v1:')) return this.assertReadPolicy(Buffer.from(value.slice(7), 'base64'), context);
+      if (value.startsWith(PREFIX_BOUND_256) || value.startsWith(PREFIX_BOUND_128)) return;
+    } else if (value.subarray(0, 8).equals(MAGIC_BOUND_256) || value.subarray(0, 8).equals(MAGIC_BOUND_128)) return;
+    throw new Error('Legacy or plaintext cache value rejected; opt in to allowLegacyPlaintextRead for migration');
+  }
+
+  decrypt(value: string, context?: string): string {
+    this.assertReadPolicy(value, context);
     try {
-      return this._decryptWithKey(value, this._key, this._keyObj);
+      return this._decryptWithKey(value, this._key, this._keyObj, context);
     } catch (primaryErr) {
       if (this._prevKey) {
         try {
-          return this._decryptWithKey(value, this._prevKey, this._prevKeyObj);
+          return this._decryptWithKey(value, this._prevKey, this._prevKeyObj, context);
         } catch { /* ignore — fall through to re-throw primary */ }
       }
       throw primaryErr;
     }
   }
 
-  private _decryptWithKey(value: string, key: Buffer | null, keyObj: KeyObject | null): string {
+  private _decryptWithKey(value: string, key: Buffer | null, keyObj: KeyObject | null, context?: string): string {
     if (value.startsWith(PREFIX_XOR)) {
       if (!key) throw new Error('Cannot decrypt: encryption key is not set');
       // WARNING: XOR is NOT cryptographic — obfuscation only.
@@ -407,17 +429,20 @@ export class CacheEncryption {
       const fin   = d.final(); // CTR: almost always empty — concat before UTF-8 decode to avoid split-sequence corruption
       return (fin.length > 0 ? Buffer.concat([plain, fin]) : plain).toString('utf8');
     }
-    const is256 = value.startsWith(PREFIX_256);
-    const is128 = value.startsWith(PREFIX_128);
+    const bound = value.startsWith(PREFIX_BOUND_256) || value.startsWith(PREFIX_BOUND_128);
+    const is256 = value.startsWith(PREFIX_256) || value.startsWith(PREFIX_BOUND_256);
+    const is128 = value.startsWith(PREFIX_128) || value.startsWith(PREFIX_BOUND_128);
     if (!is256 && !is128) return value;
     if (!keyObj) throw new Error('Cannot decrypt: encryption key is not set');
-    const prefix = is128 ? PREFIX_128 : PREFIX_256;
+    if (bound && context === undefined) throw new Error('Encrypted value requires authenticated context');
+    const prefix = bound ? (is128 ? PREFIX_BOUND_128 : PREFIX_BOUND_256) : (is128 ? PREFIX_128 : PREFIX_256);
     const algo   = is128 ? 'aes-128-gcm' : 'aes-256-gcm';
     const combined = Buffer.from(value.slice(prefix.length), 'base64');
     const iv  = combined.subarray(0, IV_BYTES);
     const tag = combined.subarray(IV_BYTES, IV_BYTES + TAG_BYTES);
     const ct  = combined.subarray(IV_BYTES + TAG_BYTES);
     const d   = createDecipheriv(algo, keyObj, iv);
+    if (bound) d.setAAD(Buffer.from(context!, 'utf8'));
     d.setAuthTag(tag);
     const plain = d.update(ct);  // GCM: final() emits no bytes
     d.final();                   // verifies auth tag — throws on tamper
@@ -427,7 +452,7 @@ export class CacheEncryption {
   // ── Buffer (disk / snapshot) ──────────────────────────────────────────────
 
   /** Encrypt a raw Buffer for disk/snapshot. Returns MAGIC | payload when a key is set. */
-  encryptBuffer(data: Buffer): Buffer {
+  encryptBuffer(data: Buffer, context?: string): Buffer {
     if (!this._key) return data;
     if (this._mode === 'xor') {
       // WARNING: XOR is NOT cryptographic — obfuscation only.
@@ -450,10 +475,13 @@ export class CacheEncryption {
       if (fin.length > 0) fin.copy(out, MAGIC_LEN + CTR_IV_BYTES + enc.length);
       return out;
     }
-    const magic = this._mode === 'aes-128-gcm' ? MAGIC_128 : MAGIC_256;
+    const magic = context === undefined
+      ? (this._mode === 'aes-128-gcm' ? MAGIC_128 : MAGIC_256)
+      : (this._mode === 'aes-128-gcm' ? MAGIC_BOUND_128 : MAGIC_BOUND_256);
     const algo  = this._mode === 'aes-128-gcm' ? 'aes-128-gcm' : 'aes-256-gcm';
     const iv    = this._nextIV();
     const c     = createCipheriv(algo, this._keyObj!, iv);
+    if (context !== undefined) c.setAAD(Buffer.from(context, 'utf8'));
     const enc   = c.update(data); // GCM: final() emits no bytes
     c.final();                    // finalise — makes auth tag available
     // Single pre-allocated output buffer: magic(8) | iv(12) | tag(16) | ciphertext(N)
@@ -470,20 +498,21 @@ export class CacheEncryption {
    * Auto-detects the magic header; returns the original buffer if no magic matches (legacy/unencrypted).
    * Falls back to `previousEncryptionKey` when the primary key fails (key rotation).
    */
-  decryptBuffer(data: Buffer): Buffer {
+  decryptBuffer(data: Buffer, context?: string): Buffer {
+    this.assertReadPolicy(data, context);
     try {
-      return this._decryptBufferWithKey(data, this._key, this._keyObj);
+      return this._decryptBufferWithKey(data, this._key, this._keyObj, context);
     } catch (primaryErr) {
       if (this._prevKey) {
         try {
-          return this._decryptBufferWithKey(data, this._prevKey, this._prevKeyObj);
+          return this._decryptBufferWithKey(data, this._prevKey, this._prevKeyObj, context);
         } catch { /* ignore — re-throw primary */ }
       }
       throw primaryErr;
     }
   }
 
-  private _decryptBufferWithKey(data: Buffer, key: Buffer | null, keyObj: KeyObject | null): Buffer {
+  private _decryptBufferWithKey(data: Buffer, key: Buffer | null, keyObj: KeyObject | null, context?: string): Buffer {
     if (data.length < MAGIC_LEN) return data;
     const magic = data.subarray(0, MAGIC_LEN);
 
@@ -506,15 +535,18 @@ export class CacheEncryption {
       const fin   = d.final(); // CTR: almost always empty — captured defensively
       return fin.length > 0 ? Buffer.concat([plain, fin]) : plain;
     }
-    const is256 = magic.equals(MAGIC_256);
-    const is128 = magic.equals(MAGIC_128);
+    const bound = magic.equals(MAGIC_BOUND_256) || magic.equals(MAGIC_BOUND_128);
+    const is256 = magic.equals(MAGIC_256) || magic.equals(MAGIC_BOUND_256);
+    const is128 = magic.equals(MAGIC_128) || magic.equals(MAGIC_BOUND_128);
     if (!is256 && !is128) return data;
     if (!keyObj) throw new Error('Cannot decrypt buffer: encryption key is not set');
+    if (bound && context === undefined) throw new Error('Encrypted buffer requires authenticated context');
     const algo = is128 ? 'aes-128-gcm' : 'aes-256-gcm';
     const iv  = data.subarray(MAGIC_LEN, MAGIC_LEN + IV_BYTES);
     const tag = data.subarray(MAGIC_LEN + IV_BYTES, MAGIC_LEN + IV_BYTES + TAG_BYTES);
     const ct  = data.subarray(MAGIC_LEN + IV_BYTES + TAG_BYTES);
     const d   = createDecipheriv(algo, keyObj, iv);
+    if (bound) d.setAAD(Buffer.from(context!, 'utf8'));
     d.setAuthTag(tag);
     const plain = d.update(ct);  // GCM: final() emits no bytes
     d.final();                   // verifies auth tag — throws on tamper

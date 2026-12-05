@@ -10,6 +10,7 @@ interface DOEntry {
  * Enables strongly-consistent edge caching and coordination across edge isolates.
  */
 export class CloudflareDOStorageAdapter implements IEdgeRemoteStorage {
+  readonly tagConsistency = 'atomic' as const;
   private readonly storage: CloudflareDOStorage;
 
   constructor(storage: CloudflareDOStorage) {
@@ -84,18 +85,32 @@ export class CloudflareDOStorageAdapter implements IEdgeRemoteStorage {
     await this.storage.put(record);
   }
 
-  async clear(prefix?: string): Promise<void> {
-    if (!this.storage.list) return;
-
-    const map = await this.storage.list({ prefix });
-    const keysToDelete = Array.from(map.keys());
-    if (keysToDelete.length > 0) {
-      await this.storage.delete(keysToDelete);
+  async *scanKeys(prefix: string): AsyncIterable<string> {
+    if (!this.storage.list) throw new Error('Durable Object storage does not support list');
+    let startAfter: string | undefined;
+    while (true) {
+      const page = await this.storage.list({ prefix, startAfter, limit: 256 });
+      if (page.size === 0) return;
+      const keys = [...page.keys()];
+      for (const key of keys) if (key.startsWith(prefix)) yield key;
+      const next = keys[keys.length - 1];
+      if (next === startAfter) throw new Error('Durable Object list did not advance');
+      startAfter = next;
+      if (page.size < 256) return;
     }
   }
 
+  async clear(prefix = ''): Promise<void> {
+    let keys: string[] = [];
+    for await (const key of this.scanKeys(prefix)) {
+      keys.push(key);
+      if (keys.length === 256) { await this.storage.delete(keys); keys = []; }
+    }
+    if (keys.length) await this.storage.delete(keys);
+  }
+
   async incrementTagVersion(tag: string): Promise<number> {
-    const key = `tag_ver:${tag}`;
+    const key = tag;
     const raw = await this.storage.get<DOEntry>(key);
     const prev = (raw && typeof raw === 'object' && 'val' in raw)
       ? parseInt(raw.val, 10) || 0
@@ -106,7 +121,7 @@ export class CloudflareDOStorageAdapter implements IEdgeRemoteStorage {
   }
 
   async getTagVersion(tag: string): Promise<number> {
-    const raw = await this.storage.get<DOEntry>(`tag_ver:${tag}`);
+    const raw = await this.storage.get<DOEntry>(tag);
     if (raw && typeof raw === 'object' && 'val' in raw) {
       return parseInt(raw.val, 10) || 1;
     }
@@ -114,11 +129,11 @@ export class CloudflareDOStorageAdapter implements IEdgeRemoteStorage {
   }
 
   async batchGetTagVersions(tags: string[]): Promise<Record<string, number>> {
-    const keys = tags.map(t => `tag_ver:${t}`);
+    const keys = tags;
     const map = await this.storage.get<DOEntry>(keys);
     const result: Record<string, number> = {};
     for (const tag of tags) {
-      const entry = map.get(`tag_ver:${tag}`);
+      const entry = map.get(tag);
       if (entry && typeof entry === 'object' && 'val' in entry) {
         result[tag] = parseInt(entry.val, 10) || 1;
       } else {

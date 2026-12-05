@@ -481,6 +481,59 @@
       ],
       "title": "Invalidation Backplane & Cross-Region Mesh",
       "type": "timeseries"
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Redis circuit and invalidation read protection by instance",
+      "description": "0: closed, 1: half-open probe, 2: open. A closed circuit alone does not prove connectivity.",
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 21 },
+      "datasource": "${datasource}",
+      "fieldConfig": { "defaults": { "min": 0, "max": 2, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "tricache_l2_circuit_state{namespace=~\"$namespace\", instance=~\"$pod\"}", "legendFormat": "circuit {{namespace}} {{instance}}" },
+        { "refId": "B", "expr": "tricache_backplane_read_protection_active{namespace=~\"$namespace\", instance=~\"$pod\"}", "legendFormat": "reads blocked {{namespace}} {{instance}}" }
+      ]
+    },
+    {
+      "id": 13, "type": "timeseries", "title": "Application request p99 (seconds)",
+      "description": "Application-supplied request histogram. No data until the integration records it; include errors and cold reads.",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 27 }, "datasource": "${datasource}",
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [{ "refId": "A", "expr": "histogram_quantile(0.99, sum by (le, namespace, instance) (rate(tricache_app_request_duration_seconds_bucket{namespace=~\"$namespace\", instance=~\"$pod\"}[$__rate_interval])))", "legendFormat": "{{namespace}} {{instance}}" }]
+    },
+    {
+      "id": 14, "type": "timeseries", "title": "Origin calls per second",
+      "description": "Application-supplied counter of calls reaching the origin, including retries, refreshes, and bypass traffic.",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 27 }, "datasource": "${datasource}",
+      "targets": [{ "refId": "A", "expr": "sum by (namespace, instance) (rate(tricache_app_origin_calls_total{namespace=~\"$namespace\", instance=~\"$pod\"}[$__rate_interval]))", "legendFormat": "{{namespace}} {{instance}}" }]
+    },
+    {
+      "id": 15, "type": "timeseries", "title": "Container memory usage (bytes)",
+      "description": "One total cgroup sample per application container, including tmpfs. Shared across cache namespaces; never sum namespace copies. Missing instrumentation remains no data.",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 27 }, "datasource": "${datasource}",
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+      "targets": [{ "refId": "A", "expr": "max by (instance) (tricache_app_container_memory_bytes{instance=~\"$pod\"})", "legendFormat": "{{instance}}" }]
+    },
+    {
+      "id": 16, "type": "timeseries", "title": "Shared physical origin slots",
+      "description": "Process-wide fill and bypass reservations. Ignored cancellation holds a slot until physical work settles.",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 34 }, "datasource": "${datasource}",
+      "targets": [
+        { "refId": "A", "expr": "tricache_origin_active{instance=~\"$pod\"}", "legendFormat": "active {{instance}}" },
+        { "refId": "B", "expr": "tricache_origin_capacity{instance=~\"$pod\"}", "legendFormat": "capacity {{instance}}" }
+      ]
+    },
+    {
+      "id": 17, "type": "timeseries", "title": "Origin capacity rejections per second",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 34 }, "datasource": "${datasource}",
+      "targets": [{ "refId": "A", "expr": "rate(tricache_origin_rejections_total{instance=~\"$pod\"}[$__rate_interval])", "legendFormat": "{{instance}}" }]
+    },
+    {
+      "id": 18, "type": "timeseries", "title": "Expected targets without a successful scrape",
+      "description": "Independent deployment inventory detects failed scrapes and targets removed from discovery. Requires tricache_target_expected; absent inventory is unqualified monitoring.",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 34 }, "datasource": "${datasource}",
+      "targets": [{ "refId": "A", "expr": "tricache_target_expected{instance=~\"$pod\"} unless on (job, instance) (up == 1)", "legendFormat": "missing {{instance}}" }]
     }
   ],
   "refresh": "5s",
@@ -544,5 +597,5 @@
   "timezone": "browser",
   "title": "TriCache Observability & Performance Dashboard",
   "uid": "tricache-overview",
-  "version": 1
+   "version": 3
 }

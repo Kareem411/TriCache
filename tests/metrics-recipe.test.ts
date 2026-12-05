@@ -37,6 +37,11 @@ describe('Prometheus /metrics Scraping Recipe (docs/metrics-recipe.md)', () => {
     // Must carry namespace and instance labels
     expect(promText).toContain(`namespace="${namespace}"`);
     expect(promText).toContain('instance="srv-node-1"');
+    const sample = cache.metrics();
+    for (const [state, code] of [['closed', 0], ['half_open', 1], ['open', 2]] as const) {
+      const text = CacheService.toPrometheusText({ ...sample, l2CircuitBreaker: { ...sample.l2CircuitBreaker, state } }, 'svc');
+      expect(text.split('\n')).toContain(`svc_l2_circuit_state{namespace="${namespace}"} ${code}`);
+    }
   });
 
   it('implements the Express /metrics handler recipe cleanly with proper headers', async () => {

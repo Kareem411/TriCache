@@ -8,8 +8,8 @@
  *   npx tricache clear [--redis redis://localhost:6379] [--namespace <ns>] [--prefix <prefix>]
  */
 
-import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
+import pkg from '../package.json' with { type: 'json' };
 import { CacheService } from './cache-service.js';
 import { Redis } from 'ioredis';
 import {
@@ -61,14 +61,7 @@ export async function runCli(args: string[] = process.argv.slice(2)): Promise<vo
   // (bin/tricache.js). Output must go directly to process stdout without logger prefixes
   // to support UNIX pipes, terminal formatting, and automated tooling.
   if (values.version || command === 'version') {
-    let version = '1.0.2';
-    try {
-      const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-      if (pkg?.version) version = pkg.version;
-    } catch {
-      // fallback to default version
-    }
-    console.log(`tricache v${version}`);
+    console.log(`tricache v${pkg.version}`);
     return;
   }
 

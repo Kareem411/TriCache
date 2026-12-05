@@ -22,14 +22,14 @@ export interface CacheCodecOptions {
   moreTypes?: boolean;
   /**
    * Decode MessagePack maps as plain JavaScript objects.
-   * Default: true (ensures plain JS objects and standard maps decode to plain objects).
+   * Default: false (preserves Map; record-encoded plain objects remain objects).
    */
   mapsAsObjects?: boolean;
 }
 
 /**
  * CacheCodec wraps msgpackr's Packr/Unpackr to provide unified, high-performance binary
- * serialization across L1 in-memory buffers, L1.5 disk spill, and cold-start snapshots.
+ * serialization across L1 in-memory buffers, L1.5 disk spill, Redis, and cold-start snapshots.
  */
 export class CacheCodec {
   private readonly packr: Packr;
@@ -39,7 +39,7 @@ export class CacheCodec {
       useToJSON:     options?.useToJSON ?? true,
       useRecords:    options?.useRecords ?? true,
       moreTypes:     options?.moreTypes ?? true,
-      mapsAsObjects: options?.mapsAsObjects ?? true,
+      mapsAsObjects: options?.mapsAsObjects ?? false,
     };
     this.packr = new Packr(packrOptions);
   }

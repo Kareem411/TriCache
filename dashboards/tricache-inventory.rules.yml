@@ -1,0 +1,21 @@
+# Example only: render this inventory from the deployment's desired replicas and
+# namespaces. It is evaluated by Prometheus, independently of app availability.
+# Keep job/instance identical to the labels after scrape relabeling.
+groups:
+  - name: tricache.deployment-inventory
+    rules:
+      - record: tricache_target_expected
+        expr: vector(1)
+        labels: { job: tricache, instance: 'app-1:3000' }
+      - record: tricache_target_expected
+        expr: vector(1)
+        labels: { job: tricache, instance: 'app-2:3000' }
+      - record: tricache_target_expected
+        expr: vector(1)
+        labels: { job: tricache, instance: 'app-3:3000' }
+      - record: tricache_cache_expected
+        expr: tricache_target_expected
+        labels: { namespace: service }
+      - record: tricache_cache_expected
+        expr: tricache_target_expected
+        labels: { namespace: 'service:a' }

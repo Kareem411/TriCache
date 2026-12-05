@@ -22,13 +22,19 @@ export interface IEdgeRemoteStorage {
   /** Optional clear by prefix or all keys. */
   clear?(prefix?: string): Promise<void>;
 
-  /** Optional atomic or monotonic tag version increment for generational tag invalidation. */
+  /** Enumerate complete keys under a literal prefix in bounded pages. Required for remote wildcard tags. */
+  scanKeys?(prefix: string): AsyncIterable<string>;
+
+  /** Counter semantics; Workers KV is eventually consistent, not an atomic authority. */
+  readonly tagConsistency?: 'atomic' | 'eventual';
+
+  /** Optional atomic or monotonic tag increment. The service supplies the complete typed storage key; adapters must use it unchanged. */
   incrementTagVersion?(tag: string): Promise<number>;
 
-  /** Optional tag version retrieval. */
+  /** Optional tag version retrieval by complete typed storage key. */
   getTagVersion?(tag: string): Promise<number>;
 
-  /** Optional batch tag version retrieval. */
+  /** Optional batch tag retrieval; result keys must match the complete supplied storage keys. */
   batchGetTagVersions?(tags: string[]): Promise<Record<string, number>>;
 }
 
@@ -84,7 +90,7 @@ export interface EdgeCacheOptions {
     mode?: 'aes-256-gcm' | 'aes-128-gcm';
   };
 
-  /** Multi-tenant key namespace prefix. */
+  /** Namespace encoded into a v3 storage keyspace with disjoint data/tag domains. Upgrades start cold; coordinate writers. Use a separate namespace from Node, whose value format differs. */
   namespace?: string;
 
   /** OpenTelemetry-compatible tracer for distributed tracing. */
@@ -125,6 +131,8 @@ export interface UpstashRedisOptions {
 
   /** Optional custom fetch implementation (defaults to globalThis.fetch). */
   fetch?: typeof globalThis.fetch;
+  /** Allow an explicit unscoped clear() to execute FLUSHDB. Default: false. */
+  dangerouslyFlushDatabase?: boolean;
 }
 
 /**
@@ -151,7 +159,7 @@ export interface CloudflareDOStorage {
   put<T = unknown>(entries: Record<string, T>): Promise<void>;
   delete(key: string): Promise<boolean>;
   delete(keys: string[]): Promise<number>;
-  list?<T = unknown>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>>;
+  list?<T = unknown>(options?: { prefix?: string; limit?: number; startAfter?: string }): Promise<Map<string, T>>;
 }
 
 /**
@@ -220,6 +228,8 @@ export interface EdgeExportSnapshotOptions {
  */
 export interface EdgeSnapshotPayload {
   version: number;
+  /** Encoded storage namespace identity, not the raw namespace option. */
+  namespace: string;
   writtenAt: number;
   entries: Array<{
     key: string;

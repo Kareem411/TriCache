@@ -120,4 +120,50 @@ describe('NestJS Method Decorators (@Cacheable, @CacheEvict)', () => {
     await service.getOrder('ord-1');
     expect(queries).toBe(3); // re-executed
   });
+
+  it('treats ttl as seconds unless ttlUnit is explicitly milliseconds', async () => {
+    cache = CacheService.create({
+      namespace: `dec-unit-${Date.now()}`,
+      disableRedis: true,
+      disableDisk: true,
+    });
+    const wrapped: Array<{ ttl?: number }> = [];
+    const engine = cache as unknown as {
+      wrap: (key: string, fetch: () => Promise<unknown>, opts?: { ttl?: number }) => Promise<unknown>;
+    };
+    const original = engine.wrap.bind(engine);
+    engine.wrap = (key, fetch, opts) => { wrapped.push({ ttl: opts?.ttl }); return original(key, fetch, opts); };
+
+    class Catalog {
+      cache = cache;
+      async read() { return 'value'; }
+    }
+    applyDecorator(Catalog, 'read', Cacheable({ key: 'unit:read', ttl: 3000 }));
+
+    await new Catalog().read();
+    expect(wrapped[0].ttl).toBe(3000); // 3,000 seconds, not an inferred 3
+  });
+
+  it('honours an explicit milliseconds ttlUnit', async () => {
+    cache = CacheService.create({
+      namespace: `dec-unit-ms-${Date.now()}`,
+      disableRedis: true,
+      disableDisk: true,
+    });
+    const wrapped: Array<{ ttl?: number }> = [];
+    const engine = cache as unknown as {
+      wrap: (key: string, fetch: () => Promise<unknown>, opts?: { ttl?: number }) => Promise<unknown>;
+    };
+    const original = engine.wrap.bind(engine);
+    engine.wrap = (key, fetch, opts) => { wrapped.push({ ttl: opts?.ttl }); return original(key, fetch, opts); };
+
+    class Catalog {
+      cache = cache;
+      async read() { return 'value'; }
+    }
+    applyDecorator(Catalog, 'read', Cacheable({ key: 'unit:read-ms', ttl: 3000, ttlUnit: 'milliseconds' }));
+
+    await new Catalog().read();
+    expect(wrapped[0].ttl).toBe(3);
+  });
 });

@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { CacheService } from '../src/cache-service';
+import { namespaceKey, namespaceStreamKey } from '../src/utils/namespace-key';
 
 describe('Redis Streams Invalidation Backplane (backplaneMode: stream)', () => {
   let svc: CacheService | null = null;
@@ -57,7 +58,7 @@ describe('Redis Streams Invalidation Backplane (backplaneMode: stream)', () => {
 
     const call = xaddCalls[0];
     // Verify single-slot hash tag
-    expect(call.streamKey).toBe('tricache:stream:{org-sales}');
+    expect(call.streamKey).toBe(namespaceStreamKey('org-sales'));
     // Verify MAXLEN ~ 10000
     expect(call.args).toContain('MAXLEN');
     expect(call.args).toContain('~');
@@ -65,7 +66,7 @@ describe('Redis Streams Invalidation Backplane (backplaneMode: stream)', () => {
     expect(call.args).toContain('op');
     expect(call.args).toContain('del');
     expect(call.args).toContain('key');
-    expect(call.args).toContain('org-sales:user:42');
+    expect(call.args).toContain(namespaceKey('org-sales', 'user:42'));
   });
 
   it('processes peer stream invalidations and evicts local L1', async () => {
@@ -83,7 +84,7 @@ describe('Redis Streams Invalidation Backplane (backplaneMode: stream)', () => {
     // Simulate stream message from a peer instance
     const streamMessage = JSON.stringify({
       op: 'del',
-      key: 'org-inventory:item:100',
+      key: namespaceKey('org-inventory', 'item:100'),
       src: 'peer-instance-999',
     });
 
@@ -107,7 +108,7 @@ describe('Redis Streams Invalidation Backplane (backplaneMode: stream)', () => {
     // Simulate stream message originating from this same instance
     const ownMessage = JSON.stringify({
       op: 'del',
-      key: 'org-inventory:item:200',
+      key: namespaceKey('org-inventory', 'item:200'),
       src: instanceId,
     });
 
@@ -121,8 +122,8 @@ describe('Redis Streams Invalidation Backplane (backplaneMode: stream)', () => {
   it('replays missed events after reconnect using _lastStreamId', async () => {
     let xreadCalls = 0;
     const streamEntries: Array<[string, string[]]> = [
-      ['1724240000001-0', ['op', 'del', 'key', 'org-reconnect:cached:1', 'src', 'peer-1']],
-      ['1724240000002-0', ['op', 'del', 'key', 'org-reconnect:cached:2', 'src', 'peer-1']],
+      ['1724240000001-0', ['op', 'del', 'key', namespaceKey('org-reconnect', 'cached:1'), 'src', 'peer-1']],
+      ['1724240000002-0', ['op', 'del', 'key', namespaceKey('org-reconnect', 'cached:2'), 'src', 'peer-1']],
     ];
 
     const mockStreamClient = {
@@ -130,7 +131,7 @@ describe('Redis Streams Invalidation Backplane (backplaneMode: stream)', () => {
         xreadCalls++;
         if (lastId === '1724240000000-0') {
           // Replay the 2 missed entries
-          return [['tricache:stream:{org-reconnect}', streamEntries]];
+          return [[namespaceStreamKey('org-reconnect'), streamEntries]];
         }
         await new Promise(r => setTimeout(r, 100));
         return null;

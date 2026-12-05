@@ -1,4 +1,5 @@
-import { CacheService, type CacheOptions } from '../index.js';
+import { CacheService } from '../cache-service.js';
+import type { CacheOptions } from '../types.js';
 import { TriCacheStore } from './tricache.store.js';
 import {
   TRICACHE_SERVICE,

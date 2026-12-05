@@ -3,6 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { resolveDefaultDiskDir } from '../src/disk-tier';
+import { encodeNamespaceSegment } from '../src/utils/namespace-key';
 
 describe('resolveDefaultDiskDir (/dev/shm tmpfs resolver)', () => {
   const originalPlatform = process.platform;
@@ -16,7 +17,7 @@ describe('resolveDefaultDiskDir (/dev/shm tmpfs resolver)', () => {
     Object.defineProperty(process, 'platform', { value: 'win32' });
     const result = resolveDefaultDiskDir('test-ns');
     expect(result.isShm).toBe(false);
-    expect(result.dir).toBe(path.join(os.tmpdir(), 'tricache-disk-test-ns'));
+    expect(result.dir).toBe(path.join(os.tmpdir(), `tricache-disk-v3-${encodeNamespaceSegment('test-ns')}`));
   });
 
   it('falls back to os.tmpdir() on Linux if /dev/shm is not accessible', () => {
@@ -27,7 +28,7 @@ describe('resolveDefaultDiskDir (/dev/shm tmpfs resolver)', () => {
 
     const result = resolveDefaultDiskDir('test-ns');
     expect(result.isShm).toBe(false);
-    expect(result.dir).toBe(path.join(os.tmpdir(), 'tricache-disk-test-ns'));
+    expect(result.dir).toBe(path.join(os.tmpdir(), `tricache-disk-v3-${encodeNamespaceSegment('test-ns')}`));
   });
 
   it('falls back to os.tmpdir() if total capacity is less than 256MB (e.g. 64MB default Docker)', () => {
@@ -43,7 +44,7 @@ describe('resolveDefaultDiskDir (/dev/shm tmpfs resolver)', () => {
 
     const result = resolveDefaultDiskDir('test-ns');
     expect(result.isShm).toBe(false);
-    expect(result.dir).toBe(path.join(os.tmpdir(), 'tricache-disk-test-ns'));
+    expect(result.dir).toBe(path.join(os.tmpdir(), `tricache-disk-v3-${encodeNamespaceSegment('test-ns')}`));
   });
 
   it('falls back to os.tmpdir() if total capacity is >=256MB but free space is under 128MB', () => {
@@ -59,7 +60,7 @@ describe('resolveDefaultDiskDir (/dev/shm tmpfs resolver)', () => {
 
     const result = resolveDefaultDiskDir('test-ns');
     expect(result.isShm).toBe(false);
-    expect(result.dir).toBe(path.join(os.tmpdir(), 'tricache-disk-test-ns'));
+    expect(result.dir).toBe(path.join(os.tmpdir(), `tricache-disk-v3-${encodeNamespaceSegment('test-ns')}`));
   });
 
   it('successfully selects /dev/shm when total capacity is >=256MB and free space is >=128MB', () => {
@@ -75,7 +76,7 @@ describe('resolveDefaultDiskDir (/dev/shm tmpfs resolver)', () => {
 
     const result = resolveDefaultDiskDir('prod-ns');
     expect(result.isShm).toBe(true);
-    expect(result.dir).toBe(path.join('/dev/shm', 'tricache-disk-prod-ns'));
+    expect(result.dir).toBe(path.join('/dev/shm', `tricache-disk-v3-${encodeNamespaceSegment('prod-ns')}`));
   });
 
   it('handles empty or missing namespace correctly', () => {
@@ -90,6 +91,13 @@ describe('resolveDefaultDiskDir (/dev/shm tmpfs resolver)', () => {
 
     const result = resolveDefaultDiskDir();
     expect(result.isShm).toBe(true);
-    expect(result.dir).toBe(path.join('/dev/shm', 'tricache-disk'));
+    expect(result.dir).toBe(path.join('/dev/shm', `tricache-disk-v3-${encodeNamespaceSegment('')}`));
+  });
+
+  it('encodes path separators and traversal text into a single directory component', () => {
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const result = resolveDefaultDiskDir('../../outside/tenant');
+    expect(path.dirname(result.dir)).toBe(os.tmpdir());
+    expect(path.basename(result.dir)).toBe(`tricache-disk-v3-${encodeNamespaceSegment('../../outside/tenant')}`);
   });
 });

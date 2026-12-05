@@ -103,7 +103,7 @@ export class UserService {
 }
 ```
 
-`ttl` is seconds by default (`ttlUnit?: 'seconds' | 'milliseconds'`). Decorators look up the engine on `this.cacheService`, `this.cache`, or `this.cacheStore.cache`.
+`ttl` is seconds by default. The unit is never inferred: pass `ttlUnit: 'milliseconds'` when the value is in milliseconds. Decorators look up the engine on `this.cacheService`, `this.cache`, or `this.cacheStore.cache`.
 
 ### `@CacheEvict`
 Evicts specific keys or tags upon mutation:
@@ -158,6 +158,8 @@ export class OrderService {
 ## Legacy `CACHE_MANAGER` facade and modern `CacheModule`
 
 `TriCacheModule` exports the standard `'CACHE_MANAGER'` token bound to `TriCacheStore`. Its direct facade methods (`get` / `set` / `del` / `reset`, plus batches, `keys`, and `ttl`) use **milliseconds** for TTL inputs; `ttl()` returns remaining milliseconds.
+
+TTL translation is identical for `set()`, `mset()`, and `wrap()`: an omitted TTL uses the engine default (300 s), `0` means indefinite, and positive values convert to seconds (sub-second values round up). Negative or non-finite TTLs throw instead of creating an entry that can never be read. Core scalar `cache.get(key, fetchFn, ttlSeconds)` now also treats explicit `0` as indefinite; use a positive TTL when you need expiry.
 
 Nest 12's `@nestjs/cache-manager` 12 uses cache-manager 7 with Keyv 5. To use Nest's `CacheModule`, wrap a `TriCacheKeyvAdapter` in Keyv and pass that instance to `CacheModule.register()` or `.registerAsync()`:
 

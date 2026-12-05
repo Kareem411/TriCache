@@ -25,10 +25,10 @@ TriCache automatically detects Linux container runtimes and targets `/dev/shm` w
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │   Linux /dev/shm (POSIX Shared Memory / tmpfs)                                         │
 │   • Path: /dev/shm/tricache-disk                                                       │
-│   • Speed: 0.02ms latency (Pure RAM bus, bypasses storage controllers entirely)        │
+│   • Latency: workload/runtime dependent; benchmark on the target host                  │
 │   • GC Impact: encoding, buffers, and decoded values still use Node memory             │
 │   • Security: writable mount required with readOnlyRootFilesystem: true                │
-│   • Cloud IOPS: 0 IOPS burned (Zero AWS EBS volume cost)                              │
+│   • Storage I/O: avoids cloud block-volume I/O while data resides on tmpfs             │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 :::
@@ -39,5 +39,5 @@ TriCache automatically detects Linux container runtimes and targets `/dev/shm` w
 
 * **Memory Accounting**: Persisted tmpfs files are outside V8's managed heap but still count against cgroup memory. Encoding, I/O buffers, and decoded objects still allocate; there is no zero-GC or OOM guarantee.
 * **Local Storage Latency**: Benchmark actual read/write latency on the target runtime and filesystem rather than assuming a fixed 20µs bound.
-* **Zero Cloud IOPS**: Does not touch cloud storage volumes, eliminating EBS burst credit exhaustion.
+* **Block-volume I/O**: tmpfs avoids cloud block-volume I/O for these files, but consumes cgroup memory and is not durable across pod/process loss.
 * **Read-Only Root Compatibility**: Requires a separate writable mount. This setting alone does not establish CIS/SOC2 compliance.

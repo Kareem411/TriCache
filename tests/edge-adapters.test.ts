@@ -3,9 +3,25 @@ import { UpstashRedisAdapter } from '../src/edge/adapters/upstash';
 import { CloudflareKVAdapter } from '../src/edge/adapters/cloudflare-kv';
 import { CloudflareDOStorageAdapter } from '../src/edge/adapters/cloudflare-do';
 import type { CloudflareKVNamespace, CloudflareDOStorage } from '../src/edge/types';
+import { namespaceDomainKey } from '../src/utils/namespace-key';
 
 describe('Universal Edge Portability: Edge Remote Storage Adapters', () => {
   describe('UpstashRedisAdapter (HTTPS REST)', () => {
+    it('uses complete typed tag addresses unchanged for increment, read, and batch read', async () => {
+      const commands: unknown[] = [];
+      const mockFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const command = JSON.parse(init?.body as string);
+        commands.push(command);
+        return { ok: true, json: async () => ({ result: command[0] === 'MGET' ? ['2'] : 2 }) } as Response;
+      }) as unknown as typeof globalThis.fetch;
+      const adapter = new UpstashRedisAdapter({ url: 'https://mock.upstash.io', token: 'mock', fetch: mockFetch });
+      const key = namespaceDomainKey('edge', 'tag-version', 'catalog');
+      expect(await adapter.incrementTagVersion(key)).toBe(2);
+      expect(await adapter.getTagVersion(key)).toBe(2);
+      expect(await adapter.batchGetTagVersions([key])).toEqual({ [key]: 2 });
+      expect(commands).toEqual([['INCR', key], ['GET', key], ['MGET', key]]);
+    });
+
     it('executes GET, SET with TTL, and DEL commands via REST JSON', async () => {
       const calls: Array<{ url: string; body: unknown }> = [];
       const mockFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
@@ -129,13 +145,13 @@ describe('Universal Edge Portability: Edge Remote Storage Adapters', () => {
       expect(res).toEqual(['hit1', null, 'hit3']);
     });
 
-    it('clears keys matching a prefix via KEYS and DEL', async () => {
+    it('clears keys matching a literal prefix via bounded SCAN and DEL', async () => {
       const executed: unknown[][] = [];
       const mockFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(init?.body as string);
         executed.push(body);
-        if (body[0] === 'KEYS') {
-          return { ok: true, json: async () => ({ result: ['tenant:1', 'tenant:2'] }) } as Response;
+        if (body[0] === 'SCAN') {
+          return { ok: true, json: async () => ({ result: ['0', ['tenant:1', 'tenant:2']] }) } as Response;
         }
         return { ok: true, json: async () => ({ result: 2 }) } as Response;
       }) as unknown as typeof globalThis.fetch;
@@ -147,7 +163,7 @@ describe('Universal Edge Portability: Edge Remote Storage Adapters', () => {
       });
 
       await upstash.clear('tenant:');
-      expect(executed[0]).toEqual(['KEYS', 'tenant:*']);
+      expect(executed[0]).toEqual(['SCAN', '0', 'MATCH', 'tenant:*', 'COUNT', 256]);
       expect(executed[1]).toEqual(['DEL', 'tenant:1', 'tenant:2']);
     });
   });

@@ -110,6 +110,13 @@ function createMockNodeRedisClient() {
         const keys = args.slice(3, 3 + numKeys);
         const scriptArgs = args.slice(3 + numKeys);
 
+        if (script.includes("redis.call('INCR',")) {
+          const value = await client.incr(keys[0]);
+          const ttlMs = Number(scriptArgs[0]);
+          if (ttlMs > 0 && !ttls.has(keys[0])) ttls.set(keys[0], ttlMs / 1000);
+          return value;
+        }
+
         // Lua lock release script emulation
         if (script.includes('redis.call("get", KEYS[1]) == ARGV[1]')) {
           const storedToken = store.get(keys[0]);
@@ -121,9 +128,13 @@ function createMockNodeRedisClient() {
         }
 
         // Lua compare and delete emulation
-        if (script.includes("redis.call('HGET', KEYS[1], 't')")) {
-          store.delete(keys[0]);
-          return 1;
+        if (script.includes("redis.call('HGET', KEYS[1], 'r')")) {
+          const raw = store.get(keys[0]);
+          if (raw && JSON.parse(raw).r === scriptArgs[0]) {
+            store.delete(keys[0]);
+            return 1;
+          }
+          return 0;
         }
 
         return 'OK';
@@ -383,7 +394,7 @@ describe('CacheService Integration with NodeRedisAdapter', () => {
     expect(executed).toBe(true);
 
     // Verify lock token was cleaned up from L2
-    const lockKey = (cache as any).nk('lock:sync:job');
+    const lockKey = (cache as any).lockKey('sync:job');
     expect(mock.store.get(lockKey)).toBeUndefined();
   });
 

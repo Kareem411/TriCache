@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-11-29",
+  "status": "local uncommitted candidate; no release action",
+  "branch": "1.0.3",
+  "head": "1d2e869f0ad0adb0913fad9ee344c9ff4f2a174b",
+  "protectedRefs": {
+    "main": "efdeac85e5a06997dd48c551f57adb14b285ec2a",
+    "release/1.0.3": "82ee0d82cfe1fae1f144cd4a48b646b8c0fcb4cc"
+  },
+  "rawEvidenceRoot": "C:\\Users\\zadka\\AppData\\Local\\Temp\\opencode\\tricache-improvements-20261129",
+  "validation": {
+    "scope": "Unit tests, source/test typechecks, lint, package build and consumers were rerun on Windows/Linux on 2026-11-30 after the async disk-read size guard. Live Redis, production-start and spill-crash checks were rerun on Linux; docs built on Windows. Fingerprints and frozen-run records below still describe earlier candidates; see 2026-11-29-async-disk-read.md for final-source measurements.",
+    "unit": { "tests": 1424, "files": 126, "platforms": ["Windows", "Linux"], "passed": true },
+    "liveRedis": { "tests": 72, "files": 11, "version": "7.4.12", "platform": "Linux", "required": true, "passed": true, "scope": "final async disk-read source including pre-read size guard" },
+    "sourceAndTestTypechecks": "passed",
+    "sourceTestScriptLint": "passed",
+    "benchmarkLint": "passed, including the storage guard correction",
+    "packageBuild": "passed",
+    "packageConsumers": { "entryPoints": 9, "formats": ["ESM", "CommonJS"], "compiledWorker": "passed" },
+    "productionStartSmoke": "passed in local mode",
+    "spillCrashProbe": "passed with a safe cold miss; not durability evidence",
+    "linuxShutdownStorageRecoveryProbes": "passed",
+    "documentationBuildExitCode": 0,
+    "documentationBuildPlatform": "Windows; final Linux attempt failed because the slim validation image lacks git",
+    "readmeBadgeAndChangelogMirrors": "passed",
+    "gitDiffCheck": "passed",
+    "validatedSourceTestScriptHashesVerified": 220,
+    "outageStudy": "failed acceptance; do not conflate with the passing correctness suites",
+    "hostedCI": "not run"
+  },
+  "fingerprints": {
+    "frozenStartingCandidate": "6e7bd147a44c28f464308abeebd925d1a14dbcd3161f602c874cf27169d4fae4",
+    "finalCandidate": "1d16042d42f24c49cfe4db54a8ce0b5987851aa69d8a7dff9264da65ce6d930e",
+    "correctedStorageHarness": "a0c2e9ca3bbfdadc7b6403d07d3ccac16abd0d766b02623f0e39bdda24447b32"
+  },
+  "compiledArtifacts": {
+    "files": 63,
+    "finalAndCorrectedHarnessByteIdentical": true,
+    "onlyCorrectedHarnessFile": "bench/compare/app.ts",
+    "correctionRecord": "storage-harness-correction.json"
+  },
+  "outageProtocolSha256": "a92a9ac1cb8024002b582680bcbf192c893a10d36050350c9a2256eddf74d429",
+  "runs": [
+    {
+      "name": "frozen starting candidate, 2 KiB tmpfs",
+      "runId": "b5e756e8-868a-4504-b324-8655ad0a0ff5",
+      "fingerprint": "frozenStartingCandidate",
+      "records": 36,
+      "eligible": 30,
+      "requestTimings": 72000,
+      "rawReport": "baseline/bench/results/b5e756e8-868a-4504-b324-8655ad0a0ff5/report.json",
+      "sha256": "66fc6592f723545659934d6514d54c4e4767c30d5e13b5edadd54946a75ece01"
+    },
+    {
+      "name": "final 2 KiB tmpfs",
+      "runId": "3c6cbcf9-5326-4a0c-8cdb-d425791a6197",
+      "fingerprint": "finalCandidate",
+      "records": 42,
+      "eligible": 36,
+      "requestTimings": 84000,
+      "requestErrors": 0,
+      "responseCheckFlags": 47,
+      "triCacheResponseCheckFlags": 0,
+      "rawReport": "final-candidate/bench/results/3c6cbcf9-5326-4a0c-8cdb-d425791a6197/report.json",
+      "sha256": "c0635a358a1238768c1a3cb17ebbae12898f485afa4db9259f697b46b6d69b06"
+    },
+    {
+      "name": "final 32 KiB tmpfs; separate capacity/workload condition",
+      "runId": "08b27db7-fdff-4049-9312-b8149b9fca51",
+      "fingerprint": "finalCandidate",
+      "records": 42,
+      "eligible": 36,
+      "requestTimings": 84000,
+      "requestErrors": 0,
+      "responseCheckFlags": 91,
+      "triCacheResponseCheckFlags": 0,
+      "rawReport": "final-candidate/bench/results/08b27db7-fdff-4049-9312-b8149b9fca51/report.json",
+      "sha256": "854ec226a67f400fdbf66b37131920f136f0feaa4ca00e342ec21a3a9bb08db6"
+    },
+    {
+      "name": "failed initial overlay harness attempt",
+      "runId": "2c501616-b546-418b-95f3-c49809d4ba08",
+      "fingerprint": "finalCandidate",
+      "records": 18,
+      "incompleteSpillStartups": 6,
+      "exitCode": 1,
+      "reason": "startup guard incorrectly required tmpfs for the overlay configuration",
+      "rawReport": "final-candidate/bench/results/2c501616-b546-418b-95f3-c49809d4ba08/report.json",
+      "sha256": "e75f318c79fd6fb2868f593a2bc85de34ddc07a7ddcae3d25fbefeb1a8fcc367"
+    },
+    {
+      "name": "corrected 2 KiB overlay",
+      "runId": "f6b0a23c-c46c-488a-a6f8-c8ad2a3ba67b",
+      "fingerprint": "correctedStorageHarness",
+      "records": 18,
+      "eligible": 18,
+      "requestTimings": 36000,
+      "requestErrors": 0,
+      "responseCheckFlags": 0,
+      "filesystemType": 2035054128,
+      "physicalDeviceVerified": false,
+      "rawReport": "final-storage-harness/bench/results/f6b0a23c-c46c-488a-a6f8-c8ad2a3ba67b/report.json",
+      "sha256": "12d314a05edb19aa737ab7ec1e08f1839a2128e138987d3d1f3e07603d7c2572"
+    },
+    {
+      "name": "three-replica outage; unchanged acceptance screen",
+      "runId": "4b3679d8-3301-4e77-8b41-aee3368bc891",
+      "fingerprint": "finalCandidate",
+      "records": 18,
+      "validCaptures": 17,
+      "invalidFaultTimingCaptures": 1,
+      "requestTimings": 129600,
+      "requestErrors": 1,
+      "requestErrorLocation": "pressure / expanded two-tier / repetition 1 / recovery",
+      "responseCheckFlags": 0,
+      "independentRedisRecoveryReadsPassed": 54,
+      "exitCode": 1,
+      "spillScreen": { "pressure": "no-go", "shift": "no-go; includes an invalid first pair" },
+      "cleanupFailures": [],
+      "rawReport": "final-candidate/bench/results/outage/4b3679d8-3301-4e77-8b41-aee3368bc891/report.json",
+      "sha256": "2657fc97262dcaf99e82f4014ddcda5272f8ff34711e7e5bd9188c1a254b750b"
+    }
+  ],
+  "diagnostics": {
+    "lruSmoke": {
+      "runId": "bf6ad453-c9c5-4a23-b549-5e3bb0252030",
+      "trials": 2,
+      "exitCode": 0,
+      "performanceEligible": false,
+      "rawReport": "final-candidate/bench/results/bf6ad453-c9c5-4a23-b549-5e3bb0252030/report.json",
+      "sha256": "263319ed9acaff67180179a16b3719f19400e42bc19c2e1ecc43708162f32172"
+    },
+    "failedOverlaySmoke": {
+      "runId": "d13290f5-9828-420e-8d8f-a79bc16170c5",
+      "trials": 3,
+      "exitCode": 1,
+      "reason": "spill original-expiry preflight failed; deadline gate retained unchanged",
+      "performanceEligible": false,
+      "rawReport": "final-storage-harness/bench/results/d13290f5-9828-420e-8d8f-a79bc16170c5/report.json",
+      "sha256": "bcddfa09b357b1d31d3a531c6de31e5f3b28df4a5fefd4cadd5c529933b47f9c"
+    },
+    "startingCandidateCpuProfiles": {
+      "runId": "ef211bcb-a5df-4dd1-bab3-952439280bb2",
+      "attempts": 4,
+      "validated": 3,
+      "incomplete": 1,
+      "performanceEligible": false,
+      "rawReport": "baseline/bench/results/ef211bcb-a5df-4dd1-bab3-952439280bb2/report.json",
+      "sha256": "1c617afc1353c795da3f849f5da6820b1ed35eef6e81e7a316ec7283a62b2cf7"
+    },
+    "interruptedStartingAttempt": "4ce1c8c9-c3e4-499e-8c97-dd965ca0307f: no trial measurements; owned leftovers cleaned and recorded separately",
+    "originalFinalBatchJournal": "controller exited without a final journal record; cause undetermined; original file retained unchanged; resumed overlay/outage have separate process results"
+  },
+  "evidenceFiles": {
+    "final-measurements.json": "469f1ec0f7fba4767af2b12ba180b7215b5a259b2f3e9f1b89d4b1ebd7f4dde4",
+    "final-state-verification.json": "ab06fb50640f3360323d378458c342b398ec14fa0730ff245d5c4358e18da6c3",
+    "storage-harness-correction.json": "3d9a7a40b27b2904f2673f706ae903745a31d48bc04650d6c69fa85ba0eefb6d",
+    "final-analysis.json": "2e86f4e2a10636e75d485a791609c90f8d9c4b8f70da1f6a8b6f6e229bcd43f1",
+    "documentation-final.json": "cd01be311a6694fbb1d30f5bcf326657e03e9e37f9f731c904768ad0ad026e76",
+    "docs-build-current.log": "2577c29a8b56e18141394b0868f83822c13bff5156134ec3c6ce8022e9f8d918",
+    "conformance-final/final-linux-validation.json": "47f2f69365541dd8c7d4d32a3c8f53175e6536431ba13af2886ec1de6613414a",
+    "final-system-probes.json": "0538d5b96c9daa68cd6c30e6d0ce56c5d6a6e7419441c3a49938d8ecd1711cfa",
+    "provider-fixture-current.json": "cbb55942e63e712df474ae79918e6a1b752c40c53287aece981ac1864e111473"
+  },
+  "selectedSourceSha256": {
+    "src/worker-pool.ts": "b00e45358342cf9b9e21ad03b874a572aab28f3be82cf5b524f94468d85c3a61",
+    "src/cache-service.ts": "bcfafa66a2de76351d8bf3cbc36f635b3093ceb17f4a256007a839ad16086ef4",
+    "src/next/cache-handler.ts": "06a48cd0d62a83c8198c5d919c91f1ab5ba7b5b10c37605e643c381defa91bfe",
+    "src/compression.ts": "c3dde4eca2d8ae254dbc29e996592da9d0a94ec56b84ddb6106acbebf74c8a1e",
+    "src/utils/lz4-size.ts": "8d080d92ce1146c60c1a900e867df7c564f5761a68731a130de296c1bfabb981",
+    "src/utils/work-limits.ts": "04507d4ce685a43929670d26b872a9c057d8e089779807132e5c7b593b7fcbdf",
+    "scripts/lib/edge-conformance.ts": "6e3a63f3dbf00675c0dfc928768609edbe47e58ebd82a2c8cbcc0c095c3530be",
+    "scripts/production-start.mjs": "33f4f2391151c52194e7819cbb87b393d5078d72c38a465147f9ce174654903a",
+    "tests/resource-byte-budgets.test.ts": "4f58b1ec7a2622ee403ef501df4fdcf720d4fb3ae55faf4d74fbdcb3797e8244",
+    "tests/compressed-output-bounds.test.ts": "263fc64fd5878cf5214b0356640eb0e5a7d915908862d141a6f71052ffe9ce87",
+    "tests/edge-storage-conformance.test.ts": "b5032db3b11c7cea5ee97eda73bc8f20bba5b954104245cfaf5bfcfc656f63da",
+    "bench/compare/app.ts": "60568c3594c54ac4018e358bec1620c4894990f354f0b50675baca8a3ef563f9",
+    "bench/IMPROVEMENT_PROTOCOL.md": "46a79ba8608f7a971736cfbf6aebedd984bf16b8de048e225e08bc34bf16af8a"
+  },
+  "externalEvidence": {
+    "liveUpstash": "not run; dedicated credentials absent; command exited 2",
+    "nativeCloudflare": "not run; local browser-target fixture bundling only",
+    "independentPilots": "preparation only; no participating teams or independent outcomes supplied",
+    "physicalSsdNvme": "unverified; tmpfs/overlay labels do not establish the backing device"
+  },
+  "conclusion": "No new performance superiority claim or broad spill recommendation; no elective performance optimization adopted. Passing local correctness checks do not convert failed or unavailable measurements into passes."
+}

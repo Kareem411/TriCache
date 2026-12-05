@@ -50,6 +50,8 @@ export {
   type RemoteSnapshotOptions,
   type HttpSnapshotAdapterOptions,
   type SigV4SnapshotAdapterOptions,
+  type SnapshotTransferOptions,
+  type SnapshotRequestOptions,
 } from './remote-snapshot';
 export {
   createHttpMeshRelay,
@@ -155,3 +157,7 @@ export {
   type IIpcCacheProvider,
 } from './ipc-telemetry';
 
+export { CacheCapacityError } from './utils/work-limits.js';
+export { CacheInvalidationUnavailableError } from './errors.js';
+export { OriginCapacityLimiter } from './origin-capacity.js';
+export type { OriginCapacityOptions, OriginRunOptions, OriginCapacityMetrics } from './origin-capacity.js';
