@@ -120,6 +120,8 @@ describe('Individual timings, Redis accounting, and report eligibility', () => {
     expect(distribution(values)).toMatchObject({ count: 100, p50: 50, p95: 95, p99: 99, max: 100 });
     expect(values[0]).toBe(1);
     expect(() => distribution([NaN])).toThrow();
+    expect(() => distribution([-0.1])).toThrow('Invalid timing sample');
+    expect(() => distribution([Infinity])).toThrow('Invalid timing sample');
   });
 
   it('counts transaction and metadata commands while separating measurement INFO', () => {

@@ -88,8 +88,12 @@ export async function driveTrace(target: string | FleetTarget, token: string, tr
   try {
     for (const [index, operation] of trace.operations.entries()) {
       if (config.rate) {
-        const wait = operation.arrivalMs - (performance.now() - start);
-        if (wait > 0) await sleep(Math.ceil(wait));
+        // Timers can wake before a high-resolution deadline; never dispatch early.
+        let wait = operation.arrivalMs - (performance.now() - start);
+        while (wait > 0) {
+          await sleep(Math.ceil(wait));
+          wait = operation.arrivalMs - (performance.now() - start);
+        }
       }
       if (pending.size >= config.concurrency) await Promise.race(pending);
       const promise = run(operation, routes?.[index] ?? 0);

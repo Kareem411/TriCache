@@ -36,6 +36,7 @@ Read the [2.0.0 upgrade guide](./upgrade-to-2.0.0.md) before deploying. Upgradin
 The full checklist, including encryption and Edge specifics, is in the [upgrade guide](./upgrade-to-2.0.0.md) and the [namespace keyspace notes](./clustering-high-availability.md#namespace-keyspace-upgrades).
 
 ### Fixed
+- Recheck scheduled benchmark arrivals against the monotonic clock after every timer wake. Early wakes can no longer dispatch a fast request before its nominal arrival and produce a negative latency. Keep invalid timing rejection, late-dispatch backlog, workload limits and historical evidence unchanged; add deterministic early-wake and backlog regressions.
 - Settle Redis circuit-breaker probes after heartbeat and invalidation publication succeeds or fails. A cancelled heartbeat releases only its own probe, allowing strict invalidation consumers to recover after Redis restarts without depending on a foreground cache read.
 - Add a two-process Streams outage and cache-bypass rehearsal (`test:rollout-docker`) and dashboard panels for application p99, origin traffic and container memory. The panels require service instrumentation; the rehearsal documents stale peer reads and bypass refill costs.
 - Monitor the Redis breaker directly with `tricache_l2_circuit_state` (0 closed, 1 half-open, 2 open). The shipped alert no longer treats ordinary writes without invalidations as Redis failure; sustained cross-region relay errors have a separate alert. Roll out the exporter before the new rules.
