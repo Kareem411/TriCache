@@ -2,10 +2,14 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/**']
     tags: ['v*']
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -39,6 +43,9 @@ jobs:
 
       - name: Strict TypeScript verification (src + tests)
         run: pnpm typecheck:all
+
+      - name: Rehearsal crash, timeout, reply, and cleanup regressions
+        run: pnpm check:rehearsal-runner
 
       - name: Build documentation (including pull requests)
         run: pnpm docs:build
@@ -98,6 +105,15 @@ jobs:
       - name: Outside-workspace ESM/CJS consumers and compiled worker
         run: pnpm check:package
 
+      - name: M3 HTTP origin, deadlines, and evidence assessment regressions
+        run: pnpm check:m3-rehearsal
+
+      - name: Production configuration and SQLite spill crash checks
+        if: matrix.node == '24'
+        run: |
+          pnpm check:production-start
+          pnpm check:spill-crash
+
       - name: Package tarball dry-run verification
         run: pnpm pack --dry-run --json
 
@@ -148,6 +164,9 @@ jobs:
       - name: Outside-workspace ESM/CJS consumers and compiled worker
         run: pnpm check:package
 
+      - name: M3 HTTP origin, deadlines, and evidence assessment regressions
+        run: pnpm check:m3-rehearsal
+
       - name: Package tarball dry-run verification
         run: pnpm pack --dry-run --json
 
@@ -186,6 +205,17 @@ jobs:
         if: always() && steps.install.outcome == 'success' && steps.build-package.outcome == 'success'
         run: pnpm test:recovery-docker
 
+      - name: Multi-process cache bypass and cold rollout
+        if: always() && steps.install.outcome == 'success' && steps.build-package.outcome == 'success'
+        run: pnpm test:rollout-docker
+
+      - name: Three-container service reference and real telemetry
+        if: always() && steps.install.outcome == 'success' && steps.build-package.outcome == 'success'
+        run: node scripts/check-production-service.mjs
+
+      - name: Check circuit, freshness, capacity and missing-data alerts with promtool
+        run: node scripts/check-service-observability.mjs
+
       - name: Preserve container failure evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -195,6 +225,9 @@ jobs:
             bench/results/shutdown/
             bench/results/storage-permissions/
             bench/results/redis-recovery/
+            bench/results/rollout/
+            bench/results/observability/
+            bench/results/production-service/
           if-no-files-found: warn
 
   benchmark-smoke:
@@ -231,8 +264,8 @@ jobs:
 
   publish:
     name: Publish to npm & GitHub Release
-    needs: [test-linux, test-matrix, container-resilience]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test-linux, test-matrix, container-resilience, benchmark-smoke]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
