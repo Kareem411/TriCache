@@ -33,7 +33,7 @@ const cache = CacheService.create({
 
 The following migration notes describe the local unreleased remediation candidate. The dated November 19 changelog section remains a historical record; these notes make no publication claim.
 
-The v3 **keyspace format** replaces the ambiguous raw/colon-prefixed format in earlier builds labeled `1.0.3`, as well as the unreleased untyped v2 format. It applies to Node and Edge, including the empty/default namespace. Logical API keys stay the same. Stored data keys use `tricache:v3:<namespace-hex>:data:<logical-key>`, where the trimmed namespace is encoded as four lowercase hex digits per UTF-16 code unit. For example, namespace `a` with key `b:item` is distinct from namespace `a:b` with key `item`. Namespace delimiters, glob characters, path separators, and lone surrogates cannot escape their segment.
+The v3 **keyspace format** replaces the ambiguous raw/colon-prefixed format used through `1.0.x`, as well as the untyped development formats. It applies to Node and Edge, including the empty/default namespace. Logical API keys stay the same. Stored data keys use `tricache:v3:<namespace-hex>:data:<logical-key>`, where the trimmed namespace is encoded as four lowercase hex digits per UTF-16 code unit. For example, namespace `a` with key `b:item` is distinct from namespace `a:b` with key `item`. Namespace delimiters, glob characters, path separators, and lone surrogates cannot escape their segment. See the [2.0.0 upgrade guide](./upgrade-to-2.0.0.md) for the rollout checklist.
 
 These tuples all produced the legacy key `a:b:item`, but now have distinct identities:
 

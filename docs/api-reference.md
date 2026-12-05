@@ -19,7 +19,7 @@ static preset(
 ### `CacheService.create(options?)`
 Returns the process-level singleton for the given namespace. Options are applied only on the first call per namespace. Subsequent explicitly supplied options are compared with a captured configuration baseline: plain configuration compares structurally, while callbacks, adapters, and other opaque resources compare by identity. Omitted options express no preference. A conflict logs a warning and returns the existing instance, or throws if that instance was created with `strictSingleton: true`.
 
-Namespace identifiers are trimmed before deriving the singleton identity and the v3 storage prefix. Data, tag metadata, and locks use disjoint domains within each namespace, including the default (`''`). Public methods continue to accept logical keys; see [namespace keyspace upgrades](./clustering-high-availability.md#namespace-keyspace-upgrades) before upgrading from 1.0.3 or the unreleased v2 format. Configure separate Node and Edge namespaces because their value formats differ.
+Namespace identifiers are trimmed before deriving the singleton identity and the v3 storage prefix. Data, tag metadata, and locks use disjoint domains within each namespace, including the default (`''`). Public methods continue to accept logical keys; see the [2.0.0 upgrade guide](./upgrade-to-2.0.0.md) and [namespace keyspace upgrades](./clustering-high-availability.md#namespace-keyspace-upgrades) before upgrading from `1.0.x`. Configure separate Node and Edge namespaces because their value formats differ.
 
 ```typescript
 static create(options?: CacheOptions): CacheService
@@ -73,12 +73,37 @@ With `cloneStrategy: 'structuredClone'`, Node clones producer values on `set`, o
 | --- | --- | --- |
 | `maxConcurrentFetches` | 1024 | Reject a new origin call with `CacheCapacityError`; identical-key callers still coalesce. A batch reserves one slot per unique owned missing key. |
 | `maxBackgroundRefreshes` | 64 | Skip excess refresh work and serve the permitted resident value. Refreshes also consume origin capacity. |
+| `originCapacityLimiter` | unset | Optional `OriginCapacityLimiter` shared by cache instances and direct-origin fallback for one origin. Cache fills acquire it automatically; fallback code calls `limiter.run()` directly. |
 | `maxDependencyEdges` | 100000 | Reject a write/fill needing excess dependency edges; stored and pending registrations share unique key/pattern edges. An untrackable cold promotion is discarded. |
 | `workerMaxPendingTasks` | 256 | Reject excess worker tasks; the shared bound includes tasks on workers draining during rotation. |
 
-Limits must be positive safe integers. There is no implicit waiting queue or retry. A running origin retains its slot until its underlying promise settles, including after cache destruction; these limits do not cancel application work. Dependency edges release on deletion/expiry or metadata reset. `CacheCapacityError` is exported from `tricache`.
+Limits must be positive safe integers. There is no implicit waiting queue or retry. A running origin retains its local and shared physical-work slots until its underlying promise settles, even if the cache is destroyed or the caller stops waiting. A shared limiter passes an `AbortSignal` to its origin callback; cache `get()`, `wrap()`, and `mget()` loaders receive that optional signal only when `originCapacityLimiter` is configured. Without the shared limiter, loaders keep their existing zero-argument invocation. Cooperative origins may stop early; ignored cancellation does not free physical capacity. Dependency edges release on deletion/expiry or metadata reset. `CacheCapacityError` is exported from `tricache`.
+
+```typescript
+import { CacheService, OriginCapacityLimiter } from 'tricache';
+
+const originBudget = new OriginCapacityLimiter({ maxConcurrent: 24 });
+const cache = new CacheService({ originCapacityLimiter: originBudget });
+
+const user = await cache.get('user:42', signal =>
+  database.loadUser('42', { signal }),
+);
+// An authoritative bypass must use the same physical-work budget.
+const fallback = await originBudget.run(signal =>
+  database.loadUser('42', { signal }),
+  { timeoutMs: 1500 },
+);
+```
+
+`cache.metrics().work` reports per-cache origin/background admission. When configured, `cache.metrics().originCapacity` is a sanitized snapshot of the shared budget; export `originBudget.toPrometheusText()` once per shared limiter to avoid duplicate process-wide series. The limiter is caller-owned: destroying a cache neither closes it nor releases work still executing at the origin.
 
 `staleIfError` adds at most one configured grace period beyond an entry's original hard deadline; repeated failed background refreshes cannot extend it indefinitely. Capacity rejection does not extend stale lifetime. Adaptive TTL never exceeds the TTL requested by the caller. Hit, miss, eviction, and metrics observer exceptions/rejections are isolated from cache operations.
+
+### Invalidation read protection
+
+`rejectCachedReadsOnInvalidationLoss: true` rejects cache reads with the exported `CacheInvalidationUnavailableError` until the invalidation consumer has fresh transport proof. `backplaneMaxStalenessMs` must be finite and positive. The shared gate covers all tiers, batches (all or error), followers, SWR, synchronous reads, and racing fills. Strict startup skips local/remote snapshot hydration and starts with untrusted spill discarded. Unsupported custom subscribers/configurations throw `TypeError` at construction. The option defaults to `false`.
+
+The error exposes a fixed `reason` and a wall-clock `detectedAt` timestamp (nullable for an operation whose epoch crossed an already recovered loss). Health and metrics expose the gate state and monotonic elapsed duration. See the [complete behavior table](./invalidation-read-protection.md) for startup, deadlines, reconnect/replay, disk, shutdown, and driver requirements. A data-channel `ping()` cannot open this gate.
 
 `CacheCodec` now defaults to `mapsAsObjects: false`: Maps stay Maps, while its record-encoded plain objects stay objects. Standalone consumers of externally packed generic MessagePack maps can opt into `mapsAsObjects: true`; generic maps do not encode whether they originated as a JavaScript object.
 

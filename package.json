@@ -1,7 +1,7 @@
 {
   "name": "tricache",
-  "version": "1.0.3",
-  "description": "Three-tier Node.js cache: L1 smart RAM (adaptive LFU/LRU + Count-Min Sketch) → L1.5 NVMe disk spill → L2 Redis/Valkey. Includes AES-256-GCM at-rest encryption, WASM Bloom filter, Stale-While-Revalidate, and thundering-herd prevention.",
+  "version": "2.0.0",
+  "description": "Node.js caching with bounded memory, Redis/Valkey sharing, tag invalidation, stale-while-revalidate, per-process request coalescing, framework adapters, and optional local disk spill.",
   "keywords": [
     "cache",
     "redis",

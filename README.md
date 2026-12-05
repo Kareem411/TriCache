@@ -4,7 +4,7 @@
 [![Docs](https://img.shields.io/badge/docs-VitePress-blue.svg)](https://kareem411.github.io/TriCache/)
 [![npm version](https://img.shields.io/npm/v/tricache.svg)](https://www.npmjs.com/package/tricache)
 [![npm downloads](https://img.shields.io/npm/dm/tricache.svg)](https://www.npmjs.com/package/tricache)
-[![Tests](https://img.shields.io/badge/tests-1424%20passing-brightgreen)](https://github.com/Kareem411/TriCache/tree/main/tests)
+[![Tests](https://img.shields.io/badge/tests-1517%20passing-brightgreen)](https://github.com/Kareem411/TriCache/tree/main/tests)
 [![Code Quality](https://img.shields.io/badge/oxlint-0%20warnings-brightgreen)](https://github.com/Kareem411/TriCache/tree/main/src)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Node.js ≥ 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
@@ -42,7 +42,7 @@ const product = await cache.get('product:42', () => loadProduct(42), 300, {
 await cache.invalidateTag('catalog');
 ```
 
-**Keyspace upgrade note:** `1.0.3` uses a versioned, typed keyspace. Earlier entries and snapshots are not read as a fallback. Coordinate all writers during migration or isolate the new deployment; use separate namespaces for Node and Edge. See the [upgrade guide](https://kareem411.github.io/TriCache/clustering-high-availability#namespace-keyspace-upgrades).
+**2.0.0 is an unpublished breaking-change candidate.** It uses a versioned, typed keyspace; earlier entries, snapshots, and counters are not read or migrated. Coordinate all writers during migration or isolate the new deployment, and use separate namespaces for Node and Edge. See the [upgrade guide](docs/upgrade-to-2.0.0.md).
 
 ---
 
@@ -69,12 +69,22 @@ Raw `CacheService.create()` uses the adaptive admission policy; built-in presets
 
 ### Operational limits
 
+For on-call setup, the [Redis incident runbook](docs/observability.md#prometheus-alert-rules-dashboards-tricache-alerts-yaml) explains the per-instance breaker panel, alert timing, and how to verify a shared read after recovery.
+
+The [cold rollback rehearsal](docs/cloud-degradation-contract.md#two-process-cold-rollback-rehearsal) reproduced a stale peer read during Redis loss with Streams enabled. For freshness-critical reads, budget origin capacity for a bypass or define when the application must reject the read.
+
+Opt in with `rejectCachedReadsOnInvalidationLoss: true` to reject reads with `CacheInvalidationUnavailableError` while the invalidation consumer is unavailable or misses its `backplaneMaxStalenessMs` challenge deadline. The shared gate covers every cache tier, batch reads, SWR, and racing fills. Strict startup begins cold and skips snapshot hydration. See the [behavior table and recovery contract](docs/invalidation-read-protection.md); compatibility behavior remains the default.
+
 - **Spill is not durable storage.** It may be unavailable or shed under filesystem, quota, process, or container failure. `/dev/shm` consumes container memory. A Redis outage after a cache miss can still invoke the origin.
 - **Singleflight is process-local**, not a fleet-wide origin lock. Redis Streams replay is bounded by retention; awaiting publication is not peer acknowledgment.
 - **Encryption migration is explicit.** CacheService rejects malformed supplied keys by default and, when AES-GCM is enabled, rejects plaintext/legacy context-free reads unless `allowLegacyPlaintextRead` is opted into for migration.
 - **Spill is not a default performance recommendation.** The historical multi-replica screen found expanded RAM matched or beat spill's outage-origin peaks with lower healthy-period CPU in the tested workloads. [Read the report](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-18-multi-replica-outage.md).
 
-For the qualitative **7/10 product-fit score**, comparison alternatives, and workload guidance, see [When to choose TriCache](https://kareem411.github.io/TriCache/when-to-choose).
+### Should we use it in production?
+
+**7/10 for a Node.js service that needs bounded RAM + Redis, tag invalidation, and framework integration.** The December 5 frozen `2.0.0` candidate passed complete Windows, isolated Linux and container validation, including 1,517 unit tests and 82 required live Redis tests on each platform, package/worker consumers, recovery and rollout checks. These results belong to the [recorded frozen source fingerprint](docs/candidate-validation.md#200-complete-frozen-validation-—-december-5-2026); subsequent reporting edits are outside it. Hosted CI on the final revision and service-specific staging/rollback remain release and rollout checks. The comparison found a simpler LRU + Redis composition competitive; independent production pilots are still pending. See the [scorecard](docs/when-to-choose.md) and [comparison results](docs/m5-validation.md).
+
+Start with the [two-tier production configuration](docs/production-start.md). Before rollout, compare it with your current cache under peak traffic and through a Redis restart. Check what users see (p99 latency and freshness) **and** what the origin absorbs when the cache is cold. The [production priorities](docs/improvement-roadmap.md#production-priorities) give concrete rollout and rollback criteria.
 
 ---
 
@@ -122,8 +132,10 @@ Presets are configuration starting points; review their behavior and override op
 - [When to choose TriCache](https://kareem411.github.io/TriCache/when-to-choose) — fit, competitor assessment, and tradeoffs
 - [API reference](https://kareem411.github.io/TriCache/api-reference) · [Security](https://kareem411.github.io/TriCache/security) · [Kubernetes guide](https://kareem411.github.io/TriCache/kubernetes-production-guide)
 - [Production starting point](https://kareem411.github.io/TriCache/production-start) · [Provider conformance](https://kareem411.github.io/TriCache/provider-conformance) · [Independent pilot runbook](https://kareem411.github.io/TriCache/pilot-runbook)
+- [Three-container HTTP service reference](examples/production-service/README.md) — shared origin capacity, strict invalidation reads, separate credentials, telemetry and local Redis-loss checks
 - [Benchmark methodology](https://kareem411.github.io/TriCache/benchmarks) · [Linux comparison harness](https://github.com/Kareem411/TriCache/tree/main/bench/compare)
-- [Current candidate validation and measurements](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-29-candidate-improvements.md) — separate fingerprints, retained failures, and no superiority claim
+- [Current candidate validation](docs/candidate-validation.md#200-complete-frozen-validation-—-december-5-2026) — complete frozen `2.0.0` checks, exact provenance and retained failures
+- [Historical candidate measurements](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-29-candidate-improvements.md) — separate fingerprints and no superiority claim
 - [Historical multi-replica outage results](https://github.com/Kareem411/TriCache/blob/main/bench/results-examples/2026-11-18-multi-replica-outage.md) — scoped findings, not current performance guarantees
 - [Changelog](https://github.com/Kareem411/TriCache/blob/main/CHANGELOG.md)
 
