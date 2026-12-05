@@ -36,6 +36,8 @@ Read the [2.0.0 upgrade guide](docs/upgrade-to-2.0.0.md) before deploying. Upgra
 The full checklist, including encryption and Edge specifics, is in the [upgrade guide](docs/upgrade-to-2.0.0.md) and the [namespace keyspace notes](docs/clustering-high-availability.md#namespace-keyspace-upgrades).
 
 ### Fixed
+- Ignore Pub/Sub and stream initialization failures that settle after cache destruction, while retaining warnings for active caches. Add controlled connection-failure regressions for both transports.
+- Await physical spill completion before disk-test file inspection and cleanup. Reproduce a caller timeout with a blocked write; keep the 500 ms production timeout and corruption assertions unchanged, and ensure the renamed-key test actually reads the mismatched payload.
 - Recheck scheduled benchmark arrivals against the monotonic clock after every timer wake. Early wakes can no longer dispatch a fast request before its nominal arrival and produce a negative latency. Keep invalid timing rejection, late-dispatch backlog, workload limits and historical evidence unchanged; add deterministic early-wake and backlog regressions.
 - Settle Redis circuit-breaker probes after heartbeat and invalidation publication succeeds or fails. A cancelled heartbeat releases only its own probe, allowing strict invalidation consumers to recover after Redis restarts without depending on a foreground cache read.
 - Add a two-process Streams outage and cache-bypass rehearsal (`test:rollout-docker`) and dashboard panels for application p99, origin traffic and container memory. The panels require service instrumentation; the rehearsal documents stale peer reads and bypass refill costs.
