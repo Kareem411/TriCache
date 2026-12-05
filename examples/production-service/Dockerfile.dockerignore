@@ -1,0 +1,16 @@
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!dist/
+!dist/**
+!bench/
+!bench/compare/
+!bench/compare/**
+!examples/
+!examples/production-service/
+!examples/production-service/service.mjs
+!examples/production-service/origin.mjs
+bench/compare/node_modules/
+**/.env
+**/.env.*

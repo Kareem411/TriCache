@@ -58,4 +58,6 @@ This recipe does not retrofit an interprocess lock or crash-atomic file/index tr
 
 After building, run `node scripts/check-production-start.mjs` for a local-mode smoke and wildcard-delete regression, and `node scripts/check-spill-crash.mjs` on a Node runtime with `node:sqlite` for a process-exit fault between rename and index insertion. A safe cold miss is acceptable in the crash probe; it is not a durability test.
 
+The runnable `examples/production-service/` reference starts three separately limited applications, Redis and an authoritative HTTP origin. It uses opt-in [invalidation read protection](./invalidation-read-protection.md), one shared origin budget per process, separate read/control/metrics credentials and actual service telemetry. Run `node scripts/check-production-service.mjs` after the package build for its disposable Compose check, or follow the example's README for manual local use. Its synthetic origin and fixed local budgets are integration evidence, not deployment sizing or a completed pilot. Use the [operator exercise](./m4-operator-exercise.md) and [M3 protocol](./m3-rehearsal-protocol.md) for the remaining operational qualification.
+
 For real remote adapters, see [Edge contracts](./integrations/edge.md) and [provider conformance](./provider-conformance.md). For adoption evaluation, use the [pilot runbook](./pilot-runbook.md).

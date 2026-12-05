@@ -2,7 +2,7 @@ import { CacheService } from '../dist/index.js';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 
-/** One private spill directory per process/instance; clean up only after destroy drains I/O. */
+/** Remove only after I/O is idle or the owning process has exited; destroy() has a bounded drain. */
 export function createOwnedSpillDirectory(baseDirectory) {
   mkdirSync(baseDirectory, { recursive: true });
   const diskCacheDir = mkdtempSync(path.join(baseDirectory, `tricache-${process.pid}-`));
