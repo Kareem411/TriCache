@@ -41,6 +41,19 @@ describe.each(factories)('%s snapshot transfer bounds', (_name, create) => {
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
+  it('cancels a body that arrives after the deadline', async () => {
+    const cancelled = deferred<void>();
+    const cancel = vi.fn(() => cancelled.resolve());
+    // The response arrives after the deadline, so the body exists but its reader is never taken.
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return new Response(new ReadableStream({ cancel }));
+    }));
+    await expect(create({ timeoutMs: 50 }).get()).rejects.toThrow('timed out');
+    await cancelled.promise;
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['get', 'put'] as const)('honors caller cancellation for %s', async method => {
     const started = deferred<AbortSignal>();
     vi.stubGlobal('fetch', vi.fn((_url: unknown, init: RequestInit) => {

@@ -50,7 +50,12 @@ export async function readSnapshotResponse(response: Response, signal: AbortSign
     discardSnapshotResponse(response);
     throw new Error('Snapshot exceeds size limit');
   }
-  signal.throwIfAborted();
+  // The deadline can expire after fetch resolves but before this body is read.
+  // Release the already-received body instead of leaking it uncancelled.
+  if (signal.aborted) {
+    discardSnapshotResponse(response);
+    signal.throwIfAborted();
+  }
   if (!response.body) return Buffer.alloc(0);
   const reader = response.body.getReader();
   const cancel = () => { void reader.cancel(signal.reason).catch(() => {}); };
