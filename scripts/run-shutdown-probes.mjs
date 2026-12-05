@@ -5,13 +5,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 const exec = promisify(execFile);
 const docker = async (...args) => (await exec('docker', args, { timeout: 300000, maxBuffer: 4 * 1024 * 1024 })).stdout.trim();
-const name = `tricache-shutdown-${randomUUID()}`, image = `${name}:test`;
+const name = `tricache-shutdown-${randomUUID()}`, image = process.env.TRICACHE_PROBE_IMAGE || `${name}:test`;
 const dir = path.resolve('bench/results/shutdown', name);
 await fs.mkdir(dir, { recursive: true });
 const owned = [], results = [];
 let network = false;
 try {
-  await docker('build', '-f', 'bench/compare/Dockerfile', '-t', image, '.');
+  if (!process.env.TRICACHE_PROBE_IMAGE) await docker('build', '-f', 'bench/compare/Dockerfile', '-t', image, '.');
   await docker('network', 'create', name); network = true;
   for (const mode of ['normal', 'deadline', 'redis-down']) {
     let redis;
@@ -44,7 +44,10 @@ finally {
   for (const id of owned) try { await docker('rm', '-f', id); } catch (error) { cleanupErrors.push(String(error)); }
   if (network) try { await docker('network', 'rm', name); } catch (error) { cleanupErrors.push(String(error)); }
   let imageID;
-  try { imageID = await docker('image', 'inspect', '--format', '{{.Id}}', image); await docker('image', 'rm', image); }
+  try {
+    imageID = await docker('image', 'inspect', '--format', '{{.Id}}', image);
+    if (!process.env.TRICACHE_PROBE_IMAGE) await docker('image', 'rm', image);
+  }
   catch (error) { cleanupErrors.push(String(error)); }
   if (cleanupErrors.length) process.exitCode = 1;
   await fs.writeFile(path.join(dir, 'report.json'), JSON.stringify({ imageID, results, cleanupErrors, exitCode: process.exitCode ?? 0 }, null, 2));

@@ -42,6 +42,7 @@ try {
   assert(values.every(value => value === 'origin'));
   assert.equal(originCalls, 1);
   assert.equal(cache.metrics().l2CircuitBreaker.state, 'open');
+  assert.match(CacheService.toPrometheusText(cache.metrics()), /^tricache_l2_circuit_state\{namespace="recovery"\} 2$/m);
   assert.equal(cache.health().degraded, true);
   assert.equal(cache.health().healthy, true); // Default fail-open readiness.
   results.push({ phase: 'redis-down', requests: 32, originCalls, diskOriginCalls,
@@ -52,6 +53,7 @@ try {
   let recoveryOriginCalls = 0;
   assert.equal(await cache.get('recovered', async () => { recoveryOriginCalls++; return 'fresh'; }, 60), 'fresh');
   assert.equal(cache.metrics().l2CircuitBreaker.state, 'closed');
+  assert.match(CacheService.toPrometheusText(cache.metrics()), /^tricache_l2_circuit_state\{namespace="recovery"\} 0$/m);
   const peer = new CacheService({ ...options, disableDisk: true, namespace: 'recovery' });
   try {
     assert.equal(await peer.peek('recovered'), 'fresh');

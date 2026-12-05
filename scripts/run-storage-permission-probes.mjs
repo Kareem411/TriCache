@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 const exec = promisify(execFile);
 const docker = async (...args) => (await exec('docker', args, { timeout: 300000, maxBuffer: 4 * 1024 * 1024 })).stdout.trim();
-const name = `tricache-storage-${randomUUID()}`, image = `${name}:test`;
+const name = `tricache-storage-${randomUUID()}`, image = process.env.TRICACHE_PROBE_IMAGE || `${name}:test`;
 const directory = path.resolve('bench/results/storage-permissions', name);
 await fs.mkdir(directory, { recursive: true });
 const report = { createdAt: new Date().toISOString(), results: [], cleanupErrors: [], sourceHashes: {} };
@@ -15,7 +15,9 @@ for (const file of ['src/disk-tier.ts', 'bench/compare/storage-permission-probe.
 const owned = [];
 let built = false;
 try {
-  await docker('build', '-f', 'bench/compare/Dockerfile', '-t', image, '.'); built = true;
+  if (!process.env.TRICACHE_PROBE_IMAGE) {
+    await docker('build', '-f', 'bench/compare/Dockerfile', '-t', image, '.'); built = true;
+  }
   report.imageID = await docker('image', 'inspect', '--format', '{{.Id}}', image);
   for (const mode of ['sqlite', 'file-only']) {
     const id = await docker('run', '-d', '--network', 'none', '--user', '1000:1000',
