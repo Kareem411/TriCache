@@ -7,6 +7,8 @@ import type { Trial } from '../bench/compare/report';
 import { probeBackend } from '../bench/compare/probes';
 import type { Backend } from '../bench/compare/backends';
 import type { Payload } from '../bench/compare/workload';
+import { createServer } from 'node:http';
+import { driveTrace } from '../bench/compare/client';
 
 function trial(provider: Trial['provider'] = 'tricache-2tier'): Trial {
   return { provider, profile: 'pressure', repetition: 0, traceHash: 'same-trace', warmRequests: 1024, requestedRequests: 3, eligible: true, eligibilityReasons: [],
@@ -16,7 +18,7 @@ function trial(provider: Trial['provider'] = 'tricache-2tier'): Trial {
       eventLoopP95Ms: 20, eventLoopMaxMs: 21, sampleIntervalMs: 50, samples: [] },
     load: { elapsedMs: 3000, requestsPerSecond: 1000, offeredRequestsPerSecond: 1000, loadModel: 'scheduled',
       latencyMs: distribution([1, 2, 3]), serviceLatencyMs: distribution([1, 2, 3]), dispatchBacklogMs: distribution([0, 0, 0]),
-      errors: 0, wrongValues: 0, staleVersions: 0, expiredValues: 0, loadGeneratorCpuMs: 10 },
+      errors: 0, rejections: 0, timeouts: 0, transportErrors: 0, wrongValues: 0, staleVersions: 0, expiredValues: 0, loadGeneratorCpuMs: 10 },
     quotas: { appMemoryBytes: DEFAULT_CONFIG.appMemoryBytes, appSwapBytes: DEFAULT_CONFIG.appMemoryBytes,
       appNanoCpus: 1000000000, redisNanoCpus: 1000000000 },
     redis: { commands: { get: 100 }, commandsExcludingInfo: 100, instrumentationInfoCommands: 1,
@@ -39,11 +41,19 @@ describe('Reproducible comparison configuration and traces', () => {
     expect(config.profiles).toEqual(['pressure', 'churn']);
     expect(parseConfig(['--spill-storage=overlay', '--providers=lru-redis']).spillStorage).toBe('overlay');
     expect(() => parseConfig(['--spill-storage=nvme'])).toThrow();
+    expect(parseConfig(['--read-protection=true', '--providers=tricache-2tier']).readProtection).toBe(true);
+    expect(() => parseConfig(['--read-protection=true', '--providers=lru-redis'])).toThrow(/contracts must be reported separately/);
   });
 
   it('preserves the historical pressure trace', () => {
     const config = parseConfig(['--requests=10000', '--rate=500']);
     expect(makeTrace(config, 'pressure', 0).hash).toBe('7438d3ef72f3cd56ec900307c9ab2d744c2c627d15217ab729bb2d52a1e48d82');
+  });
+
+  it('keeps disk-read diagnostics optional and watchdog policy explicit', () => {
+    expect(parseConfig([])).toMatchObject({ diskWatchdog: true, diskReadDiagnostics: false });
+    expect(parseConfig(['--disk-watchdog=false', '--disk-read-diagnostics'])).toMatchObject({ diskWatchdog: false, diskReadDiagnostics: true });
+    expect(parseConfig(['--disk-watchdog=true']).diskWatchdog).toBe(true);
   });
 
   it('adds a seeded scan-to-new-key reuse shift without giving the library a workload label', () => {
@@ -60,7 +70,7 @@ describe('Reproducible comparison configuration and traces', () => {
 
 
   it.each([
-    ['--toString=1'], ['--requests=Infinity'], ['--requests=-1'], ['--providers=unknown'],
+    ['--toString=1'], ['--requests=Infinity'], ['--requests=-1'], ['--providers=unknown'], ['--disk-watchdog=maybe'],
     ['--providers=tricache-2tier,tricache-2tier'], ['--heap-mb=192'], ['--sample-ms=1'], ['--requests=100001'], ['--rate=1'],
   ])('rejects unsafe or unknown settings: %s', argument => { expect(() => parseConfig([argument])).toThrow(); });
 
@@ -208,6 +218,22 @@ async function fakeProbe(resetPromotion: boolean, mutationFence: boolean) {
 }
 
 describe('Freshness preflight verifies behavior', () => {
+  it('distinguishes an actual HTTP deadline from a refused connection', async () => {
+    const server = createServer(() => {});
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing HTTP test address');
+    const config = { ...DEFAULT_CONFIG, requests: 1, concurrency: 1, rate: 0, requestTimeoutMs: 25 };
+    const trace = makeTrace(config, 'cold', 0);
+    try {
+      const timedOut = await driveTrace(`http://127.0.0.1:${address.port}`, 'test', trace, config);
+      expect(timedOut).toMatchObject({ errors: 1, timeouts: 1, transportErrors: 0 });
+    } finally {
+      await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+    }
+    const refused = await driveTrace(`http://127.0.0.1:${address.port}`, 'test', trace, { ...config, requestTimeoutMs: 1000 });
+    expect(refused).toMatchObject({ errors: 1, timeouts: 0, transportErrors: 1 });
+  });
   it('accepts expiry-preserving, fenced, singleflight behavior', async () => {
     expect(await fakeProbe(false, true)).toMatchObject({ originalExpiry: true, mutationFence: true, singleflight: true });
   });

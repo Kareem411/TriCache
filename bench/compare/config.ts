@@ -6,6 +6,9 @@ export type Profile = typeof PROFILES[number];
 export interface CompareConfig {
   quick: boolean;
   cpuProfile: boolean;
+  diskWatchdog: boolean;
+  diskReadDiagnostics: boolean;
+  readProtection: boolean;
   providers: Provider[];
   profiles: Profile[];
   repetitions: number;
@@ -32,7 +35,7 @@ export interface CompareConfig {
 
 export const MiB = 1024 * 1024;
 export const DEFAULT_CONFIG: CompareConfig = {
-  quick: false, cpuProfile: false, spillStorage: 'tmpfs',
+  quick: false, cpuProfile: false, diskWatchdog: true, diskReadDiagnostics: false, readProtection: false, spillStorage: 'tmpfs',
   providers: [...PROVIDERS], profiles: ['hot', 'pressure', 'churn'],
   repetitions: 3, requests: 5000, rate: 1000, concurrency: 16, seed: 0xdeadbeef,
   l1Entries: 256, l1Bytes: MiB, diskBytes: 8 * MiB, payloadBytes: 2048,
@@ -58,6 +61,7 @@ export function parseConfig(args: string[]): CompareConfig {
     const argument = args[index];
     if (argument === '--quick') continue;
     if (argument === '--cpu-profile') { config.cpuProfile = true; continue; }
+    if (argument === '--disk-read-diagnostics') { config.diskReadDiagnostics = true; continue; }
     if (argument === '--skip-build') { config.skipBuild = true; continue; }
     if (!argument.startsWith('--')) throw new Error(`Unexpected argument: ${argument}`);
     const equal = argument.indexOf('=');
@@ -72,6 +76,8 @@ export function parseConfig(args: string[]): CompareConfig {
     else if (flag === 'profiles') config.profiles = parseNames(value, PROFILES, flag);
     else if (flag === 'output') config.output = value;
     else if (flag === 'redis-image') config.redisImage = value;
+    else if (flag === 'disk-watchdog' && (value === 'true' || value === 'false')) config.diskWatchdog = value === 'true';
+    else if (flag === 'read-protection' && (value === 'true' || value === 'false')) config.readProtection = value === 'true';
     else if (flag === 'spill-storage' && (value === 'tmpfs' || value === 'overlay')) config.spillStorage = value;
     else throw new Error(`Unknown option: --${flag}`);
   }
@@ -85,6 +91,7 @@ export function parseConfig(args: string[]): CompareConfig {
   if (config.rate > 100000 || config.rate && config.requests / config.rate > 300) throw new Error('Offered load must fit a bounded, at-most-five-minute trial');
   if (config.l1Bytes < 2 * (config.payloadBytes + 512)) throw new Error('L1 budget must fit at least two payloads plus envelope headroom');
   if (config.heapMb * MiB >= config.appMemoryBytes) throw new Error('Application memory must exceed the V8 heap limit to leave native/tmpfs headroom');
+  if (config.readProtection && config.providers.some(provider => provider !== 'tricache-2tier')) throw new Error('Read-protection cost runs require only tricache-2tier; other contracts must be reported separately');
   return config;
 }
 

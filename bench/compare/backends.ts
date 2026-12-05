@@ -6,6 +6,7 @@ import type { CompareConfig, Provider } from './config.ts';
 import { entryLimit } from './config.ts';
 import type { Payload } from './workload.ts';
 import type { CacheService as SourceCacheService } from '../../src/cache-service.ts';
+import type { OriginCapacityLimiter as SourceOriginCapacityLimiter } from '../../src/origin-capacity.ts';
 
 export interface Backend {
   get(key: string, loader: () => Promise<Payload>, ttlMs: number): Promise<Payload>;
@@ -14,6 +15,7 @@ export interface Backend {
   drain(): Promise<void>;
   stats(): unknown;
   close(): Promise<void>;
+  runOrigin?<T>(factory: () => Promise<T>): Promise<T>;
   settings: Record<string, unknown>;
 }
 
@@ -48,7 +50,12 @@ export async function makeBackend(provider: Provider, config: CompareConfig, nam
     const diskEnabled = provider === 'tricache-3tier';
     // CI typechecks before dist exists; execution still loads the fingerprinted compiled package.
     const library = 'tricache';
-    const { CacheService } = await import(library) as { CacheService: typeof SourceCacheService };
+    const { CacheService, OriginCapacityLimiter } = await import(library) as { CacheService: typeof SourceCacheService; OriginCapacityLimiter?: typeof SourceOriginCapacityLimiter };
+    let originLimiter: SourceOriginCapacityLimiter | undefined;
+    if (config.readProtection) {
+      if (!OriginCapacityLimiter) throw new Error('This compiled candidate does not support the strict origin-capacity contract');
+      originLimiter = new OriginCapacityLimiter({ maxConcurrent: config.concurrency });
+    }
     const target = new URL(redisUrl);
     mkdirSync(directory, { recursive: true });
     const cache = new CacheService({ namespace, disableDisk: !diskEnabled, disableRedis: false,
@@ -57,11 +64,40 @@ export async function makeBackend(provider: Provider, config: CompareConfig, nam
       l1AdmissionPolicy: 'wtinylfu', l1EvictionWatermark: 1, compression: 'none', autoPipeline: true,
       diskCacheDir: path.join(directory, 'spill'), snapshotPath: path.join(directory, 'snapshot'),
       diskMaxBytes: config.diskBytes, diskMaxConcurrentWrites: 4, diskMaxPendingWrites: 512,
-      diskLatencyWatchdog: true, invalidationBackplane: false, adaptiveTtl: false,
+      diskLatencyWatchdog: config.diskWatchdog, invalidationBackplane: config.readProtection, adaptiveTtl: false,
+      ...(config.readProtection ? { rejectCachedReadsOnInvalidationLoss: true, originCapacityLimiter: originLimiter,
+        backplaneMode: 'stream' as const, backplaneStreamBlockMs: 50, backplaneMaxStalenessMs: 500 } : {}),
       ...(replicas > 1 ? OUTAGE_REDIS_OPTIONS : {}),
       ttlJitterFactor: 0, cloneStrategy: 'none', oomProtection: true, oomCheckIntervalMs: 250, logger });
     await cache.ready();
-    const internal = cache as unknown as { _pendingSpillCount: number; _pendingDiskDeletes: Set<string>; disk: { indexMode: string } };
+    if (config.readProtection) {
+      const deadline = performance.now() + 5000;
+      while (cache.metrics().backplane?.readProtectionActive) {
+        if (performance.now() >= deadline) { await cache.destroy(); throw new Error('Strict consumer did not establish progress before measurement'); }
+        await sleep(10);
+      }
+    }
+    const internal = cache as unknown as { _pendingSpillCount: number; _pendingDiskDeletes: Set<string>; disk: { indexMode: string };
+      watchdog: { isDiskAllowed(randomOverride?: number): boolean; recordDisk(ms: number): void; getTelemetry(): { bypassStage: 0 | 1 | 2 | 3; bypassedTotal: number } } };
+    const diskReads = { allowed: 0, diverted: 0, samples: 0, totalMs: 0,
+      // Upper bounds: 1, 5, 10, 25, 50 ms; final bucket is >50 ms.
+      durationBuckets: [0, 0, 0, 0, 0, 0] };
+    if (diskEnabled && config.diskReadDiagnostics) {
+      const allowed = internal.watchdog.isDiskAllowed.bind(internal.watchdog);
+      const record = internal.watchdog.recordDisk.bind(internal.watchdog);
+      internal.watchdog.isDiskAllowed = randomOverride => {
+        const result = allowed(randomOverride);
+        if (result) diskReads.allowed++; else diskReads.diverted++;
+        return result;
+      };
+      internal.watchdog.recordDisk = ms => {
+        diskReads.samples++;
+        diskReads.totalMs += ms;
+        const bucket = ms <= 1 ? 0 : ms <= 5 ? 1 : ms <= 10 ? 2 : ms <= 25 ? 3 : ms <= 50 ? 4 : 5;
+        diskReads.durationBuckets[bucket]++;
+        record(ms);
+      };
+    }
     const drain = async () => {
       const deadline = performance.now() + 10000;
       let settled = 0;
@@ -77,12 +113,18 @@ export async function makeBackend(provider: Provider, config: CompareConfig, nam
     };
     return {
       get: (key, loader, ttlMs) => cache.get(key, loader, ttlMs / 1000),
+      runOrigin: originLimiter ? <T>(factory: () => Promise<T>) => originLimiter.run(factory) : undefined,
       put: async (key, value, ttlMs) => { await cache.set(key, value, ttlMs / 1000); },
       delete: key => cache.delete(key), drain,
-      stats: () => ({ metrics: cache.metrics(), admission: cache.getWTinyLfuStats(), diskIndexMode: internal.disk.indexMode }),
+      stats: () => ({ metrics: cache.metrics(), admission: cache.getWTinyLfuStats(), diskIndexMode: internal.disk.indexMode,
+        ...(config.diskReadDiagnostics ? { diskReads: { ...diskReads, durationBuckets: [...diskReads.durationBuckets] },
+          diskWatchdog: internal.watchdog.getTelemetry() } : {}) }),
       close: async () => { try { await drain(); } finally { await cache.destroy(); } },
       settings: { ...common, admission: 'W-TinyLFU', l1LimitKind: 'entries and packed bytes',
+        readProtection: config.readProtection,
+        ...(config.readProtection ? { backplane: 'Streams with a 500 ms consumer-progress deadline', sharedOriginCapacity: config.concurrency } : {}),
         spillBytes: diskEnabled ? config.diskBytes : 0,
+        diskWatchdog: config.diskWatchdog, diskReadDiagnostics: config.diskReadDiagnostics,
         spillStorage: { requested: config.spillStorage, filesystemType: Number(statfsSync(directory).type),
           physicalDeviceVerified: false },
         ...(replicas > 1 ? OUTAGE_REDIS_OPTIONS : {}),

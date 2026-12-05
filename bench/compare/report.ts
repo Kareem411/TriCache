@@ -18,7 +18,10 @@ export interface Trial {
   resources?: ReturnType<ReturnType<typeof resourceSampler>>;
   redis?: ReturnType<typeof redisDelta>;
   originReads?: number;
+  originWrites?: number;
+  originAttempts?: number;
   drainMs?: number;
+  diskReadDiagnostics?: Record<string, unknown>;
   quotas?: Record<string, unknown>;
   error?: string;
   cpuProfileFile?: string;
@@ -62,7 +65,8 @@ export function comparisons(trials: Trial[]) {
 }
 
 export function markdownReport(trials: Trial[], runId: string): string {
-  const lines = [`# Cache comparison: ${runId}`, '', 'Synthetic HTTP origin; single application replica; SWR, compression, encryption and library backplanes disabled.',
+  const strict = trials.some(trial => trial.health?.settings.readProtection === true);
+  const lines = [`# Cache comparison: ${runId}`, '', strict ? 'Synthetic HTTP origin; single application replica; opt-in Streams read protection and shared origin capacity. Separate contract from compatibility/control measurements.' : 'Synthetic HTTP origin; single application replica; SWR, compression, encryption and library backplanes disabled.',
     'All trials use identical Docker CPU/memory/heap ceilings. Entry/byte targets are disclosed per backend and are not exact heap usage.',
     'Client latency includes scheduled-arrival backlog. All Redis commands except measurement INFO are counted; wire bytes include instrumentation.', '',
     '| Profile | Backend | Run | p99 total ms | p99 service ms | Redis commands | Origin reads | CPU ms | Peak cgroup MiB | Status |',

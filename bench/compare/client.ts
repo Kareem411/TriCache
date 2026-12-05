@@ -6,7 +6,7 @@ import { validatePayload } from './workload.ts';
 import type { ReadReply } from './app.ts';
 import { distribution } from './statistics.ts';
 
-export interface RequestSample { index: number; key: string; write: boolean; arrivalMs: number; dispatchMs: number; responseMs: number; status: number; error: boolean; wrongValue: boolean; staleVersion: boolean; expiredValue: boolean; requiredVersion?: number; observedVersion?: number; readStartedAt?: number; payloadValidUntil?: number; replica?: number }
+export interface RequestSample { index: number; key: string; write: boolean; arrivalMs: number; dispatchMs: number; responseMs: number; status: number; error: boolean; errorCode?: string; timedOut?: boolean; wrongValue: boolean; staleVersion: boolean; expiredValue: boolean; requiredVersion?: number; observedVersion?: number; readStartedAt?: number; payloadValidUntil?: number; replica?: number }
 
 interface FleetTarget {
   urls: readonly string[];
@@ -56,6 +56,8 @@ export async function driveTrace(target: string | FleetTarget, token: string, tr
       sample.responseMs = performance.now() - start; // Do not time the benchmark's checksum validation.
       sample.status = response.status;
       sample.error = response.status !== 200;
+      sample.timedOut = response.status === 504;
+      if (sample.error) sample.errorCode = (response.body as unknown as { error?: string }).error;
       if (!sample.error) {
         sample.wrongValue = !Number.isFinite(response.body.readStartedAt) || !validatePayload(response.body.value, operation.key) ||
           (fleet !== undefined && response.body.value.version !== 1); // The outage runner uses read-only traces.
@@ -75,7 +77,12 @@ export async function driveTrace(target: string | FleetTarget, token: string, tr
           }
         }
       }
-    } catch { sample.error = true; }
+    } catch (error) {
+      sample.error = true;
+      const failure = error as { name?: string; code?: string; cause?: { name?: string } };
+      sample.timedOut = failure?.name === 'TimeoutError' || failure?.cause?.name === 'TimeoutError' || failure?.code === 'ETIMEDOUT';
+      sample.errorCode = sample.timedOut ? 'transport-timeout' : 'transport-error';
+    }
     finally { if (!sample.responseMs) sample.responseMs = performance.now() - start; samples.push(sample); }
   };
   try {
@@ -99,6 +106,9 @@ export async function driveTrace(target: string | FleetTarget, token: string, tr
       serviceLatencyMs: distribution(samples.map(value => value.responseMs - value.dispatchMs)),
       dispatchBacklogMs: config.rate ? distribution(samples.map(value => Math.max(0, value.dispatchMs - value.arrivalMs))) : null,
       errors: samples.filter(value => value.error).length, wrongValues: samples.filter(value => value.wrongValue).length,
+      rejections: samples.filter(value => value.status === 503).length,
+      timeouts: samples.filter(value => value.timedOut).length,
+      transportErrors: samples.filter(value => value.status === 0 && !value.timedOut).length,
       staleVersions: samples.filter(value => value.staleVersion).length, expiredValues: samples.filter(value => value.expiredValue).length,
       loadGeneratorCpuMs: (used.user + used.system) / 1000 };
   } finally { agent.destroy(); }

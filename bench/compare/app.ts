@@ -42,10 +42,10 @@ export async function startApp(environment: AppEnvironment, port = 3000) {
   const backend: Backend = await makeBackend(provider, config, namespace, redisUrl, path.join(directory, 'main'), fleet?.replicas);
   global.gc?.(); // Same setup-only GC policy; never force GC during measured traffic.
   const setupWithProbesMs = performance.now() - boot;
-  let active = 0, errors = 0, originReads = 0;
+  let active = 0, errors = 0, originReads = 0, originWrites = 0;
   let stopSampling: ReturnType<typeof resourceSampler> | undefined;
   let profiler: Awaited<ReturnType<typeof startCpuProfile>> | undefined;
-  let before: { redis: Record<string, string>; backend: unknown; originReads: number; errors: number } | undefined;
+  let before: { redis: Record<string, string>; backend: unknown; originReads: number; originWrites: number; errors: number } | undefined;
   const load = async (key: string) => {
     originReads++;
     return checkedJson<Payload>(`${originUrl}/value?key=${encodeURIComponent(key)}`, token, { agent: originAgent, timeoutMs: config.requestTimeoutMs });
@@ -92,7 +92,7 @@ export async function startApp(environment: AppEnvironment, port = 3000) {
       if (observer && url.pathname === '/begin' && request.method === 'POST') {
         if (active || stopSampling) throw new Error('Cannot start overlapping measurement');
         await backend.drain();
-        before = { redis: measuredRedisInfo(await observer.info('all')), backend: backend.stats(), originReads, errors };
+        before = { redis: measuredRedisInfo(await observer.info('all')), backend: backend.stats(), originReads, originWrites, errors };
         if (config.cpuProfile) profiler = await startCpuProfile();
         stopSampling = resourceSampler(config.sampleMs);
         json(response, 200, { started: true }); return;
@@ -107,7 +107,7 @@ export async function startApp(environment: AppEnvironment, port = 3000) {
           const profile = await profiler.stop(); profiler = undefined;
           writeFileSync(CPU_PROFILE_PATH, JSON.stringify(profile), { flag: 'wx' });
         }
-        const after = { redis: measuredRedisInfo(await observer.info('all')), backend: backend.stats(), originReads, errors };
+        const after = { redis: measuredRedisInfo(await observer.info('all')), backend: backend.stats(), originReads, originWrites, errors };
         json(response, 200, { before, after, resources, drainMs }); return;
       }
       if (url.pathname === '/drain') { await backend.drain(); json(response, 200, { drained: true, stats: backend.stats() }); return; }
@@ -117,8 +117,12 @@ export async function startApp(environment: AppEnvironment, port = 3000) {
       const readStartedAt = Date.now();
       try {
         if (url.pathname === '/write' && request.method === 'POST') {
-          const value = await checkedJson<Payload>(`${originUrl}/write?key=${encodeURIComponent(key)}`, token,
-            { method: 'POST', agent: originAgent, timeoutMs: config.requestTimeoutMs });
+          const write = () => {
+            originWrites++;
+            return checkedJson<Payload>(`${originUrl}/write?key=${encodeURIComponent(key)}`, token,
+              { method: 'POST', agent: originAgent, timeoutMs: config.requestTimeoutMs });
+          };
+          const value = await (backend.runOrigin ? backend.runOrigin(write) : write());
           await backend.delete(key);
           json(response, 200, { value, readStartedAt } satisfies ReadReply);
         } else if (url.pathname === '/value') {
@@ -126,7 +130,12 @@ export async function startApp(environment: AppEnvironment, port = 3000) {
           json(response, 200, { value, readStartedAt } satisfies ReadReply);
         } else json(response, 404, { error: 'Not found' });
       } finally { active--; }
-    } catch { errors++; json(response, 500, { error: 'Benchmark cache operation failed' }); }
+    } catch (error) {
+      errors++;
+      const name = error instanceof Error ? error.name : '';
+      const code = name === 'CacheCapacityError' ? 'capacity' : name === 'CacheInvalidationUnavailableError' ? 'invalidation' : 'unexpected';
+      json(response, code === 'unexpected' ? 500 : 503, { error: code });
+    }
   });
   server.listen(port, '0.0.0.0');
   return { server, close: async () => {
