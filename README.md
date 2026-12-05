@@ -42,7 +42,7 @@ const product = await cache.get('product:42', () => loadProduct(42), 300, {
 await cache.invalidateTag('catalog');
 ```
 
-**2.0.0 is an unpublished breaking-change candidate.** It uses a versioned, typed keyspace; earlier entries, snapshots, and counters are not read or migrated. Coordinate all writers during migration or isolate the new deployment, and use separate namespaces for Node and Edge. See the [upgrade guide](docs/upgrade-to-2.0.0.md).
+**2.0.0 is a published breaking-change release.** It uses a versioned, typed keyspace; earlier entries, snapshots, and counters are not read or migrated. Coordinate all writers during migration or isolate the new deployment, and use separate namespaces for Node and Edge. See the [upgrade guide](docs/upgrade-to-2.0.0.md).
 
 ---
 
@@ -82,7 +82,7 @@ Opt in with `rejectCachedReadsOnInvalidationLoss: true` to reject reads with `Ca
 
 ### Should we use it in production?
 
-**7/10 for a Node.js service that needs bounded RAM + Redis, tag invalidation, and framework integration.** The December 5 frozen `2.0.0` candidate passed complete Windows, isolated Linux and container validation, including 1,517 unit tests and 82 required live Redis tests on each platform, package/worker consumers, recovery and rollout checks. These results belong to the [recorded frozen source fingerprint](docs/candidate-validation.md#200-complete-frozen-validation-—-december-5-2026); subsequent reporting edits are outside it. Hosted CI on the final revision and service-specific staging/rollback remain release and rollout checks. The comparison found a simpler LRU + Redis composition competitive; independent production pilots are still pending. See the [scorecard](docs/when-to-choose.md) and [comparison results](docs/m5-validation.md).
+**7/10 for a Node.js service that needs bounded RAM + Redis, tag invalidation, and framework integration.** The December 5 frozen `2.0.0` candidate passed complete Windows, isolated Linux and container validation, including 1,517 unit tests and 82 required live Redis tests on each platform, package/worker consumers, recovery and rollout checks. These results belong to the [recorded frozen source fingerprint](docs/candidate-validation.md#200-complete-frozen-validation-—-december-5-2026); subsequent reporting edits are outside it. All nine hosted CI contexts subsequently passed on the final PR revision and merged release commit; see the [publication record](docs/candidate-validation.md#200-publication-—-december-5-2026). Service-specific staging/rollback remains a rollout requirement. The comparison found a simpler LRU + Redis composition competitive; independent production pilots are still pending. See the [scorecard](docs/when-to-choose.md) and [comparison results](docs/m5-validation.md).
 
 Start with the [two-tier production configuration](docs/production-start.md). Before rollout, compare it with your current cache under peak traffic and through a Redis restart. Check what users see (p99 latency and freshness) **and** what the origin absorbs when the cache is cold. The [production priorities](docs/improvement-roadmap.md#production-priorities) give concrete rollout and rollback criteria.
 

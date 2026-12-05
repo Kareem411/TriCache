@@ -1,6 +1,6 @@
 # Upgrade to 2.0.0
 
-**Status: unpublished candidate; not published or tagged.** This guide describes the planned major upgrade, not an available npm release.
+**Status: published December 5, 2026.** `tricache@2.0.0` is available on npm with the `latest` dist-tag; see [GitHub release v2.0.0](https://github.com/Kareem411/TriCache/releases/tag/v2.0.0) and the [publication record](./candidate-validation.md#200-publication-—-december-5-2026).
 
 `2.0.0` is a major release because cached data written by `1.0.x` is not compatible with it, and several runtime defaults changed. The public API keys and method signatures mostly stay the same; what changes is how values are stored, addressed, and validated.
 

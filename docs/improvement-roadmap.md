@@ -2,7 +2,7 @@
 
 This page tracks the local `2.0.0` improvement pass started November 29, 2026. Results apply to the specific candidates and workloads measured. The work was staged as `1.0.3` and renumbered as a major release because the storage keyspace changed.
 
-The 1,515/82 validation totals below belong to the December 4 frozen candidate labeled `1.0.3`, not the subsequent `2.0.0` version/documentation edits. See [validation provenance](./candidate-validation.md). The new candidate remains unpublished and needs its own final freeze and qualification.
+The 1,515/82 validation totals below belong to the December 4 frozen candidate labeled `1.0.3`, not the subsequent `2.0.0` version/documentation edits. See [validation provenance](./candidate-validation.md). `2.0.0` was subsequently published December 5 after its separately recorded frozen qualification and final-revision/merged-commit hosted checks; see the [publication record](./candidate-validation.md#200-publication-—-december-5-2026). Publication does not complete the external production gates below.
 
 | Workstream | Deliverable | Completion evidence |
 | --- | --- | --- |
