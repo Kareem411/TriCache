@@ -1557,6 +1557,7 @@ export class CacheService {
     this.backplaneStreamKey = namespaceStreamKey(ns, options.backplaneStreamKey);
     const startBackplane = () => withDeadline(this.initBackplane(), this.opts.redisCommandTimeoutMs ?? 2500, 'Backplane initialization')
       .catch(error => {
+        if (this._destroyed) return;
         this._setBackplaneUnavailable('initialization_failed');
         this.logger.warn('Backplane initialization failed; continuing with local degradation', { error: (error as Error).message });
       });
@@ -2315,6 +2316,7 @@ export class CacheService {
     };
     try { await initialize(); }
     catch (error) {
+      if (this._destroyed) return;
       this._setBackplaneUnavailable('initialization_failed');
       this.logger.warn('Backplane stream initialization failed; retrying in consumer loop', { error: (error as Error).message });
     }
